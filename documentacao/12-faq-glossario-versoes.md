@@ -52,7 +52,7 @@ O projeto segue versionamento semântico simplificado (`MAJOR.MINOR.PATCH`):
 - **MINOR**: novos recursos retrocompatíveis.
 - **PATCH**: correções de bugs retrocompatíveis.
 
-Versão atual: **0.5.5** (pré-lançamento, API instável).
+Versão atual: **0.5.6** (pré-lançamento, API instável).
 
 ## 12.4 Changelog
 
@@ -94,7 +94,12 @@ Versão atual: **0.5.5** (pré-lançamento, API instável).
 - Programas sem `extern "C"` continuam gerando ELF64 estático e autocontido, sem libc.
 - Correções: tamanho de frame nativo baseado no pico de slots, salto relativo de 16 bits na VM, `print`/`println` e atribuições/atribuições compostas em variáveis locais na VM.
 
-### v0.5.5 (atual)
+### v0.5.6 (atual)
+- **Laços de repetição `while` e `loop`**: suporte a laços com saltos relativos de 16 bits.
+- Implementado em: `ast.rs` (novos variantes `Comando::While` e `Comando::Loop`), `parser.rs` (`parse_while_comando`, `parse_loop_comando`), `type_checker.rs` (validação de condição booleana para `while`), `compiler.rs` (emissão de saltos `Pulo`/`PuloSeFalso`), `vm.rs` (execução de saltos relativos com `i16` com sinal).
+- Correção crítica: `ler_endereço()` na VM agora retorna `i16` com sinal, permitindo saltos para trás (necessários para laços).
+
+### v0.5.5 (entregue)
 - **Built-in `ler_linha(): string`**: lê uma linha do stdin e retorna como texto, permitindo programas interativos (calculadora, login, formulários).
 - Implementado em: `runtime.rs` (registro da nativa), `vm.rs` (`ler_linha_nativa()` + opcode ID 2), `type_checker.rs` (ass `ler_linha(): string`), `compiler.rs` (emissão `ChamadaNativa` ID 2).
 

@@ -106,6 +106,13 @@ pub enum Comando {
         valor: Expressao,
     },
     Expressao(Expressao),
+    While {
+        condicao: Expressao,
+        corpo: Bloco,
+    },
+    Loop {
+        corpo: Bloco,
+    },
 }
 
 /// Expressão da linguagem.

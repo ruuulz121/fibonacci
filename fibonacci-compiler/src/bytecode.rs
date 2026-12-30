@@ -122,6 +122,10 @@ impl Chunk {
         self.linhas.push(linha);
     }
 
+    pub fn codigo_slice(&self) -> &[u8] {
+        &self.codigo
+    }
+
     pub fn adicionar_constante(&mut self, valor: ValorConstante) -> usize {
         self.constantes.push(valor);
         self.constantes.len() - 1

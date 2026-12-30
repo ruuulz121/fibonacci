@@ -898,6 +898,10 @@ impl Parser {
                 });
             } else if self.eh(Token::Retorne) {
                 comandos.push(self.parse_comando_retorno()?);
+            } else if self.eh(Token::Enquanto) {
+                comandos.push(self.parse_while_comando()?);
+            } else if self.eh(Token::Loop) {
+                comandos.push(self.parse_loop_comando()?);
             } else {
                 comandos.push(Comando::Expressao(self.parse_expressao()?));
                 if self.eh(Token::PontoEVirgula) {
@@ -907,6 +911,19 @@ impl Parser {
         }
         self.espera(Token::FechaChave)?;
         Ok(Bloco { comandos })
+    }
+
+    fn parse_while_comando(&mut self) -> Result<Comando, String> {
+        self.avancar(); // consome 'while'
+        let condicao = self.parse_expressao()?;
+        let corpo = self.parse_bloco()?;
+        Ok(Comando::While { condicao, corpo })
+    }
+
+    fn parse_loop_comando(&mut self) -> Result<Comando, String> {
+        self.avancar(); // consome 'loop'
+        let corpo = self.parse_bloco()?;
+        Ok(Comando::Loop { corpo })
     }
 
     fn parse_tipo(&mut self) -> Result<Tipo, String> {

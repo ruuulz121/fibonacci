@@ -148,9 +148,10 @@ impl VM {
             };
 
             let opcode = match Opcode::from_byte(byte) {
-                Some(o) => o,
+                Some(op) => op,
                 None => return Err(ErroExecucao::novo(&format!("Opcode inválido: 0x{:02X}", byte))),
             };
+
 
             // Avança o IP antes de executar
             self.frames[frame_idx].ip += 1;
@@ -276,16 +277,17 @@ impl VM {
                     self.pilha.push(Valor::Booleano(a.comparar(b).map(|o| o.is_ge()).unwrap_or(false)));
                 }
                 Opcode::Pulo => {
-                    // Deslocamento relativo ao byte seguinte ao operando.
+                    // Deslocamento relativo ao byte seguinte ao operando (i16 com sinal).
                     let deslocamento = self.ler_endereço(frame_idx)?;
-                    self.frames[frame_idx].ip = self.frames[frame_idx].ip.wrapping_add(deslocamento);
+                    self.frames[frame_idx].ip =
+                        (self.frames[frame_idx].ip as i64 + deslocamento as i64) as usize;
                 }
                 Opcode::PuloSeFalso => {
                     let deslocamento = self.ler_endereço(frame_idx)?;
                     let condicao = self.pilha_pop_booleano()?;
                     if !condicao {
                         self.frames[frame_idx].ip =
-                            self.frames[frame_idx].ip.wrapping_add(deslocamento);
+                            (self.frames[frame_idx].ip as i64 + deslocamento as i64) as usize;
                     }
                 }
                 // ===== CHAMADAS DE FUNÇÃO REAIS (v0.2) =====
@@ -561,10 +563,10 @@ impl VM {
     }
 
     /// Lê dois bytes como endereço de salto (little-endian).
-    fn ler_endereço(&mut self, frame_idx: usize) -> Result<usize, ErroExecucao> {
-        let baixo = self.ler_byte(frame_idx)? as usize;
-        let alto = self.ler_byte(frame_idx)? as usize;
-        Ok(baixo | (alto << 8))
+    fn ler_endereço(&mut self, frame_idx: usize) -> Result<i16, ErroExecucao> {
+        let baixo = self.ler_byte(frame_idx)? as i16;
+        let alto = self.ler_byte(frame_idx)? as i16;
+        Ok((baixo | (alto << 8)) as i16)
     }
 
     /// Obtém uma variável local, expandindo o vetor se necessário.

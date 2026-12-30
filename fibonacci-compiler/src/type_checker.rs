@@ -265,6 +265,21 @@ impl TypeChecker {
                 self.verificar_expressao(expressao)?;
                 Ok(())
             }
+            Comando::While { condicao, corpo } => {
+                let tipo_condicao = self.verificar_expressao(condicao)?;
+                if !matches!(tipo_condicao, Tipo::Primitivo(TipoPrimitivo::Bool)) {
+                    return Err(ErroTipo::novo(&format!(
+                        "Condição do 'while' deve ser booleana, found {:?}",
+                        tipo_condicao
+                    )));
+                }
+                self.verificar_bloco(corpo)?;
+                Ok(())
+            }
+            Comando::Loop { corpo } => {
+                self.verificar_bloco(corpo)?;
+                Ok(())
+            }
         }
     }
 
@@ -572,6 +587,19 @@ impl TypeChecker {
                 }
                 Comando::Expressao(e) => {
                     ultimo_tipo = self.verificar_expressao(e)?;
+                }
+                Comando::While { condicao, corpo } => {
+                    let tipo_condicao = self.verificar_expressao(condicao)?;
+                    if !matches!(tipo_condicao, Tipo::Primitivo(TipoPrimitivo::Bool)) {
+                        return Err(ErroTipo::novo(&format!(
+                            "Condição do 'while' deve ser booleana, found {:?}",
+                            tipo_condicao
+                        )));
+                    }
+                    ultimo_tipo = self.verificar_bloco_como_expressao(corpo)?;
+                }
+                Comando::Loop { corpo } => {
+                    ultimo_tipo = self.verificar_bloco_como_expressao(corpo)?;
                 }
             }
         }

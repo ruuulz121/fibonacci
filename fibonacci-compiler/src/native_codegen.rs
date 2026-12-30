@@ -539,6 +539,34 @@ impl NativeCodegen {
                 Ok(categoria_final)
             }
             Comando::Expressao(expr) => self.compilar_expressao(expr),
+            Comando::While { condicao, corpo } => {
+                let cat_cond = self.compilar_expressao(condicao)?;
+                if !cat_cond.eh_float() && cat_cond != Categoria::Booleano {
+                    return Err("condição do 'while' deve ser booleana ou numérica".to_string());
+                }
+                let rot_inicio = self.emissor.rotulo_unico("loop_while_inicio");
+                let rot_fim = self.emissor.rotulo_unico("loop_while_fim");
+                self.emissor.rotulo(&rot_inicio);
+                // Testa se a condição é zero (falso).
+                self.emissor.test_reg_reg(Reg::Rax, Reg::Rax);
+                // PuloSeFalso: se condição falsa (zero), sai do loop.
+                self.emissor.jcc_alvo(Cond::E, &rot_fim);
+                self.compilar_bloco(corpo)?;
+                // Pulo de volta para o início.
+                self.emissor.jmp_alvo(&rot_inicio);
+                self.emissor.rotulo(&rot_fim);
+                Ok(Categoria::Unidade)
+            }
+            Comando::Loop { corpo } => {
+                let rot_inicio = self.emissor.rotulo_unico("loop_inicio");
+                let rot_fim = self.emissor.rotulo_unico("loop_fim");
+                self.emissor.rotulo(&rot_inicio);
+                self.compilar_bloco(corpo)?;
+                // Pulo de volta para o início (loop infinito).
+                self.emissor.jmp_alvo(&rot_inicio);
+                self.emissor.rotulo(&rot_fim);
+                Ok(Categoria::Unidade)
+            }
         }
     }
 

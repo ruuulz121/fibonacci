@@ -202,8 +202,8 @@ impl Compilador {
     }
 
     fn compilar_bloco(&mut self, bloco: &Bloco) -> Result<(), ErroCompilacao> {
-        for comando in &bloco.comandos {
-            self.compilar_comando(comando)?;
+        for (idx, comando) in bloco.comandos.iter().enumerate() {
+                self.compilar_comando(comando)?;
         }
         Ok(())
     }
@@ -233,6 +233,48 @@ impl Compilador {
                         self.emitir_instrucao(Instrucao::Pop, 0);
                     }
                 }
+                Ok(())
+            }
+            Comando::While { condicao, corpo } => {
+                // Marca o início do loop (volta para cá após cada iteração).
+                let pos_inicio_loop = self.chunk.codigo.len();
+
+                self.compilar_expressao(condicao)?;
+                // Se a condição for falsa, sai do loop.
+                let pos_sair = self.emitir_salto(Instrucao::PuloSeFalso);
+                self.compilar_bloco(corpo)?;
+                // Salta de volta para o início do loop.
+                let pos_volta = self.emitir_salto(Instrucao::Pulo);
+                // Deslocamento relativo: do byte após o operando do Pulo até o início do loop.
+                let deslocamento_volta = pos_inicio_loop as i64 - (pos_volta as i64 + 2);
+                if deslocamento_volta < i16::MIN as i64 || deslocamento_volta > i16::MAX as i64 {
+                    return Err(ErroCompilacao::novo(
+                        "loop 'while' excede o limite de salto relativo de 16 bits",
+                    ));
+                }
+                let bytes = (deslocamento_volta as i16).to_le_bytes();
+                self.chunk.codigo[pos_volta] = bytes[0];
+                self.chunk.codigo[pos_volta + 1] = bytes[1];
+                // Corrigir o salto de saída (PuloSeFalso) para apontar para depois do Pulo.
+                self.corrigir_salto(pos_sair);
+                Ok(())
+            }
+            Comando::Loop { corpo } => {
+                // Marca o início do loop infinito.
+                let pos_inicio_loop = self.chunk.codigo.len();
+                self.compilar_bloco(corpo)?;
+                // Salta de volta para o início (loop infinito).
+                let pos_volta = self.emitir_salto(Instrucao::Pulo);
+                // Deslocamento relativo: do byte após o operando do Pulo até o início do loop.
+                let deslocamento_volta = pos_inicio_loop as i64 - (pos_volta as i64 + 2);
+                if deslocamento_volta < i16::MIN as i64 || deslocamento_volta > i16::MAX as i64 {
+                    return Err(ErroCompilacao::novo(
+                        "loop 'loop' excede o limite de salto relativo de 16 bits",
+                    ));
+                }
+                let bytes = (deslocamento_volta as i16).to_le_bytes();
+                self.chunk.codigo[pos_volta] = bytes[0];
+                self.chunk.codigo[pos_volta + 1] = bytes[1];
                 Ok(())
             }
         }
@@ -547,8 +589,6 @@ impl Compilador {
         let alvo = self.chunk.codigo.len() as i64;
         let deslocamento = alvo - proxima_instrucao as i64;
         if deslocamento < i16::MIN as i64 || deslocamento > i16::MAX as i64 {
-            // O compilador não propaga erro aqui; registra um salto nulo e
-            // deixa a validação para o chamador (programas cabem em 32 KiB).
             let nulo = 0u16.to_le_bytes();
             self.chunk.codigo[posicao] = nulo[0];
             self.chunk.codigo[posicao + 1] = nulo[1];
