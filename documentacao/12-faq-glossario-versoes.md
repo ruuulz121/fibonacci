@@ -52,7 +52,7 @@ O projeto segue versionamento semântico simplificado (`MAJOR.MINOR.PATCH`):
 - **MINOR**: novos recursos retrocompatíveis.
 - **PATCH**: correções de bugs retrocompatíveis.
 
-Versão atual: **0.7.1** (pré-lançamento, API instável).
+Versão atual: **0.7.2** (pré-lançamento, API instável).
 
 ## 12.4 Changelog
 
@@ -94,7 +94,12 @@ Versão atual: **0.7.1** (pré-lançamento, API instável).
 - Programas sem `extern "C"` continuam gerando ELF64 estático e autocontido, sem libc.
 - Correções: tamanho de frame nativo baseado no pico de slots, salto relativo de 16 bits na VM, `print`/`println` e atribuições/atribuições compostas em variáveis locais na VM.
 
-### v0.7.1 (atual)
+### v0.7.2 (atual)
+- **`array_empurrar` retorna o tipo correto** (o array passado como primeiro argumento, não `Unit`); antes isso causava erro de tipo ao indexar o resultado.
+- **7 testes de integração de Arrays/Structs** (`tests/arrays_structs_integracao.rs`): criação, indexação, tamanho, empurrar, campos mistos, erros sem travar.
+- **Testes paralelos estáveis**: contador atômico nos nomes de arquivos temporários (evita colisão ao rodar em paralelo).
+
+### v0.7.1 (entregue)
 - **Builds pré-compilados do compilador** para os três sistemas: Linux x86_64 (musl estático), macOS x86_64 e Windows x86_64 (PE32+ via Zig/MinGW).
 - **Shim `dlopen`/`dlsym`/`dlerror` no Windows** sobre `LoadLibraryA`/`GetProcAddress`, permitindo que o FFI e o compilador linkem no Windows.
 - Correção: `dl` linkado apenas no Linux glibc (não no musl, onde faz parte do libc).

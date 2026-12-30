@@ -4,15 +4,20 @@
 
 use std::io::Write;
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static CONTADOR: AtomicU64 = AtomicU64::new(0);
 
 fn binario_fib() -> &'static str {
     env!("CARGO_BIN_EXE_fib")
 }
 
 fn executar_fonte(codigo: &str) -> (bool, String, String) {
+    let n = CONTADOR.fetch_add(1, Ordering::SeqCst);
     let arquivo = std::env::temp_dir().join(format!(
-        "fib_float_teste_{}_{}.fib",
+        "fib_float_teste_{}_{}_{}.fib",
         std::process::id(),
+        n,
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())

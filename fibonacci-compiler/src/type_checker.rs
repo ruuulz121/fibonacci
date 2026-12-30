@@ -308,6 +308,15 @@ impl TypeChecker {
                 // Funções built-in aceitam qualquer tipo nos argumentos
                 if let Expressao::Identificador(nome) = funcao.as_ref() {
                     if nome == "print" || nome == "println" || nome == "send" || nome == "recv" || nome == "canal_novo" || nome == "ler_linha" || nome == "string_para_inteiro" || nome == "inteiro_para_string" || nome == "array_tamanho" || nome == "array_empurrar" {
+                        // array_empurrar retorna o mesmo tipo do array (primeiro arg).
+                        if nome == "array_empurrar" {
+                            if argumentos.len() != 2 {
+                                return Err(ErroTipo::novo("array_empurrar espera 2 argumentos (array, item)"));
+                            }
+                            let tipo_array = self.verificar_expressao(&argumentos[0])?;
+                            let _tipo_item = self.verificar_expressao(&argumentos[1])?;
+                            return Ok(tipo_array);
+                        }
                         for arg in argumentos {
                             self.verificar_expressao(arg)?;
                         }
@@ -317,7 +326,6 @@ impl TypeChecker {
                             "string_para_inteiro" => return Ok(Tipo::Primitivo(TipoPrimitivo::I64)),
                             "inteiro_para_string" => return Ok(Tipo::Primitivo(TipoPrimitivo::String)),
                             "array_tamanho" => return Ok(Tipo::Primitivo(TipoPrimitivo::I64)),
-                            "array_empurrar" => return Ok(Tipo::Primitivo(TipoPrimitivo::Unidade)),
                             _ => return Ok(Tipo::Primitivo(TipoPrimitivo::Unidade)),
                         }
                     }
