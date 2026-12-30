@@ -466,7 +466,17 @@ impl TypeChecker {
                 let mut tipos_tratamentos = Vec::new();
                 for (padrao, corpo) in tratamentos {
                     self.verificar_pattern(padrao, &t_bloco)?;
+                    // Se o padrão é um identificador, vincular a variável no escopo do handler.
+                    // Usamos o tipo do bloco (t_bloco) como tipo do erro para simplificar.
+                    if let Pattern::Identificador(nome) = padrao {
+                        self.contexto.definir_variavel(nome.as_str(), t_bloco.clone());
+                    }
                     tipos_tratamentos.push(self.verificar_bloco_como_expressao(corpo)?);
+                    // Remove a variável do escopo após o handler.
+                    if let Pattern::Identificador(nome) = padrao {
+                        // Simplificado: não removemos, mas em implementação completa deveria ser escopo aninhado.
+                        let _ = nome;
+                    }
                 }
                 let t_senao = match senao {
                     Some(b) => self.verificar_bloco_como_expressao(b)?,

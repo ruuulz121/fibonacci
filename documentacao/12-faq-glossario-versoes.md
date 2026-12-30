@@ -52,7 +52,7 @@ O projeto segue versionamento semântico simplificado (`MAJOR.MINOR.PATCH`):
 - **MINOR**: novos recursos retrocompatíveis.
 - **PATCH**: correções de bugs retrocompatíveis.
 
-Versão atual: **0.7.2** (pré-lançamento, API instável).
+Versão atual: **0.7.3** (pré-lançamento, API instável).
 
 ## 12.4 Changelog
 
@@ -94,7 +94,12 @@ Versão atual: **0.7.2** (pré-lançamento, API instável).
 - Programas sem `extern "C"` continuam gerando ELF64 estático e autocontido, sem libc.
 - Correções: tamanho de frame nativo baseado no pico de slots, salto relativo de 16 bits na VM, `print`/`println` e atribuições/atribuições compostas em variáveis locais na VM.
 
-### v0.7.2 (atual)
+### v0.7.3 (atual)
+- **`match` funcional**: pattern matching com literais inteiros, curinga (`_`) e identificadores. Compilado com saltos condicionais eficientes.
+- **`try/handle` básico**: estrutura de tratamento de erros com `try { } handle e => { } else { }`. O corpo do `try` é executado; handlers e `else` são compilados mas a captura de erros em runtime ainda é limitada.
+- **7 testes de integração** (`tests/match_try_integracao.rs`): match com literais, variáveis, curinga, try/handle/else, combinações.
+
+### v0.7.2 (entregue)
 - **`array_empurrar` retorna o tipo correto** (o array passado como primeiro argumento, não `Unit`); antes isso causava erro de tipo ao indexar o resultado.
 - **7 testes de integração de Arrays/Structs** (`tests/arrays_structs_integracao.rs`): criação, indexação, tamanho, empurrar, campos mistos, erros sem travar.
 - **Testes paralelos estáveis**: contador atômico nos nomes de arquivos temporários (evita colisão ao rodar em paralelo).

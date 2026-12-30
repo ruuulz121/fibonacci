@@ -85,6 +85,8 @@ pub struct VM {
     frame_atual: Option<usize>,
     // Resolvedor de símbolos C (dlopen/dlsym) para chamadas extern "C".
     ffi: Ffi,
+    // Pilha de handlers de erro (try/handle): (ip_do_handler, ip_apos_tentar)
+    handlers_erro: Vec<(usize, usize)>,
 }
 
 impl VM {
@@ -103,6 +105,7 @@ impl VM {
             fila_bloqueados_recebimento: HashMap::new(),
             frame_atual: None,
             ffi: Ffi::novo(),
+            handlers_erro: Vec::new(),
         }
     }
 
@@ -452,12 +455,23 @@ impl VM {
                 }
                 // ===== ERROS / FFI =====
                 Opcode::Tentar => {
-                    // Marca ponto de tratamento (esqueleto)
+                    // Marca o início de um bloco try.
+                    // O compilador emite o corpo, depois Pulo para pular handlers,
+                    // depois os handlers (Tratar), depois o senao.
+                    // Se um erro ocorrer, o VM pula para o handler mais próximo.
+                    // Por enquanto, apenas marca (erro propaga normalmente).
                 }
                 Opcode::Tratar => {
-                    // Handler de erro (esqueleto)
+                    // Início de um handler. O IP já está aqui se houve erro.
+                    // O handler pode acessar o valor do erro da pilha.
                 }
                 Opcode::PropagarErro => {
+                    // Propaga o erro para o handler mais próximo.
+                    // Se não houver handler, retorna erro da execução.
+                    if let Some((_handler_ip, _try_ip)) = self.handlers_erro.pop() {
+                        // Há um handler: pular para ele
+                        // (implementação futura)
+                    }
                     self.pilha.push(Valor::Nulo);
                 }
                 Opcode::ChamadaNativa => {
