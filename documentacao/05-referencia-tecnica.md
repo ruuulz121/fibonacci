@@ -126,8 +126,12 @@ operador_atribuicao = "=" | "+=" | "-=" | "*=" | "/=" | "%=" ;
 
 expressao_condicional
     = "if" expressao bloco [ "else" ( expressao_condicional | bloco ) ]
+    | expressao_match
     | expressao_logico_ou
     ;
+
+expressao_match
+    = "match" expressao "{" { padrao "=>" expressao ";" } "_" "=>" expressao ";" "}" ;
 
 expressao_logico_ou = expressao_logico_e { "||" expressao_logico_e } ;
 

@@ -35,6 +35,37 @@ io::print(nome);
 io::print("\n");
 ```
 
+### `string_para_inteiro(texto: string): i64`
+Converte uma string para inteiro. Retorna `null` se a conversão falhar.
+
+```fibonacci
+let n = string_para_inteiro("42");  // 42
+let m = string_para_inteiro("abc");  // null
+```
+
+### `inteiro_para_string(valor: i64): string`
+Converte um inteiro para string.
+
+```fibonacci
+let s = inteiro_para_string(100);  // "100"
+```
+
+### `array_tamanho(arr: []): i64`
+Retorna o número de elementos de um array.
+
+```fibonacci
+let arr = [1, 2, 3];
+print(array_tamanho(arr));  // 3
+```
+
+### `array_empurrar(arr: [], item: any): []`
+Adiciona um item ao final do array e retorna o array modificado.
+
+```fibonacci
+let arr = [1, 2];
+let arr2 = array_empurrar(arr, 3);  // [1, 2, 3]
+```
+
 ## 6.2 Módulo `json`
 
 Codificação e decodificação JSON.
@@ -149,6 +180,18 @@ fn test_soma(): Unit {
 
 ### `test::assert_vazio(valor: any): Unit`
 Verifica se um valor é `null` ou `Unit`.
+
+### Arrays `[...]`
+
+Arrays são coleções ordenadas de elementos do mesmo tipo.
+
+```fibonacci
+let numeros = [1, 2, 3, 4, 5];
+print(numeros[0]);  // 1
+print(numeros[2]);  // 3
+```
+
+Arrays são imutáveis em tamanho. Para adicionar elementos, use `array_empurrar()`.
 
 ## 6.7 Módulo `collections`
 

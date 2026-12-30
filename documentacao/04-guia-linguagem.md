@@ -268,6 +268,27 @@ async fn buscar(id: i32): string {
 }
 ```
 
+### Arrays
+
+Arrays são coleções ordenadas de elementos do mesmo tipo:
+
+```fibonacci
+let numeros = [10, 20, 30, 40, 50];
+print(numeros[0]);  // 10
+print(numeros[3]);  // 40
+```
+
+O índice começa em 0. Acesse elementos com `array[indice]`.
+
+### Conversões de tipo
+
+```fibonacci
+let n = string_para_inteiro("42");  // 42 (i64)
+let s = inteiro_para_string(100);   // "100" (string)
+```
+
+`string_para_inteiro` retorna `null` se a string não for um número válido.
+
 ### Erros comuns
 
 | Erro | Causa | Solução |
