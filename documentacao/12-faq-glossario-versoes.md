@@ -52,7 +52,7 @@ O projeto segue versionamento semântico simplificado (`MAJOR.MINOR.PATCH`):
 - **MINOR**: novos recursos retrocompatíveis.
 - **PATCH**: correções de bugs retrocompatíveis.
 
-Versão atual: **0.5.6** (pré-lançamento, API instável).
+Versão atual: **0.5.7** (pré-lançamento, API instável).
 
 ## 12.4 Changelog
 
@@ -94,7 +94,11 @@ Versão atual: **0.5.6** (pré-lançamento, API instável).
 - Programas sem `extern "C"` continuam gerando ELF64 estático e autocontido, sem libc.
 - Correções: tamanho de frame nativo baseado no pico de slots, salto relativo de 16 bits na VM, `print`/`println` e atribuições/atribuições compostas em variáveis locais na VM.
 
-### v0.5.6 (atual)
+### v0.5.7 (atual)
+- **Documentação de versionamento SemVer**: MAJOR.MINOR.PATCH com exemplos de quando usar cada um.
+- **Lista de recursos não implementados**: Arrays (`CriarArray`/`Índice`), Structs (`CriarEstrutura`/`AcessoCampo`), `match` (esqueleto), `io::ler_linha()` (não implementado), `string_para_inteiro`/`inteiro_para_string`/`array_empurrar` (registrados sem corpo).
+
+### v0.5.6 (entregue)
 - **Laços de repetição `while` e `loop`**: suporte a laços com saltos relativos de 16 bits.
 - Implementado em: `ast.rs` (novos variantes `Comando::While` e `Comando::Loop`), `parser.rs` (`parse_while_comando`, `parse_loop_comando`), `type_checker.rs` (validação de condição booleana para `while`), `compiler.rs` (emissão de saltos `Pulo`/`PuloSeFalso`), `vm.rs` (execução de saltos relativos com `i16` com sinal).
 - Correção crítica: `ler_endereço()` na VM agora retorna `i16` com sinal, permitindo saltos para trás (necessários para laços).
