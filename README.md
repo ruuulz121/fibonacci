@@ -1,6 +1,6 @@
 # fibonacci
 
-Linguagem de programação fibonacci e seu compilador `fib` (versão **0.6.0**), escritos em Rust usando apenas a biblioteca padrão (`std`).
+Linguagem de programação fibonacci e seu compilador `fib` (versão **0.7.0**), escritos em Rust usando apenas a biblioteca padrão (`std`).
 
 ## Recursos
 
@@ -57,6 +57,7 @@ Consulte `documentacao/01-introducao.md` e `fibonacci-compiler/FERRAMENTAS.md` p
 
 ## Changelog resumido
 
+- **v0.7.0** — Ponto flutuante robusto na VM: promoção automática int/float, formatação limpa, 6 testes de integração; backend nativo macOS Mach-O experimental.
 - **v0.6.0** — Arrays `[...]` com indexação, structs com campos, `match` com padrões, `string_para_inteiro`, `inteiro_para_string`, `array_empurrar`, `array_tamanho`.
 - **v0.5.7** — Documentação de SemVer (MAJOR.MINOR.PATCH) e lista de recursos não implementados.
 - **v0.5.6** — Laços de repetição `while` e `loop` com saltos relativos de 16 bits.
@@ -92,73 +93,3 @@ Os seguintes itens estão registrados no código mas **não têm implementação
 - Binários nativos gerados em uma plataforma não rodam em outra; execute `fib run` para portabilidade ou compile no alvo desejado.
 - VM: sem mistura de argumentos inteiros/ponteiros e flutuantes na mesma chamada FFI.
 - Nativo: sem argumentos na pilha, sem `argc`/`argv`, sem `struct`/`enum`/arrays/globais.
-
----
-
-## Programa: sequencia de Fibonacci (`.fib`)
-
-Adicionado a este repositório como exemplo de uso da linguagem.
-
-### Arquivos
-
-| Arquivo | Descrição |
-|---------|-----------|
-| `fibonacci.fib` | Programa na linguagem Fibonacci: versão iterativa (O(n)), recursiva (didática) e impressão da sequência de F(0) até F(n). |
-| `fibonacci.py` | Referência equivalente em Python para comparação e testes rápidos. |
-| `README.md` | Este arquivo. |
-| `MEMORIAS_FIBONACCI.md` | Memória consolidada de toda a pasta `documentacao/` do repositório. |
-
-### O que o programa `fibonacci.fib` faz
-
-1. Lê uma posição `n` do usuário (`ler_linha()` + `string_para_inteiro()`).
-2. Calcula `F(n)` usando a abordagem **iterativa** (O(n)).
-3. Imprime toda a sequência de `F(0)` até `F(n)`.
-4. Calcula `F(n)` usando a abordagem **recursiva** (O(2^n), didática).
-
-### Exemplo de execução
-
-```
-========================================
-  SEQUÊNCIA DE FIBONACCI
-  Linguagem Fibonacci v0.5.3
-========================================
-
-  Digite a posição n: 10
-
-  Resultado (iterativo):
-  F(10) = 55
-
-  Sequência de F(0) até F(10):
-========================================
-  F(0) = 0
-  F(1) = 1
-  F(2) = 1
-  F(3) = 2
-  F(4) = 3
-  F(5) = 5
-  F(6) = 8
-  F(7) = 13
-  F(8) = 21
-  F(9) = 34
-  F(10) = 55
-========================================
-
-  Resultado (recursivo) de F(10) = 55
-
-========================================
-  Fim do programa Fibonacci.
-========================================
-```
-
-### Funcionalidades da linguagem demonstradas
-
-- `fn` para definição de funções
-- `let` / `let mut` para variáveis imutáveis e mutáveis
-- Tipos `i64`, `string`, `Unit`
-- Estruturas `if / else if / else` e `while`
-- Entrada/saída com `print`, `println`, `ler_linha()`, `string_para_inteiro()`
-- Recursividade
-
-## Memórias da documentação
-
-Todo o conteúdo da pasta `documentacao/` (introdução, instalação, primeiros passos, guia da linguagem, referência técnica, biblioteca padrão, ferramentas, guias práticos, catálogo de erros, boas práticas, receitas, FAQ/glossário/versões, gráficos) foi consolidado em `MEMORIAS_FIBONACCI.md` e está disponível neste repositório.

@@ -52,7 +52,7 @@ O projeto segue versionamento semântico simplificado (`MAJOR.MINOR.PATCH`):
 - **MINOR**: novos recursos retrocompatíveis.
 - **PATCH**: correções de bugs retrocompatíveis.
 
-Versão atual: **0.6.0** (pré-lançamento, API instável).
+Versão atual: **0.7.0** (pré-lançamento, API instável).
 
 ## 12.4 Changelog
 
@@ -94,7 +94,13 @@ Versão atual: **0.6.0** (pré-lançamento, API instável).
 - Programas sem `extern "C"` continuam gerando ELF64 estático e autocontido, sem libc.
 - Correções: tamanho de frame nativo baseado no pico de slots, salto relativo de 16 bits na VM, `print`/`println` e atribuições/atribuições compostas em variáveis locais na VM.
 
-### v0.6.0 (atual)
+### v0.7.0 (atual)
+- **Ponto flutuante robusto na VM**: aritmética `f32`/`f64` completa.
+- **Promoção automática int/float** e comparações mistas.
+- **Formatação limpa de floats** e 6 testes de integração.
+- **Backend nativo macOS Mach-O** (experimental).
+
+### v0.6.0 (entregue)
 - **Arrays `[...]`**: `CriarArray`, `Índice` (leitura de elementos), `array_tamanho`, `array_empurrar`.
 - **Structs**: `CriarEstrutura`, `AcessoCampo` (leitura de campos).
 - **`match`**: implementação completa com saltos condicionais para padrões literal inteiro, curinga `_` e identificador.

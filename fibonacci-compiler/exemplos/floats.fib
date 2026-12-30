@@ -1,0 +1,66 @@
+// Exemplo de ponto flutuante f32/f64 na VM (v0.7.0).
+//
+// Demonstra aritmética, comparações, funções, mistura com inteiros,
+// loops e formatação limpa de floats.
+//
+// Executar: fib run exemplos/floats.fib
+
+package exemplo_floats;
+
+fn quadrado(x: f64): f64 {
+    return x * x;
+}
+
+fn media(a: f64, b: f64): f64 {
+    return (a + b) / 2.0;
+}
+
+fn main(): Unit {
+    let pi: f64 = 3.14159;
+    let raio: f64 = 2.0;
+    let area: f64 = pi * raio * raio;
+    print("area do circulo: ");
+    print(area);
+    print("\n");
+
+    print("quadrado(5.0): ");
+    print(quadrado(5.0));
+    print("\n");
+
+    print("media(3.0, 7.0): ");
+    print(media(3.0, 7.0));
+    print("\n");
+
+    // Mistura int + float: o inteiro é promovido para f64.
+    let misto: f64 = 2.5 + 3;
+    print("2.5 + 3 = ");
+    print(misto);
+    print("\n");
+
+    // Acumulador em loop.
+    let total: f64 = 0.0;
+    let i: i32 = 0;
+    while i < 4 {
+        total = total + 1.25;
+        i = i + 1;
+    }
+    print("4 x 1.25 = ");
+    print(total);
+    print("\n");
+
+    // Comparação.
+    let temperatura: f64 = 36.5;
+    if temperatura > 37.0 {
+        print("febre\n");
+    } else {
+        print("temperatura normal\n");
+    }
+
+    // Divisão e resto.
+    print("7.0 / 2.0 = ");
+    print(7.0 / 2.0);
+    print("\n");
+    print("10.5 % 3.0 = ");
+    print(10.5 % 3.0);
+    print("\n");
+}

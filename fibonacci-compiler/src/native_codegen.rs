@@ -1,0 +1,2011 @@
+//! Gerador de código nativo x86_64 para fibonacci (v0.5.3).
+//!
+//! Emite binários ELF64 para Linux x86_64 sem ferramentas externas:
+//! - Programas sem funções `extern "C"`: ELF executável estático e
+//!   autocontido, usando apenas syscalls Linux diretas (sem libc).
+//! - Programas com funções `extern "C"`: ELF executável dinâmico com
+//!   `.interp`, `.dynsym`/`.dynstr`, `.hash`, `.rela.dyn` (`R_X86_64_GLOB_DAT`),
+//!   `.got` e stubs PLT; o carregador dinâmico do Linux resolve os símbolos
+//!   em `libc.so.6`.
+//!
+//! Todos os binários incluem seções `.symtab`/`.strtab`/`.shstrtab` e tabela
+//! de cabeçalhos de seção. O ponto de entrada é `_start`, que chama `main` e
+//! encerra o processo via syscall `exit(60)` com o valor retornado por `main`.
+//!
+//! Subconjunto da linguagem suportado no código nativo nesta versão:
+//! funções, parâmetros e variáveis locais escalares (inteiros, floats, bool,
+//! char, string e ponteiros FFI), aritmética/comparações/lógica, `if/else`,
+//! atribuições, `return`, chamadas internas, `print`/`println` e chamadas FFI.
+//! Structs, enums, arrays, canais, closures e globais não são suportados.
+
+use crate::ast::*;
+use crate::native_asm::{Cond, Emissor, Fixup, Reg};
+use std::collections::HashMap;
+use std::fs;
+
+use crate::native_backend::FormatoObjeto;
+
+const BASE_VA: u64 = 0x400000;
+const PAGE_SIZE: usize = 0x1000;
+
+const REGS_ARG_GPR: [Reg; 6] = [Reg::Rdi, Reg::Rsi, Reg::Rdx, Reg::Rcx, Reg::R8, Reg::R9];
+
+/// Categoria de valor usada pelo gerador nativo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Categoria {
+    Inteiro,
+    Booleano,
+    Caractere,
+    Flutuante,
+    Texto,
+    Ponteiro,
+    Unidade,
+}
+
+impl Categoria {
+    fn eh_float(self) -> bool {
+        matches!(self, Categoria::Flutuante)
+    }
+}
+
+fn eh_tipo_byte(t: &Tipo) -> bool {
+    matches!(
+        t,
+        Tipo::Primitivo(TipoPrimitivo::U8 | TipoPrimitivo::I8 | TipoPrimitivo::Char)
+    )
+}
+
+/// Converte um tipo da linguagem na categoria interna do gerador nativo.
+fn categoria_do_tipo(t: &Tipo) -> Result<Categoria, String> {
+    match t {
+        Tipo::Primitivo(p) => Ok(match p {
+            TipoPrimitivo::I8
+            | TipoPrimitivo::I16
+            | TipoPrimitivo::I32
+            | TipoPrimitivo::I64
+            | TipoPrimitivo::U8
+            | TipoPrimitivo::U16
+            | TipoPrimitivo::U32
+            | TipoPrimitivo::U64 => Categoria::Inteiro,
+            TipoPrimitivo::F32 | TipoPrimitivo::F64 => Categoria::Flutuante,
+            TipoPrimitivo::Bool => Categoria::Booleano,
+            TipoPrimitivo::Char => Categoria::Caractere,
+            TipoPrimitivo::String => Categoria::Texto,
+            TipoPrimitivo::Nulo => Categoria::Ponteiro,
+            TipoPrimitivo::Unidade => Categoria::Unidade,
+        }),
+        Tipo::Ponteiro(interno) => {
+            if eh_tipo_byte(interno) {
+                Ok(Categoria::Texto)
+            } else {
+                Ok(Categoria::Ponteiro)
+            }
+        }
+        outro => Err(format!(
+            "tipo {:?} não é suportado em código nativo (apenas escalares, strings e ponteiros)",
+            outro
+        )),
+    }
+}
+
+fn alinhar(v: usize, a: usize) -> usize {
+    (v + a - 1) & !(a - 1)
+}
+
+fn desloc_slot(slot: usize) -> i32 {
+    -((slot * 8) as i32)
+}
+
+#[derive(Debug, Clone)]
+struct Assinatura {
+    params: Vec<Tipo>,
+    retorno: Tipo,
+    variadica: bool,
+    externa: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ExternoNativo {
+    pub(crate) nome: String,
+}
+
+#[derive(Debug, Clone)]
+struct VarLocal {
+    slot: usize,
+    categoria: Categoria,
+}
+
+/// Gerador de código nativo x86_64 + empacotador ELF64 / Mach-O.
+pub struct NativeCodegen {
+    emissor: Emissor,
+    rodata: Vec<u8>,
+    strings: HashMap<String, usize>,
+    dados: Vec<u8>,
+    tamanho_bss: u64,
+    funcoes: HashMap<String, Assinatura>,
+    externas: Vec<ExternoNativo>,
+    externas_indice: HashMap<String, usize>,
+    funcoes_definidas: Vec<String>,
+    rotinas_auxiliares: Vec<String>,
+    escopos: Vec<HashMap<String, VarLocal>>,
+    slot_atual: usize,
+    max_slots: usize,
+    rotulo_retorno: String,
+    cat_retorno: Categoria,
+    rotulos_plt: HashMap<String, usize>,
+    plt: Vec<u8>,
+    finalizado: bool,
+    formato: FormatoObjeto,
+}
+
+impl NativeCodegen {
+    pub fn novo() -> Self {
+        Self::com_formato(FormatoObjeto::Elf64)
+    }
+
+    pub fn com_formato(formato: FormatoObjeto) -> Self {
+        Self {
+            emissor: Emissor::novo(),
+            rodata: Vec::new(),
+            strings: HashMap::new(),
+            dados: Vec::new(),
+            tamanho_bss: 0,
+            funcoes: HashMap::new(),
+            externas: Vec::new(),
+            externas_indice: HashMap::new(),
+            funcoes_definidas: Vec::new(),
+            rotinas_auxiliares: Vec::new(),
+            escopos: Vec::new(),
+            slot_atual: 0,
+            max_slots: 0,
+            rotulo_retorno: String::new(),
+            cat_retorno: Categoria::Unidade,
+            rotulos_plt: HashMap::new(),
+            plt: Vec::new(),
+            finalizado: false,
+            formato,
+        }
+    }
+
+    // --------- API pública ---------
+
+    /// Retorna os bytes de código gerados no emissor.
+    pub fn codigo_bytes(&self) -> &[u8] {
+        &self.emissor.bytes
+    }
+
+    /// Retorna os rótulos do emissor.
+    pub fn codigo_rotulos(&self) -> &HashMap<String, usize> {
+        &self.emissor.rotulos
+    }
+
+    /// Retorna os fixups pendentes do emissor.
+    pub fn codigo_fixups(&self) -> &[Fixup] {
+        &self.emissor.fixups
+    }
+
+    /// Retorna os dados somente-leitura (rodata).
+    pub fn rodata_bytes(&self) -> &[u8] {
+        &self.rodata
+    }
+
+    /// Retorna os dados inicializados (.data).
+    pub fn dados_bytes(&self) -> &[u8] {
+        &self.dados
+    }
+
+    /// Retorna o tamanho do BSS não inicializado.
+    pub fn tamanho_bss(&self) -> u64 {
+        self.tamanho_bss
+    }
+
+    /// Retorna as declarações de funções externas.
+    pub fn externas(&self) -> &[ExternoNativo] {
+        &self.externas
+    }
+
+    /// Retorna os rótulos de stubs PLT.
+    pub fn rotulos_plt(&self) -> &HashMap<String, usize> {
+        &self.rotulos_plt
+    }
+
+    /// Retorna os bytes dos stubs PLT.
+    pub fn plt_bytes(&self) -> &[u8] {
+        &self.plt
+    }
+
+    /// Retorna as funções definidas.
+    pub fn funcoes_definidas(&self) -> &[String] {
+        &self.funcoes_definidas
+    }
+
+    /// Retorna as rotinas auxiliares.
+    pub fn rotinas_auxiliares(&self) -> &[String] {
+        &self.rotinas_auxiliares
+    }
+
+    /// Verifica se o gerador foi finalizado.
+    pub fn esta_finalizado(&self) -> bool {
+        self.finalizado
+    }
+
+    /// Compila todas as declarações de nível superior e finaliza o módulo
+    /// (rotinas nativas, `_start` e stubs PLT).
+    pub fn compilar_programa(
+        &mut self,
+        formato: FormatoObjeto,
+        declaracoes: &[Declaracao],
+    ) -> Result<(), String> {
+        if self.finalizado {
+            return Err("compilador nativo já foi finalizado".to_string());
+        }
+        self.formato = formato;
+
+        // Primeira passagem: assinaturas de funções internas e externas.
+        for decl in declaracoes {
+            match decl {
+                Declaracao::Funcao { nome, parametros, retorno, .. } => {
+                    Self::validar_nome_funcao(nome)?;
+                    let tipo_ret = retorno
+                        .clone()
+                        .unwrap_or(Tipo::Primitivo(TipoPrimitivo::Unidade));
+                    categoria_do_tipo(&tipo_ret)?;
+                    for (_, t) in parametros {
+                        categoria_do_tipo(t)?;
+                    }
+                    self.funcoes.insert(
+                        nome.clone(),
+                        Assinatura {
+                            params: parametros.iter().map(|(_, t)| t.clone()).collect(),
+                            retorno: tipo_ret,
+                            variadica: false,
+                            externa: false,
+                        },
+                    );
+                }
+                Declaracao::FuncaoExterna {
+                    nome,
+                    biblioteca,
+                    parametros,
+                    retorno,
+                    variadica,
+                } => {
+                    if biblioteca != "C" {
+                        return Err(format!(
+                            "biblioteca externa '{}' não suportada no código nativo; use extern \"C\"",
+                            biblioteca
+                        ));
+                    }
+                    let tipo_ret = retorno
+                        .clone()
+                        .unwrap_or(Tipo::Primitivo(TipoPrimitivo::Unidade));
+                    categoria_do_tipo(&tipo_ret)?;
+                    for (_, t) in parametros {
+                        categoria_do_tipo(t)?;
+                    }
+                    if !self.externas_indice.contains_key(nome) {
+                        let idx = self.externas.len();
+                        self.externas.push(ExternoNativo { nome: nome.clone() });
+                        self.externas_indice.insert(nome.clone(), idx);
+                    }
+                    self.funcoes.insert(
+                        nome.clone(),
+                        Assinatura {
+                            params: parametros.iter().map(|(_, t)| t.clone()).collect(),
+                            retorno: tipo_ret,
+                            variadica: *variadica,
+                            externa: true,
+                        },
+                    );
+                }
+                Declaracao::VariavelGlobal { nome, .. }
+                | Declaracao::Constante { nome, .. } => {
+                    return Err(format!(
+                        "declaração global '{}' não é suportada em código nativo (v0.5.3)",
+                        nome
+                    ));
+                }
+                Declaracao::Importacao { .. }
+                | Declaracao::Estrutura { .. }
+                | Declaracao::Enumeracao { .. }
+                | Declaracao::TipoAlias { .. }
+                | Declaracao::Trait { .. }
+                | Declaracao::Impl { .. } => {
+                    // Sem efeito no código nativo; tipos não escalares falham
+                    // ao ser usados em assinaturas/expressões.
+                }
+            }
+        }
+
+        let tem_main = self
+            .funcoes
+            .get("main")
+            .map(|a| !a.externa)
+            .unwrap_or(false);
+        if !tem_main {
+            return Err("função 'main' não encontrada para o ponto de entrada".to_string());
+        }
+
+        // No macOS, adiciona declarações externas para write e exit,
+        // usadas pelas rotinas auxiliares em vez de syscalls diretas.
+        if self.formato == FormatoObjeto::Macho64 {
+            if !self.externas_indice.contains_key("write") {
+                let idx = self.externas.len();
+                self.externas.push(ExternoNativo {
+                    nome: "write".to_string(),
+                });
+                self.externas_indice.insert("write".to_string(), idx);
+                self.funcoes.insert(
+                    "write".to_string(),
+                    Assinatura {
+                        params: vec![
+                            Tipo::Primitivo(TipoPrimitivo::I32),
+                            Tipo::Ponteiro(Box::new(Tipo::Primitivo(TipoPrimitivo::U8))),
+                            Tipo::Primitivo(TipoPrimitivo::I64),
+                        ],
+                        retorno: Tipo::Primitivo(TipoPrimitivo::I32),
+                        variadica: false,
+                        externa: true,
+                    },
+                );
+            }
+            if !self.externas_indice.contains_key("exit") {
+                let idx = self.externas.len();
+                self.externas.push(ExternoNativo {
+                    nome: "exit".to_string(),
+                });
+                self.externas_indice.insert("exit".to_string(), idx);
+                self.funcoes.insert(
+                    "exit".to_string(),
+                    Assinatura {
+                        params: vec![Tipo::Primitivo(TipoPrimitivo::I32)],
+                        retorno: Tipo::Primitivo(TipoPrimitivo::Nulo),
+                        variadica: false,
+                        externa: true,
+                    },
+                );
+            }
+        }
+
+        // Segunda passagem: compila o corpo das funções internas.
+        for decl in declaracoes {
+            if let Declaracao::Funcao { nome, parametros, corpo, retorno, .. } = decl {
+                if self.funcoes_definidas.iter().any(|n| n == nome) {
+                    return Err(format!("função '{}' declarada mais de uma vez", nome));
+                }
+                self.compilar_funcao(nome, parametros, corpo, retorno.as_ref())?;
+            }
+        }
+
+        self.finalizar()
+    }
+
+    fn validar_nome_funcao(nome: &str) -> Result<(), String> {
+        const RESERVADOS: &[&str] = &[
+            "_start",
+            "_print_int",
+            "_print_string",
+            "_print_char",
+            "_print_bool",
+            "_print_float",
+            "_print_newline",
+            "_sys_write",
+            "_sys_read",
+            "_sys_exit",
+            "_sys_open",
+            "_sys_close",
+            "_sys_mmap",
+            "_sys_munmap",
+        ];
+        if nome.starts_with("__") || RESERVADOS.contains(&nome) {
+            return Err(format!("nome de função reservado no código nativo: '{}'", nome));
+        }
+        Ok(())
+    }
+
+    /// Emite rotinas de apoio, `_start` e stubs PLT; deve ser chamado uma vez.
+    pub fn finalizar(&mut self) -> Result<(), String> {
+        if self.finalizado {
+            return Ok(());
+        }
+        if !self.funcoes_definidas.iter().any(|n| n == "main") {
+            return Err("função 'main' não compilada".to_string());
+        }
+
+        if self.formato == FormatoObjeto::Macho64 {
+            // No macOS, o ponto de entrada é `main` via LC_UNIXTHREAD,
+            // não _start. As rotinas auxiliares chamam funções externas
+            // (write, exit) em vez de fazer syscalls diretas.
+            self.emitir_rotinas_auxiliares_macos();
+        } else {
+            self.emitir_rotinas_auxiliares();
+            self.emitir_start();
+        }
+
+        // Reserva mínima em .data/.bss para que o segmento RW tenha tamanho
+        // diferente de zero mesmo em programas sem dados (evita um PT_LOAD
+        // com filesz/memsz nulos, que alguns carregadores rejeitam).
+        if self.dados.is_empty() {
+            self.dados.resize(8, 0);
+        }
+        if self.tamanho_bss == 0 {
+            self.tamanho_bss = 8;
+        }
+
+        // Stubs PLT (16 bytes cada): `jmp qword ptr [rip + disp32]` + nops.
+        self.rotulos_plt.clear();
+        self.plt.clear();
+        for (i, ext) in self.externas.iter().enumerate() {
+            self.rotulos_plt
+                .insert(format!("__plt_{}", ext.nome), i * 16);
+            self.plt.extend_from_slice(&[0xFF, 0x25, 0, 0, 0, 0]);
+            for _ in 0..10 {
+                self.plt.push(0x90);
+            }
+        }
+
+        self.finalizado = true;
+        Ok(())
+    }
+
+    /// Retorna o tamanho atual do código de máquina em bytes.
+    pub fn obter_tamanho_codigo(&self) -> usize {
+        self.emissor.len()
+    }
+
+    // --------- Compilação de funções e comandos ---------
+
+    fn compilar_funcao(
+        &mut self,
+        nome: &str,
+        parametros: &[(String, Tipo)],
+        corpo: &Bloco,
+        retorno: Option<&Tipo>,
+    ) -> Result<(), String> {
+        let tipo_ret = retorno
+            .cloned()
+            .unwrap_or(Tipo::Primitivo(TipoPrimitivo::Unidade));
+        let cat_ret = categoria_do_tipo(&tipo_ret)?;
+        let rotulo_ret = format!("__ret_{}", nome);
+
+        self.emissor.rotulo(nome);
+        self.funcoes_definidas.push(nome.to_string());
+
+        // Prólogo: push rbp; mov rbp, rsp; sub rsp, <frame> (frame corrigido depois).
+        self.emissor.push(Reg::Rbp);
+        self.emissor.mov_reg_reg(Reg::Rbp, Reg::Rsp);
+        self.emissor.bytes(&[0x48, 0x81, 0xEC]);
+        let pos_frame = self.emissor.len();
+        self.emissor.u32_le(0);
+
+        self.escopos.clear();
+        self.escopos.push(HashMap::new());
+        self.slot_atual = 0;
+        self.max_slots = 0;
+        self.rotulo_retorno = rotulo_ret.clone();
+        self.cat_retorno = cat_ret;
+
+        // Copia parâmetros dos registradores da ABI para slots locais.
+        let mut ig = 0usize;
+        let mut ix = 0usize;
+        for (nome_param, tipo_param) in parametros {
+            let cat = categoria_do_tipo(tipo_param)?;
+            let slot = self.novo_slot();
+            if cat.eh_float() {
+                if ix >= 8 {
+                    return Err(format!(
+                        "função '{}': parâmetro '{}' excede o limite de 8 parâmetros flutuantes em registradores",
+                        nome, nome_param
+                    ));
+                }
+                if matches!(tipo_param, Tipo::Primitivo(TipoPrimitivo::F32)) {
+                    // O chamador passa f32 em XMM; convertemos para f64 interno.
+                    self.emissor.cvtss2sd(ix as u8, ix as u8);
+                }
+                self.emissor.movsd_mem_xmm(Reg::Rbp, desloc_slot(slot), ix as u8);
+                ix += 1;
+            } else {
+                if ig >= 6 {
+                    return Err(format!(
+                        "função '{}': parâmetro '{}' excede o limite de 6 parâmetros inteiros em registradores",
+                        nome, nome_param
+                    ));
+                }
+                self.emissor
+                    .mov_mem_reg(Reg::Rbp, desloc_slot(slot), REGS_ARG_GPR[ig]);
+                ig += 1;
+            }
+            self.escopos.last_mut().unwrap().insert(
+                nome_param.clone(),
+                VarLocal { slot, categoria: cat },
+            );
+        }
+
+        self.compilar_bloco(corpo)?;
+
+        // Retorno padrão caso o corpo não termine em `return`.
+        if self.cat_retorno.eh_float() {
+            self.emissor.xorpd(0, 0);
+        } else {
+            self.emissor.xor_reg_reg(Reg::Rax, Reg::Rax);
+        }
+        self.emissor.rotulo(&rotulo_ret);
+        if matches!(tipo_ret, Tipo::Primitivo(TipoPrimitivo::F32)) {
+            // Convenção interna usa f64 em XMM; na saída converte para f32
+            // (o chamador faz cvtss2sd ao receber o retorno).
+            self.emissor.cvtsd2ss(0, 0);
+        }
+        self.emissor.leave();
+        self.emissor.ret();
+
+        // Corrige o tamanho do frame com base no pico de slots usados (múltiplo
+        // de 16 para manter o alinhamento da ABI antes de chamadas).
+        let frame = alinhar(self.max_slots * 8, 16) as u32;
+        let frame_bytes = frame.to_le_bytes();
+        for (i, b) in frame_bytes.iter().enumerate() {
+            self.emissor.bytes[pos_frame + i] = *b;
+        }
+        Ok(())
+    }
+
+    fn novo_slot(&mut self) -> usize {
+        self.slot_atual += 1;
+        if self.slot_atual > self.max_slots {
+            self.max_slots = self.slot_atual;
+        }
+        self.slot_atual
+    }
+
+    fn compilar_bloco(&mut self, bloco: &Bloco) -> Result<Categoria, String> {
+        self.escopos.push(HashMap::new());
+        let mut categoria = Categoria::Unidade;
+        if bloco.comandos.is_empty() {
+            self.emissor.xor_reg_reg(Reg::Rax, Reg::Rax);
+        } else {
+            for comando in &bloco.comandos {
+                categoria = self.compilar_comando(comando)?;
+            }
+        }
+        self.escopos.pop();
+        Ok(categoria)
+    }
+
+    fn compilar_comando(&mut self, cmd: &Comando) -> Result<Categoria, String> {
+        match cmd {
+            Comando::DeclaracaoLocal { nome, tipo, valor, .. } => {
+                let slot = self.novo_slot();
+                let categoria = self.compilar_expressao(valor)?;
+                let categoria_final = if let Some(t) = tipo {
+                    let esperada = categoria_do_tipo(t)?;
+                    if esperada.eh_float() != categoria.eh_float() {
+                        return Err(format!(
+                            "declaração local '{}': tipo {:?} incompatível com o valor gerado",
+                            nome, t
+                        ));
+                    }
+                    esperada
+                } else {
+                    categoria
+                };
+                self.armazenar_slot(slot, categoria);
+                self.escopos
+                    .last_mut()
+                    .ok_or_else(|| "escopo local ausente".to_string())?
+                    .insert(
+                        nome.clone(),
+                        VarLocal { slot, categoria: categoria_final },
+                    );
+                Ok(categoria_final)
+            }
+            Comando::Expressao(expr) => self.compilar_expressao(expr),
+            Comando::While { condicao, corpo } => {
+                let cat_cond = self.compilar_expressao(condicao)?;
+                if !cat_cond.eh_float() && cat_cond != Categoria::Booleano {
+                    return Err("condição do 'while' deve ser booleana ou numérica".to_string());
+                }
+                let rot_inicio = self.emissor.rotulo_unico("loop_while_inicio");
+                let rot_fim = self.emissor.rotulo_unico("loop_while_fim");
+                self.emissor.rotulo(&rot_inicio);
+                // Testa se a condição é zero (falso).
+                self.emissor.test_reg_reg(Reg::Rax, Reg::Rax);
+                // PuloSeFalso: se condição falsa (zero), sai do loop.
+                self.emissor.jcc_alvo(Cond::E, &rot_fim);
+                self.compilar_bloco(corpo)?;
+                // Pulo de volta para o início.
+                self.emissor.jmp_alvo(&rot_inicio);
+                self.emissor.rotulo(&rot_fim);
+                Ok(Categoria::Unidade)
+            }
+            Comando::Loop { corpo } => {
+                let rot_inicio = self.emissor.rotulo_unico("loop_inicio");
+                let rot_fim = self.emissor.rotulo_unico("loop_fim");
+                self.emissor.rotulo(&rot_inicio);
+                self.compilar_bloco(corpo)?;
+                // Pulo de volta para o início (loop infinito).
+                self.emissor.jmp_alvo(&rot_inicio);
+                self.emissor.rotulo(&rot_fim);
+                Ok(Categoria::Unidade)
+            }
+        }
+    }
+
+    fn resolver_variavel(&self, nome: &str) -> Option<VarLocal> {
+        for escopo in self.escopos.iter().rev() {
+            if let Some(v) = escopo.get(nome) {
+                return Some(v.clone());
+            }
+        }
+        None
+    }
+
+    fn armazenar_slot(&mut self, slot: usize, categoria: Categoria) {
+        if categoria.eh_float() {
+            self.emissor.movsd_mem_xmm(Reg::Rbp, desloc_slot(slot), 0);
+        } else {
+            self.emissor.mov_mem_reg(Reg::Rbp, desloc_slot(slot), Reg::Rax);
+        }
+    }
+
+    fn carregar_slot(&mut self, slot: usize, categoria: Categoria) {
+        if categoria.eh_float() {
+            self.emissor.movsd_xmm_mem(0, Reg::Rbp, desloc_slot(slot));
+        } else {
+            self.emissor.mov_reg_mem(Reg::Rax, Reg::Rbp, desloc_slot(slot));
+        }
+    }
+
+    // --------- Expressões ---------
+
+    fn compilar_expressao(&mut self, expr: &Expressao) -> Result<Categoria, String> {
+        match expr {
+            Expressao::Literal(lit) => self.carregar_literal(lit),
+            Expressao::Identificador(nome) => {
+                if let Some(var) = self.resolver_variavel(nome) {
+                    self.carregar_slot(var.slot, var.categoria);
+                    Ok(var.categoria)
+                } else if self.funcoes.contains_key(nome) {
+                    Err(format!(
+                        "função '{}' só pode ser usada em chamada (funções como valor não são suportadas nativamente)",
+                        nome
+                    ))
+                } else {
+                    Err(format!("variável '{}' não declarada", nome))
+                }
+            }
+            Expressao::Chamada { funcao, argumentos } => {
+                let nome = match funcao.as_ref() {
+                    Expressao::Identificador(n) => n.clone(),
+                    _ => return Err("chamada indireta não suportada em código nativo".to_string()),
+                };
+                self.compilar_chamada(&nome, argumentos)
+            }
+            Expressao::Binario { esquerda, operador, direita } => {
+                self.compilar_binario(esquerda, *operador, direita)
+            }
+            Expressao::Unario { operador, operando } => self.compilar_unario(*operador, operando),
+            Expressao::Atribuicao { alvo, valor } => {
+                let var = self
+                    .resolver_variavel(alvo)
+                    .ok_or_else(|| format!("variável '{}' não declarada", alvo))?;
+                let categoria = self.compilar_expressao(valor)?;
+                if var.categoria.eh_float() != categoria.eh_float() {
+                    return Err(format!(
+                        "atribuição incompatível com '{}': tipos float/inteiro diferentes",
+                        alvo
+                    ));
+                }
+                self.armazenar_slot(var.slot, categoria);
+                Ok(var.categoria)
+            }
+            Expressao::AtribuicaoComposta { operador, alvo, valor } => {
+                let var = self
+                    .resolver_variavel(alvo)
+                    .ok_or_else(|| format!("variável '{}' não declarada", alvo))?;
+                let binario = Expressao::Binario {
+                    esquerda: Box::new(Expressao::Identificador(alvo.clone())),
+                    operador: *operador,
+                    direita: valor.clone(),
+                };
+                let categoria = self.compilar_expressao(&binario)?;
+                if var.categoria.eh_float() != categoria.eh_float() {
+                    return Err(format!(
+                        "atribuição composta incompatível com '{}': tipos float/inteiro diferentes",
+                        alvo
+                    ));
+                }
+                self.armazenar_slot(var.slot, categoria);
+                Ok(var.categoria)
+            }
+            Expressao::If { condicao, entao, senao } => {
+                self.compilar_if(condicao, entao, senao.as_ref())
+            }
+            Expressao::Bloco(bloco) => self.compilar_bloco(bloco),
+            Expressao::Retorno { valor } => {
+                let categoria = if let Some(v) = valor {
+                    let c = self.compilar_expressao(v)?;
+                    if self.cat_retorno.eh_float() != c.eh_float() {
+                        return Err("return com tipo incompatível com o retorno da função".to_string());
+                    }
+                    c
+                } else {
+                    if self.cat_retorno.eh_float() {
+                        self.emissor.xorpd(0, 0);
+                    } else {
+                        self.emissor.xor_reg_reg(Reg::Rax, Reg::Rax);
+                    }
+                    self.cat_retorno
+                };
+                let _ = categoria;
+                self.emissor.jmp_alvo(&self.rotulo_retorno.clone());
+                Ok(Categoria::Unidade)
+            }
+            outra => Err(format!(
+                "expressão não suportada em código nativo (v0.5.3): {:?}",
+                outra
+            )),
+        }
+    }
+
+    fn carregar_literal(&mut self, lit: &Literal) -> Result<Categoria, String> {
+        match lit {
+            Literal::Inteiro(n) => {
+                self.emissor.mov_reg_imm64(Reg::Rax, *n as u64);
+                Ok(Categoria::Inteiro)
+            }
+            Literal::Flutuante(f) => {
+                self.emissor.mov_reg_imm64(Reg::Rax, f.to_bits());
+                self.emissor.movq_xmm_reg(0, Reg::Rax);
+                Ok(Categoria::Flutuante)
+            }
+            Literal::Booleano(b) => {
+                self.emissor.mov_reg_imm32(Reg::Rax, if *b { 1 } else { 0 });
+                Ok(Categoria::Booleano)
+            }
+            Literal::Caractere(c) => {
+                self.emissor.mov_reg_imm64(Reg::Rax, *c as u64);
+                Ok(Categoria::Caractere)
+            }
+            Literal::Texto(s) => {
+                self.emitir_string_ptr(Reg::Rax, s);
+                Ok(Categoria::Texto)
+            }
+            Literal::Nulo => {
+                self.emissor.xor_reg_reg(Reg::Rax, Reg::Rax);
+                Ok(Categoria::Ponteiro)
+            }
+        }
+    }
+
+    fn emitir_string_ptr(&mut self, reg: Reg, s: &str) {
+        let offset = self.adicionar_string(s);
+        let pos = self.emissor.mov_reg_imm64_placeholder(reg);
+        self.emissor
+            .fixups
+            .push(Fixup::StringImm { pos, offset });
+    }
+
+    fn adicionar_string(&mut self, s: &str) -> usize {
+        if let Some(off) = self.strings.get(s) {
+            return *off;
+        }
+        let off = self.rodata.len();
+        self.rodata.extend_from_slice(s.as_bytes());
+        self.rodata.push(0);
+        while self.rodata.len() % 8 != 0 {
+            self.rodata.push(0);
+        }
+        self.strings.insert(s.to_string(), off);
+        off
+    }
+
+    // --------- Chamadas e impressão ---------
+
+    fn imprimir_valor(&mut self, categoria: Categoria) -> Result<(), String> {
+        match categoria {
+            Categoria::Flutuante => self.emissor.call_alvo("_print_float"),
+            Categoria::Texto => {
+                self.emissor.mov_reg_reg(Reg::Rdi, Reg::Rax);
+                self.emissor.call_alvo("_print_string");
+            }
+            Categoria::Caractere => {
+                self.emissor.mov_reg_reg(Reg::Rdi, Reg::Rax);
+                self.emissor.call_alvo("_print_char");
+            }
+            Categoria::Booleano => {
+                self.emissor.mov_reg_reg(Reg::Rdi, Reg::Rax);
+                self.emissor.call_alvo("_print_bool");
+            }
+            Categoria::Inteiro | Categoria::Ponteiro => {
+                self.emissor.mov_reg_reg(Reg::Rdi, Reg::Rax);
+                self.emissor.call_alvo("_print_int");
+            }
+            Categoria::Unidade => {
+                return Err("print/println de valor Unit não é suportado no código nativo".to_string());
+            }
+        }
+        Ok(())
+    }
+
+    fn compilar_chamada(&mut self, nome: &str, args: &[Expressao]) -> Result<Categoria, String> {
+        // Built-ins de impressão: aceitam zero ou mais argumentos, como na VM.
+        if nome == "print" || nome == "println" {
+            for arg in args {
+                let categoria = self.compilar_expressao(arg)?;
+                self.imprimir_valor(categoria)?;
+            }
+            if nome == "println" {
+                self.emissor.call_alvo("_print_newline");
+            }
+            self.emissor.xor_reg_reg(Reg::Rax, Reg::Rax);
+            return Ok(Categoria::Unidade);
+        }
+
+        let assinatura = self
+            .funcoes
+            .get(nome)
+            .cloned()
+            .ok_or_else(|| format!("função '{}' não declarada", nome))?;
+        let n_fixos = assinatura.params.len();
+        if assinatura.variadica {
+            if args.len() < n_fixos {
+                return Err(format!(
+                    "função variádica '{}' espera ao menos {} argumento(s), recebeu {}",
+                    nome, n_fixos, args.len()
+                ));
+            }
+        } else if args.len() != n_fixos {
+            return Err(format!(
+                "função '{}' espera {} argumento(s), recebeu {}",
+                nome, n_fixos, args.len()
+            ));
+        }
+
+        // Avalia cada argumento e guarda em um slot temporário.
+        let marca = self.slot_atual;
+        let mut slots: Vec<usize> = Vec::with_capacity(args.len());
+        let mut cats: Vec<Categoria> = Vec::with_capacity(args.len());
+        for arg in args {
+            let slot = self.novo_slot();
+            let categoria = self.compilar_expressao(arg)?;
+            self.armazenar_slot(slot, categoria);
+            slots.push(slot);
+            cats.push(categoria);
+            // Locais de blocos internos já saíram de escopo; libera os slots.
+            self.slot_atual = slot + 1;
+        }
+
+        // Carrega os argumentos nos registradores da ABI System V.
+        let mut ig = 0usize;
+        let mut ix = 0usize;
+        for i in 0..args.len() {
+            let esperado = match assinatura.params.get(i) {
+                Some(t) => Some((t.clone(), categoria_do_tipo(t)?)),
+                None => None,
+            };
+            let eh_float = match &esperado {
+                Some((_, cat_esp)) => {
+                    if cat_esp.eh_float() != cats[i].eh_float() {
+                        return Err(format!(
+                            "argumento {} de '{}': esperado {:?}, mas o valor gerado é {:?}",
+                            i + 1,
+                            nome,
+                            cat_esp,
+                            cats[i]
+                        ));
+                    }
+                    cat_esp.eh_float()
+                }
+                None => cats[i].eh_float(),
+            };
+            let disp = desloc_slot(slots[i]);
+            if eh_float {
+                if ix >= 8 {
+                    return Err(format!(
+                        "chamada a '{}': mais de 8 argumentos flutuantes não são suportados",
+                        nome
+                    ));
+                }
+                self.emissor.movsd_xmm_mem(ix as u8, Reg::Rbp, disp);
+                if let Some((Tipo::Primitivo(TipoPrimitivo::F32), _)) = &esperado {
+                    self.emissor.cvtsd2ss(ix as u8, ix as u8);
+                }
+                ix += 1;
+            } else {
+                if ig >= 6 {
+                    return Err(format!(
+                        "chamada a '{}': mais de 6 argumentos inteiros/ponteiro não são suportados",
+                        nome
+                    ));
+                }
+                self.emissor.mov_reg_mem(REGS_ARG_GPR[ig], Reg::Rbp, disp);
+                ig += 1;
+            }
+        }
+
+        if assinatura.variadica {
+            // ABI System V: AL = número de registradores vetoriais usados em
+            // chamadas variádicas.
+            self.emissor.mov_reg_imm32(Reg::Rax, ix as u32);
+        }
+        let alvo = if assinatura.externa {
+            format!("__plt_{}", nome)
+        } else {
+            nome.to_string()
+        };
+        self.emissor.call_alvo(&alvo);
+        self.slot_atual = marca;
+
+        let categoria_ret = self.ajustar_retorno(&assinatura.retorno)?;
+        Ok(categoria_ret)
+    }
+
+    /// Ajusta o valor de retorno em `rax`/`xmm0` após uma chamada, conforme
+    /// a largura e a sinalização do tipo declarado (ABI C).
+    fn ajustar_retorno(&mut self, tipo: &Tipo) -> Result<Categoria, String> {
+        match tipo {
+            Tipo::Primitivo(TipoPrimitivo::I8) => self.emissor.movsx8(Reg::Rax, Reg::Rax),
+            Tipo::Primitivo(TipoPrimitivo::I16) => self.emissor.movsx16(Reg::Rax, Reg::Rax),
+            Tipo::Primitivo(TipoPrimitivo::I32) => self.emissor.movsxd(Reg::Rax, Reg::Rax),
+            Tipo::Primitivo(TipoPrimitivo::U8) | Tipo::Primitivo(TipoPrimitivo::Bool) => {
+                self.emissor.movzx8(Reg::Rax, Reg::Rax)
+            }
+            Tipo::Primitivo(TipoPrimitivo::U16) => self.emissor.movzx16(Reg::Rax, Reg::Rax),
+            Tipo::Primitivo(TipoPrimitivo::U32) | Tipo::Primitivo(TipoPrimitivo::Char) => {
+                self.emissor.mov32(Reg::Rax, Reg::Rax)
+            }
+            Tipo::Primitivo(TipoPrimitivo::F32) => self.emissor.cvtss2sd(0, 0),
+            Tipo::Primitivo(TipoPrimitivo::I64)
+            | Tipo::Primitivo(TipoPrimitivo::U64)
+            | Tipo::Primitivo(TipoPrimitivo::F64)
+            | Tipo::Primitivo(TipoPrimitivo::String)
+            | Tipo::Primitivo(TipoPrimitivo::Nulo)
+            | Tipo::Ponteiro(_) => {}
+            Tipo::Primitivo(TipoPrimitivo::Unidade) => {
+                self.emissor.xor_reg_reg(Reg::Rax, Reg::Rax);
+            }
+            outro => {
+                return Err(format!("retorno de tipo {:?} não suportado nativamente", outro));
+            }
+        }
+        categoria_do_tipo(tipo)
+    }
+
+    // --------- Operadores ---------
+
+    fn emitir_setcc_rax(&mut self, cond: Cond) {
+        self.emissor.setcc_reg8(Reg::Rax, cond);
+        self.emissor.movzx_eax_al();
+    }
+
+    fn compilar_unario(&mut self, operador: OperadorUnario, operando: &Expressao) -> Result<Categoria, String> {
+        let categoria = self.compilar_expressao(operando)?;
+        match operador {
+            OperadorUnario::Mais => Ok(categoria),
+            OperadorUnario::Menos => {
+                if categoria.eh_float() {
+                    self.emissor.movq_reg_xmm(Reg::Rax, 0);
+                    self.emissor.mov_reg_imm64(Reg::Rcx, 0x8000_0000_0000_0000);
+                    self.emissor.xor_reg_reg(Reg::Rax, Reg::Rcx);
+                    self.emissor.movq_xmm_reg(0, Reg::Rax);
+                    Ok(Categoria::Flutuante)
+                } else {
+                    self.emissor.neg_reg(Reg::Rax);
+                    Ok(categoria)
+                }
+            }
+            OperadorUnario::Nao => {
+                if categoria.eh_float() {
+                    return Err("operador '!' não suportado para float".to_string());
+                }
+                self.emissor.test_reg_reg(Reg::Rax, Reg::Rax);
+                self.emitir_setcc_rax(Cond::E);
+                Ok(Categoria::Booleano)
+            }
+            outro => Err(format!("operador unário {:?} não suportado em código nativo", outro)),
+        }
+    }
+
+    fn compilar_binario(
+        &mut self,
+        esquerda: &Expressao,
+        operador: OperadorBinario,
+        direita: &Expressao,
+    ) -> Result<Categoria, String> {
+        // Curto-circuito para && e ||.
+        if matches!(operador, OperadorBinario::E | OperadorBinario::Ou) {
+            let rot_curto = self.emissor.rotulo_unico("logico_curto");
+            let rot_fim = self.emissor.rotulo_unico("logico_fim");
+            let cat_e = self.compilar_expressao(esquerda)?;
+            if cat_e.eh_float() {
+                return Err("operador lógico exige operandos inteiros/booleanos".to_string());
+            }
+            self.emissor.test_reg_reg(Reg::Rax, Reg::Rax);
+            if operador == OperadorBinario::E {
+                self.emissor.jcc_alvo(Cond::E, &rot_curto);
+            } else {
+                self.emissor.jcc_alvo(Cond::Ne, &rot_curto);
+            }
+            let cat_d = self.compilar_expressao(direita)?;
+            if cat_d.eh_float() {
+                return Err("operador lógico exige operandos inteiros/booleanos".to_string());
+            }
+            self.emissor.test_reg_reg(Reg::Rax, Reg::Rax);
+            self.emitir_setcc_rax(Cond::Ne);
+            self.emissor.jmp_alvo(&rot_fim);
+            self.emissor.rotulo(&rot_curto);
+            if operador == OperadorBinario::E {
+                self.emissor.xor_reg_reg(Reg::Rax, Reg::Rax);
+            } else {
+                self.emissor.mov_reg_imm32(Reg::Rax, 1);
+            }
+            self.emissor.rotulo(&rot_fim);
+            return Ok(Categoria::Booleano);
+        }
+
+        let marca = self.slot_atual;
+        let slot = self.novo_slot();
+        let cat_e = self.compilar_expressao(esquerda)?;
+        self.armazenar_slot(slot, cat_e);
+        self.slot_atual = slot + 1;
+        let cat_d = self.compilar_expressao(direita)?;
+        let resultado;
+
+        if cat_e.eh_float() || cat_d.eh_float() {
+            if !(cat_e.eh_float() && cat_d.eh_float()) {
+                return Err(format!(
+                    "operador {:?} mistura operandos float e não-float (não suportado)",
+                    operador
+                ));
+            }
+            // xmm0 = direita; carrega esquerda em xmm1.
+            self.emissor.movsd_xmm_mem(1, Reg::Rbp, desloc_slot(slot));
+            match operador {
+                OperadorBinario::Mais => {
+                    self.emissor.addsd(1, 0);
+                    self.emissor.movsd_xmm_xmm(0, 1);
+                    resultado = Categoria::Flutuante;
+                }
+                OperadorBinario::Menos => {
+                    self.emissor.subsd(1, 0);
+                    self.emissor.movsd_xmm_xmm(0, 1);
+                    resultado = Categoria::Flutuante;
+                }
+                OperadorBinario::Vezes => {
+                    self.emissor.mulsd(1, 0);
+                    self.emissor.movsd_xmm_xmm(0, 1);
+                    resultado = Categoria::Flutuante;
+                }
+                OperadorBinario::Divisao => {
+                    self.emissor.divsd(1, 0);
+                    self.emissor.movsd_xmm_xmm(0, 1);
+                    resultado = Categoria::Flutuante;
+                }
+                OperadorBinario::Igual => {
+                    self.emissor.ucomisd(1, 0);
+                    self.emissor.setcc_reg8(Reg::Rax, Cond::Np);
+                    self.emissor.setcc_reg8(Reg::Rcx, Cond::E);
+                    self.emissor.and_reg8_reg8(Reg::Rax, Reg::Rcx);
+                    self.emissor.movzx_eax_al();
+                    resultado = Categoria::Booleano;
+                }
+                OperadorBinario::Diferente => {
+                    self.emissor.ucomisd(1, 0);
+                    self.emissor.setcc_reg8(Reg::Rax, Cond::P);
+                    self.emissor.setcc_reg8(Reg::Rcx, Cond::Ne);
+                    self.emissor.or_reg8_reg8(Reg::Rax, Reg::Rcx);
+                    self.emissor.movzx_eax_al();
+                    resultado = Categoria::Booleano;
+                }
+                OperadorBinario::Menor => {
+                    // esquerda < direita  <=>  direita > esquerda
+                    self.emissor.ucomisd(0, 1);
+                    self.emitir_setcc_rax(Cond::A);
+                    resultado = Categoria::Booleano;
+                }
+                OperadorBinario::MenorIgual => {
+                    self.emissor.ucomisd(0, 1);
+                    self.emitir_setcc_rax(Cond::Ae);
+                    resultado = Categoria::Booleano;
+                }
+                OperadorBinario::Maior => {
+                    self.emissor.ucomisd(1, 0);
+                    self.emitir_setcc_rax(Cond::A);
+                    resultado = Categoria::Booleano;
+                }
+                OperadorBinario::MaiorIgual => {
+                    self.emissor.ucomisd(1, 0);
+                    self.emitir_setcc_rax(Cond::Ae);
+                    resultado = Categoria::Booleano;
+                }
+                outro => {
+                    return Err(format!("operador {:?} não suportado para float em código nativo", outro));
+                }
+            }
+        } else {
+            // rax = direita; move para rcx; carrega esquerda em rax.
+            self.emissor.mov_reg_reg(Reg::Rcx, Reg::Rax);
+            self.emissor.mov_reg_mem(Reg::Rax, Reg::Rbp, desloc_slot(slot));
+            match operador {
+                OperadorBinario::Mais => {
+                    self.emissor.add_reg_reg(Reg::Rax, Reg::Rcx);
+                    resultado = Categoria::Inteiro;
+                }
+                OperadorBinario::Menos => {
+                    self.emissor.sub_reg_reg(Reg::Rax, Reg::Rcx);
+                    resultado = Categoria::Inteiro;
+                }
+                OperadorBinario::Vezes => {
+                    self.emissor.imul_reg_reg(Reg::Rax, Reg::Rcx);
+                    resultado = Categoria::Inteiro;
+                }
+                OperadorBinario::Divisao => {
+                    self.emissor.cqo();
+                    self.emissor.idiv_reg(Reg::Rcx);
+                    resultado = Categoria::Inteiro;
+                }
+                OperadorBinario::Modulo => {
+                    self.emissor.cqo();
+                    self.emissor.idiv_reg(Reg::Rcx);
+                    self.emissor.mov_reg_reg(Reg::Rax, Reg::Rdx);
+                    resultado = Categoria::Inteiro;
+                }
+                OperadorBinario::Igual
+                | OperadorBinario::Diferente
+                | OperadorBinario::Menor
+                | OperadorBinario::Maior
+                | OperadorBinario::MenorIgual
+                | OperadorBinario::MaiorIgual => {
+                    self.emissor.cmp_reg_reg(Reg::Rax, Reg::Rcx);
+                    let cond = match operador {
+                        OperadorBinario::Igual => Cond::E,
+                        OperadorBinario::Diferente => Cond::Ne,
+                        OperadorBinario::Menor => Cond::L,
+                        OperadorBinario::Maior => Cond::G,
+                        OperadorBinario::MenorIgual => Cond::Le,
+                        OperadorBinario::MaiorIgual => Cond::Ge,
+                        _ => unreachable!(),
+                    };
+                    self.emitir_setcc_rax(cond);
+                    resultado = Categoria::Booleano;
+                }
+                outro => {
+                    return Err(format!("operador {:?} não suportado em código nativo", outro));
+                }
+            }
+        }
+        self.slot_atual = marca;
+        Ok(resultado)
+    }
+
+    fn compilar_if(
+        &mut self,
+        condicao: &Expressao,
+        entao: &Bloco,
+        senao: Option<&Bloco>,
+    ) -> Result<Categoria, String> {
+        let cat_cond = self.compilar_expressao(condicao)?;
+        if cat_cond.eh_float() {
+            return Err("condição de 'if' não pode ser float".to_string());
+        }
+        self.emissor.test_reg_reg(Reg::Rax, Reg::Rax);
+        let rot_senao = self.emissor.rotulo_unico("senao");
+        let rot_fim = self.emissor.rotulo_unico("fim_if");
+        self.emissor.jcc_alvo(Cond::E, &rot_senao);
+        let cat_entao = self.compilar_bloco(entao)?;
+        self.emissor.jmp_alvo(&rot_fim);
+        self.emissor.rotulo(&rot_senao);
+        let cat_senao = if let Some(bloco) = senao {
+            self.compilar_bloco(bloco)?
+        } else {
+            self.emissor.xor_reg_reg(Reg::Rax, Reg::Rax);
+            Categoria::Unidade
+        };
+        self.emissor.rotulo(&rot_fim);
+        if cat_entao != cat_senao {
+            return Err(format!(
+                "ramos de 'if' com tipos incompatíveis no código nativo: {:?} e {:?}",
+                cat_entao, cat_senao
+            ));
+        }
+        Ok(cat_entao)
+    }
+
+    // --------- Rotinas nativas (syscalls Linux diretas) ---------
+
+    fn rotulo_auxiliar(&mut self, nome: &str) {
+        self.emissor.rotulo(nome);
+        self.rotinas_auxiliares.push(nome.to_string());
+    }
+
+    fn emitir_rotinas_auxiliares(&mut self) {
+        self.emitir_rotina_print_int();
+        self.emitir_rotina_print_string();
+        self.emitir_rotina_print_char();
+        self.emitir_rotina_print_newline();
+        self.emitir_rotina_print_bool();
+        self.emitir_rotina_print_float();
+        self.emitir_rotina_sys_write();
+        self.emitir_rotina_sys_read();
+        self.emitir_rotina_sys_exit();
+        self.emitir_rotina_sys_open();
+        self.emitir_rotina_sys_close();
+        self.emitir_rotina_sys_mmap();
+        self.emitir_rotina_sys_munmap();
+    }
+
+    /// Rotinas auxiliares para macOS: usam chamadas externas (write, exit)
+    /// em vez de syscalls diretas Linux.
+    fn emitir_rotinas_auxiliares_macos(&mut self) {
+        self.emitir_rotina_print_int_macos();
+        self.emitir_rotina_print_string_macos();
+        self.emitir_rotina_print_char_macos();
+        self.emitir_rotina_print_newline_macos();
+        self.emitir_rotina_print_bool_macos();
+        self.emitir_rotina_print_float_macos();
+        self.emitir_rotina_sys_write_macos();
+        self.emitir_rotina_sys_exit_macos();
+    }
+
+    /// `_print_int`: imprime o inteiro sinalizado em `rdi` em decimal usando
+    /// apenas a syscall `write` (fd 1). Suporta inclusive `i64::MIN`.
+    fn emitir_rotina_print_int(&mut self) {
+        self.rotulo_auxiliar("_print_int");
+        self.emissor.push(Reg::Rbp);
+        self.emissor.mov_reg_reg(Reg::Rbp, Reg::Rsp);
+        self.emissor.bytes(&[0x48, 0x83, 0xEC, 0x20]); // sub rsp, 32
+        self.emissor.mov_reg_reg(Reg::Rax, Reg::Rdi);
+        self.emissor.xor_reg_reg(Reg::R8, Reg::R8);
+        self.emissor.test_reg_reg(Reg::Rax, Reg::Rax);
+        let rot_pos = self.emissor.rotulo_unico("int_pos");
+        self.emissor.jcc_alvo(Cond::Ns, &rot_pos);
+        self.emissor.neg_reg(Reg::Rax);
+        self.emissor.mov_reg_imm32(Reg::R8, 1);
+        self.emissor.rotulo(&rot_pos);
+
+        self.emissor.lea(Reg::Rsi, Reg::Rbp, -1);
+        self.emissor.mov_reg_imm32(Reg::R10, 10);
+        self.emissor.xor_reg_reg(Reg::Rcx, Reg::Rcx);
+        let rot_loop = self.emissor.rotulo_unico("int_loop");
+        let rot_sem_sinal = self.emissor.rotulo_unico("int_sem_sinal");
+        self.emissor.rotulo(&rot_loop);
+        self.emissor.xor_reg_reg(Reg::Rdx, Reg::Rdx);
+        self.emissor.div_reg(Reg::R10);
+        self.emissor.add_reg8_imm8(Reg::Rdx, b'0');
+        self.emissor.dec_reg(Reg::Rsi);
+        self.emissor.mov_mem8_reg(Reg::Rsi, 0, Reg::Rdx);
+        self.emissor.inc_reg(Reg::Rcx);
+        self.emissor.test_reg_reg(Reg::Rax, Reg::Rax);
+        self.emissor.jcc_alvo(Cond::Ne, &rot_loop);
+
+        self.emissor.test_reg_reg(Reg::R8, Reg::R8);
+        self.emissor.jcc_alvo(Cond::E, &rot_sem_sinal);
+        self.emissor.dec_reg(Reg::Rsi);
+        self.emissor.mov_mem8_imm(Reg::Rsi, 0, b'-');
+        self.emissor.inc_reg(Reg::Rcx);
+        self.emissor.rotulo(&rot_sem_sinal);
+
+        self.emissor.mov_reg_reg(Reg::Rdx, Reg::Rcx);
+        if self.formato == FormatoObjeto::Macho64 {
+            self.emissor.mov_reg_imm64(Reg::Rax, Self::SYSCALL_BASE_MACOS + 1);
+            self.emissor.mov_reg_reg(Reg::R10, Reg::Rdx);
+            self.emissor.mov_reg_imm32(Reg::Rdi, 1);
+            self.emissor.mov_reg_reg(Reg::Rsi, Reg::Rsi);
+        } else {
+            self.emissor.mov_reg_imm32(Reg::Rax, 1);
+            self.emissor.mov_reg_imm32(Reg::Rdi, 1);
+        }
+        self.emissor.syscall();
+        self.emissor.leave();
+        self.emissor.ret();
+    }
+
+    /// `_print_string`: imprime string C terminada em NUL apontada por `rdi`.
+    fn emitir_rotina_print_string(&mut self) {
+        self.rotulo_auxiliar("_print_string");
+        self.emissor.mov_reg_reg(Reg::Rsi, Reg::Rdi);
+        self.emissor.xor_reg_reg(Reg::Rdx, Reg::Rdx);
+        let rot_loop = self.emissor.rotulo_unico("str_loop");
+        let rot_fim = self.emissor.rotulo_unico("str_fim");
+        self.emissor.rotulo(&rot_loop);
+        self.emissor.cmp_mem8_sib_imm8(Reg::Rsi, Reg::Rdx, 0);
+        self.emissor.jcc_alvo(Cond::E, &rot_fim);
+        self.emissor.inc_reg(Reg::Rdx);
+        self.emissor.jmp_alvo(&rot_loop);
+        self.emissor.rotulo(&rot_fim);
+        if self.formato == FormatoObjeto::Macho64 {
+            self.emissor.mov_reg_imm64(Reg::Rax, Self::SYSCALL_BASE_MACOS + 1);
+            self.emissor.mov_reg_reg(Reg::R10, Reg::Rdx);
+            self.emissor.mov_reg_imm32(Reg::Rdi, 1);
+            self.emissor.mov_reg_reg(Reg::Rsi, Reg::Rsi);
+        } else {
+            self.emissor.mov_reg_imm32(Reg::Rax, 1);
+            self.emissor.mov_reg_imm32(Reg::Rdi, 1);
+        }
+        self.emissor.syscall();
+        self.emissor.ret();
+    }
+
+    /// `_print_char`: escreve o byte baixo de `rdi` em stdout.
+    fn emitir_rotina_print_char(&mut self) {
+        self.rotulo_auxiliar("_print_char");
+        self.emissor.mov_reg_reg(Reg::Rax, Reg::Rdi);
+        self.emissor.bytes(&[0x48, 0x83, 0xEC, 0x10]); // sub rsp, 16
+        self.emissor.mov_mem8_reg(Reg::Rsp, 0, Reg::Rax);
+        self.emissor.mov_reg_reg(Reg::Rsi, Reg::Rsp);
+        if self.formato == FormatoObjeto::Macho64 {
+            self.emissor.mov_reg_imm64(Reg::Rax, Self::SYSCALL_BASE_MACOS + 1);
+            self.emissor.mov_reg_reg(Reg::R10, Reg::Rdx);
+            self.emissor.mov_reg_imm32(Reg::Rdi, 1);
+        } else {
+            self.emissor.mov_reg_imm32(Reg::Rax, 1);
+            self.emissor.mov_reg_imm32(Reg::Rdi, 1);
+            self.emissor.mov_reg_imm32(Reg::Rdx, 1);
+        }
+        self.emissor.syscall();
+        self.emissor.bytes(&[0x48, 0x83, 0xC4, 0x10]); // add rsp, 16
+        self.emissor.ret();
+    }
+
+    /// `_print_newline`: escreve `\n` em stdout.
+    fn emitir_rotina_print_newline(&mut self) {
+        self.rotulo_auxiliar("_print_newline");
+        self.emissor.bytes(&[0x48, 0x83, 0xEC, 0x10]); // sub rsp, 16
+        self.emissor.mov_mem8_imm(Reg::Rsp, 0, b'\n');
+        self.emissor.mov_reg_reg(Reg::Rsi, Reg::Rsp);
+        if self.formato == FormatoObjeto::Macho64 {
+            self.emissor.mov_reg_imm64(Reg::Rax, Self::SYSCALL_BASE_MACOS + 1);
+            self.emissor.mov_reg_reg(Reg::R10, Reg::Rdx);
+            self.emissor.mov_reg_imm32(Reg::Rdi, 1);
+        } else {
+            self.emissor.mov_reg_imm32(Reg::Rax, 1);
+            self.emissor.mov_reg_imm32(Reg::Rdi, 1);
+            self.emissor.mov_reg_imm32(Reg::Rdx, 1);
+        }
+        self.emissor.syscall();
+        self.emissor.bytes(&[0x48, 0x83, 0xC4, 0x10]); // add rsp, 16
+        self.emissor.ret();
+    }
+
+    /// `_print_bool`: imprime "true"/"false" conforme `rdi`.
+    fn emitir_rotina_print_bool(&mut self) {
+        self.rotulo_auxiliar("_print_bool");
+        let rot_falso = self.emissor.rotulo_unico("bool_falso");
+        self.emissor.test_reg_reg(Reg::Rdi, Reg::Rdi);
+        self.emissor.jcc_alvo(Cond::E, &rot_falso);
+        self.emitir_string_ptr(Reg::Rax, "true");
+        self.emissor.mov_reg_reg(Reg::Rdi, Reg::Rax);
+        self.emissor.jmp_alvo("_print_string");
+        self.emissor.rotulo(&rot_falso);
+        self.emitir_string_ptr(Reg::Rax, "false");
+        self.emissor.mov_reg_reg(Reg::Rdi, Reg::Rax);
+        self.emissor.jmp_alvo("_print_string");
+    }
+
+    /// `_print_float`: formata o f64 em `xmm0` com 6 casas decimais usando
+    /// SSE2 e syscalls (sem libc). Valores especiais viram nan/inf/-inf.
+    fn emitir_rotina_print_float(&mut self) {
+        self.rotulo_auxiliar("_print_float");
+        self.emissor.push(Reg::Rbp);
+        self.emissor.mov_reg_reg(Reg::Rbp, Reg::Rsp);
+        self.emissor.bytes(&[0x48, 0x83, 0xEC, 0x30]); // sub rsp, 48
+        // Layout: [rbp-8]=abs(x), [rbp-16]=parte inteira, [rbp-24]=fração,
+        // [rbp-38..-33]=buffer de 6 dígitos.
+
+        self.emissor.movq_reg_xmm(Reg::Rax, 0);
+        self.emissor.mov_reg_reg(Reg::Rcx, Reg::Rax);
+        self.emissor.shr_reg_imm8(Reg::Rcx, 52);
+        self.emissor.and_reg_imm32(Reg::Rcx, 0x7FF);
+        self.emissor.cmp_reg_imm32(Reg::Rcx, 0x7FF);
+
+        let rot_normal = self.emissor.rotulo_unico("flt_normal");
+        let rot_nan = self.emissor.rotulo_unico("flt_nan");
+        let rot_inf_pos = self.emissor.rotulo_unico("flt_inf_pos");
+        let rot_imprimir_str = self.emissor.rotulo_unico("flt_imprimir_str");
+        let rot_sem_sinal = self.emissor.rotulo_unico("flt_sem_sinal");
+        let rot_sem_carry = self.emissor.rotulo_unico("flt_sem_carry");
+        let rot_frac_loop = self.emissor.rotulo_unico("flt_frac_loop");
+
+        self.emissor.jcc_alvo(Cond::Ne, &rot_normal);
+
+        // Valores especiais (expoente todo 1).
+        self.emissor.mov_reg_reg(Reg::Rcx, Reg::Rax);
+        self.emissor.shl_reg_imm8(Reg::Rcx, 12);
+        self.emissor.test_reg_reg(Reg::Rcx, Reg::Rcx);
+        self.emissor.jcc_alvo(Cond::Ne, &rot_nan);
+        self.emissor.test_reg_reg(Reg::Rax, Reg::Rax);
+        self.emissor.jcc_alvo(Cond::Ns, &rot_inf_pos);
+        self.emitir_string_ptr(Reg::Rax, "-inf");
+        self.emissor.jmp_alvo(&rot_imprimir_str);
+        self.emissor.rotulo(&rot_inf_pos);
+        self.emitir_string_ptr(Reg::Rax, "inf");
+        self.emissor.jmp_alvo(&rot_imprimir_str);
+        self.emissor.rotulo(&rot_nan);
+        self.emitir_string_ptr(Reg::Rax, "nan");
+        self.emissor.rotulo(&rot_imprimir_str);
+        self.emissor.mov_reg_reg(Reg::Rdi, Reg::Rax);
+        self.emissor.call_alvo("_print_string");
+        self.emissor.leave();
+        self.emissor.ret();
+
+        // Número finito.
+        self.emissor.rotulo(&rot_normal);
+        self.emissor.test_reg_reg(Reg::Rax, Reg::Rax);
+        self.emissor.jcc_alvo(Cond::Ns, &rot_sem_sinal);
+        self.emissor.mov_reg_imm32(Reg::Rdi, b'-' as u32);
+        self.emissor.call_alvo("_print_char");
+        self.emissor.mov_reg_imm64(Reg::Rcx, 0x7FFF_FFFF_FFFF_FFFF);
+        self.emissor.movq_reg_xmm(Reg::Rax, 0);
+        self.emissor.and_reg_reg(Reg::Rax, Reg::Rcx);
+        self.emissor.movq_xmm_reg(0, Reg::Rax);
+        self.emissor.rotulo(&rot_sem_sinal);
+        self.emissor.movsd_mem_xmm(Reg::Rbp, -8, 0);
+
+        // Parte inteira (truncada).
+        self.emissor.cvttsd2si(Reg::Rax, 0);
+        self.emissor.mov_mem_reg(Reg::Rbp, -16, Reg::Rax);
+        self.emissor.movsd_xmm_mem(0, Reg::Rbp, -8);
+        self.emissor.cvtsi2sd(1, Reg::Rax);
+        self.emissor.subsd(0, 1);
+
+        // Fração arredondada para 6 casas: floor(frac*1e6 + 0.5).
+        self.emissor.mov_reg_imm64(Reg::Rax, 1_000_000.0f64.to_bits());
+        self.emissor.movq_xmm_reg(1, Reg::Rax);
+        self.emissor.mulsd(0, 1);
+        self.emissor.mov_reg_imm64(Reg::Rax, 0.5f64.to_bits());
+        self.emissor.movq_xmm_reg(1, Reg::Rax);
+        self.emissor.addsd(0, 1);
+        self.emissor.cvttsd2si(Reg::Rcx, 0);
+        self.emissor.cmp_reg_imm32(Reg::Rcx, 1_000_000);
+        self.emissor.jcc_alvo(Cond::Ne, &rot_sem_carry);
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::Rbp, -16);
+        self.emissor.inc_reg(Reg::Rax);
+        self.emissor.mov_mem_reg(Reg::Rbp, -16, Reg::Rax);
+        self.emissor.xor_reg_reg(Reg::Rcx, Reg::Rcx);
+        self.emissor.rotulo(&rot_sem_carry);
+        self.emissor.mov_mem_reg(Reg::Rbp, -24, Reg::Rcx);
+
+        // Imprime parte inteira, ponto e 6 dígitos da fração.
+        self.emissor.mov_reg_mem(Reg::Rdi, Reg::Rbp, -16);
+        self.emissor.call_alvo("_print_int");
+        self.emissor.mov_reg_imm32(Reg::Rdi, b'.' as u32);
+        self.emissor.call_alvo("_print_char");
+
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::Rbp, -24);
+        self.emissor.mov_reg_imm32(Reg::R10, 10);
+        self.emissor.lea(Reg::Rsi, Reg::Rbp, -32);
+        self.emissor.mov_reg_imm32(Reg::Rcx, 6);
+        self.emissor.rotulo(&rot_frac_loop);
+        self.emissor.xor_reg_reg(Reg::Rdx, Reg::Rdx);
+        self.emissor.div_reg(Reg::R10);
+        self.emissor.add_reg8_imm8(Reg::Rdx, b'0');
+        self.emissor.dec_reg(Reg::Rsi);
+        self.emissor.mov_mem8_reg(Reg::Rsi, 0, Reg::Rdx);
+        self.emissor.dec_reg(Reg::Rcx);
+        self.emissor.jcc_alvo(Cond::Ne, &rot_frac_loop);
+
+        if self.formato == FormatoObjeto::Macho64 {
+            self.emissor.mov_reg_imm64(Reg::Rax, Self::SYSCALL_BASE_MACOS + 1);
+            self.emissor.mov_reg_reg(Reg::R10, Reg::Rdx);
+            self.emissor.mov_reg_imm32(Reg::Rdi, 1);
+            self.emissor.mov_reg_reg(Reg::Rsi, Reg::Rsi);
+        } else {
+            self.emissor.mov_reg_imm32(Reg::Rdx, 6);
+            self.emissor.mov_reg_imm32(Reg::Rax, 1);
+            self.emissor.mov_reg_imm32(Reg::Rdi, 1);
+        }
+        self.emissor.syscall();
+        self.emissor.leave();
+        self.emissor.ret();
+    }
+
+    // --------- Rotinas auxiliares macOS (sintaxe de impressão) ---------
+
+    fn emitir_rotina_print_int_macos(&mut self) {
+        self.rotulo_auxiliar("_print_int");
+        self.emissor.push(Reg::Rbp);
+        self.emissor.mov_reg_reg(Reg::Rbp, Reg::Rsp);
+        self.emissor.bytes(&[0x48, 0x83, 0xEC, 0x20]); // sub rsp, 32
+        self.emissor.mov_reg_reg(Reg::Rax, Reg::Rdi);
+        self.emissor.xor_reg_reg(Reg::R8, Reg::R8);
+        self.emissor.test_reg_reg(Reg::Rax, Reg::Rax);
+        let rot_pos = self.emissor.rotulo_unico("int_pos");
+        self.emissor.jcc_alvo(Cond::Ns, &rot_pos);
+        self.emissor.neg_reg(Reg::Rax);
+        self.emissor.mov_reg_imm32(Reg::R8, 1);
+        self.emissor.rotulo(&rot_pos);
+
+        self.emissor.lea(Reg::Rsi, Reg::Rbp, -1);
+        self.emissor.mov_reg_imm32(Reg::R10, 10);
+        self.emissor.xor_reg_reg(Reg::Rcx, Reg::Rcx);
+        let rot_loop = self.emissor.rotulo_unico("int_loop");
+        let rot_sem_sinal = self.emissor.rotulo_unico("int_sem_sinal");
+        self.emissor.rotulo(&rot_loop);
+        self.emissor.xor_reg_reg(Reg::Rdx, Reg::Rdx);
+        self.emissor.div_reg(Reg::R10);
+        self.emissor.add_reg8_imm8(Reg::Rdx, b'0');
+        self.emissor.dec_reg(Reg::Rsi);
+        self.emissor.mov_mem8_reg(Reg::Rsi, 0, Reg::Rdx);
+        self.emissor.inc_reg(Reg::Rcx);
+        self.emissor.test_reg_reg(Reg::Rax, Reg::Rax);
+        self.emissor.jcc_alvo(Cond::Ne, &rot_loop);
+
+        self.emissor.test_reg_reg(Reg::R8, Reg::R8);
+        self.emissor.jcc_alvo(Cond::E, &rot_sem_sinal);
+        self.emissor.dec_reg(Reg::Rsi);
+        self.emissor.mov_mem8_imm(Reg::Rsi, 0, b'-');
+        self.emissor.inc_reg(Reg::Rcx);
+        self.emissor.rotulo(&rot_sem_sinal);
+
+        self.emissor.mov_reg_reg(Reg::Rdx, Reg::Rcx);
+        self.emissor.mov_reg_imm64(Reg::Rax, Self::SYSCALL_BASE_MACOS + 1);
+        self.emissor.mov_reg_imm32(Reg::Rdi, 1);
+        self.emissor.mov_reg_reg(Reg::R10, Reg::Rdx);
+        self.emissor.mov_reg_reg(Reg::Rsi, Reg::Rsi);
+        self.emissor.syscall();
+        self.emissor.leave();
+        self.emissor.ret();
+    }
+
+    fn emitir_rotina_print_string_macos(&mut self) {
+        self.rotulo_auxiliar("_print_string");
+        self.emissor.mov_reg_reg(Reg::Rsi, Reg::Rdi);
+        self.emissor.xor_reg_reg(Reg::Rdx, Reg::Rdx);
+        let rot_loop = self.emissor.rotulo_unico("str_loop");
+        let rot_fim = self.emissor.rotulo_unico("str_fim");
+        self.emissor.rotulo(&rot_loop);
+        self.emissor.cmp_mem8_sib_imm8(Reg::Rsi, Reg::Rdx, 0);
+        self.emissor.jcc_alvo(Cond::E, &rot_fim);
+        self.emissor.inc_reg(Reg::Rdx);
+        self.emissor.jmp_alvo(&rot_loop);
+        self.emissor.rotulo(&rot_fim);
+        self.emissor.mov_reg_imm64(Reg::Rax, Self::SYSCALL_BASE_MACOS + 1);
+        self.emissor.mov_reg_imm32(Reg::Rdi, 1);
+        self.emissor.mov_reg_reg(Reg::R10, Reg::Rdx);
+        self.emissor.mov_reg_reg(Reg::Rsi, Reg::Rsi);
+        self.emissor.syscall();
+        self.emissor.ret();
+    }
+
+    fn emitir_rotina_print_char_macos(&mut self) {
+        self.rotulo_auxiliar("_print_char");
+        self.emissor.mov_reg_reg(Reg::Rax, Reg::Rdi);
+        self.emissor.bytes(&[0x48, 0x83, 0xEC, 0x10]); // sub rsp, 16
+        self.emissor.mov_mem8_reg(Reg::Rsp, 0, Reg::Rax);
+        self.emissor.mov_reg_reg(Reg::Rsi, Reg::Rsp);
+        self.emissor.mov_reg_imm64(Reg::Rax, Self::SYSCALL_BASE_MACOS + 1);
+        self.emissor.mov_reg_imm32(Reg::Rdi, 1);
+        self.emissor.mov_reg_imm32(Reg::Rdx, 1);
+        self.emissor.mov_reg_reg(Reg::R10, Reg::Rdx);
+        self.emissor.syscall();
+        self.emissor.bytes(&[0x48, 0x83, 0xC4, 0x10]); // add rsp, 16
+        self.emissor.ret();
+    }
+
+    fn emitir_rotina_print_newline_macos(&mut self) {
+        self.rotulo_auxiliar("_print_newline");
+        self.emissor.bytes(&[0x48, 0x83, 0xEC, 0x10]); // sub rsp, 16
+        self.emissor.mov_mem8_imm(Reg::Rsp, 0, b'\n');
+        self.emissor.mov_reg_reg(Reg::Rsi, Reg::Rsp);
+        self.emissor.mov_reg_imm64(Reg::Rax, Self::SYSCALL_BASE_MACOS + 1);
+        self.emissor.mov_reg_imm32(Reg::Rdi, 1);
+        self.emissor.mov_reg_imm32(Reg::Rdx, 1);
+        self.emissor.mov_reg_reg(Reg::R10, Reg::Rdx);
+        self.emissor.syscall();
+        self.emissor.bytes(&[0x48, 0x83, 0xC4, 0x10]); // add rsp, 16
+        self.emissor.ret();
+    }
+
+    fn emitir_rotina_print_bool_macos(&mut self) {
+        self.rotulo_auxiliar("_print_bool");
+        let rot_falso = self.emissor.rotulo_unico("bool_falso");
+        self.emissor.test_reg_reg(Reg::Rdi, Reg::Rdi);
+        self.emissor.jcc_alvo(Cond::E, &rot_falso);
+        self.emitir_string_ptr(Reg::Rax, "true");
+        self.emissor.mov_reg_reg(Reg::Rdi, Reg::Rax);
+        self.emissor.jmp_alvo("_print_string");
+        self.emissor.rotulo(&rot_falso);
+        self.emitir_string_ptr(Reg::Rax, "false");
+        self.emissor.mov_reg_reg(Reg::Rdi, Reg::Rax);
+        self.emissor.jmp_alvo("_print_string");
+    }
+
+    fn emitir_rotina_print_float_macos(&mut self) {
+        self.rotulo_auxiliar("_print_float");
+        self.emissor.push(Reg::Rbp);
+        self.emissor.mov_reg_reg(Reg::Rbp, Reg::Rsp);
+        self.emissor.bytes(&[0x48, 0x83, 0xEC, 0x30]); // sub rsp, 48
+        // Layout: [rbp-8]=abs(x), [rbp-16]=parte inteira, [rbp-24]=fração,
+        // [rbp-38..-33]=buffer de 6 dígitos.
+
+        self.emissor.movq_reg_xmm(Reg::Rax, 0);
+        self.emissor.mov_reg_reg(Reg::Rcx, Reg::Rax);
+        self.emissor.shr_reg_imm8(Reg::Rcx, 52);
+        self.emissor.and_reg_imm32(Reg::Rcx, 0x7FF);
+        self.emissor.cmp_reg_imm32(Reg::Rcx, 0x7FF);
+
+        let rot_normal = self.emissor.rotulo_unico("flt_normal");
+        let rot_nan = self.emissor.rotulo_unico("flt_nan");
+        let rot_inf_pos = self.emissor.rotulo_unico("flt_inf_pos");
+        let rot_imprimir_str = self.emissor.rotulo_unico("flt_imprimir_str");
+        let rot_sem_sinal = self.emissor.rotulo_unico("flt_sem_sinal");
+        let rot_sem_carry = self.emissor.rotulo_unico("flt_sem_carry");
+        let rot_frac_loop = self.emissor.rotulo_unico("flt_frac_loop");
+
+        self.emissor.jcc_alvo(Cond::Ne, &rot_normal);
+
+        // Valores especiais (expoente todo 1).
+        self.emissor.mov_reg_reg(Reg::Rcx, Reg::Rax);
+        self.emissor.shl_reg_imm8(Reg::Rcx, 12);
+        self.emissor.test_reg_reg(Reg::Rcx, Reg::Rcx);
+        self.emissor.jcc_alvo(Cond::Ne, &rot_nan);
+        self.emissor.test_reg_reg(Reg::Rax, Reg::Rax);
+        self.emissor.jcc_alvo(Cond::Ns, &rot_inf_pos);
+        self.emitir_string_ptr(Reg::Rax, "-inf");
+        self.emissor.jmp_alvo(&rot_imprimir_str);
+        self.emissor.rotulo(&rot_inf_pos);
+        self.emitir_string_ptr(Reg::Rax, "inf");
+        self.emissor.jmp_alvo(&rot_imprimir_str);
+        self.emissor.rotulo(&rot_nan);
+        self.emitir_string_ptr(Reg::Rax, "nan");
+        self.emissor.rotulo(&rot_imprimir_str);
+        self.emissor.mov_reg_reg(Reg::Rdi, Reg::Rax);
+        self.emissor.call_alvo("_print_string");
+        self.emissor.leave();
+        self.emissor.ret();
+
+        // Número finito.
+        self.emissor.rotulo(&rot_normal);
+        self.emissor.test_reg_reg(Reg::Rax, Reg::Rax);
+        self.emissor.jcc_alvo(Cond::Ns, &rot_sem_sinal);
+        self.emissor.mov_reg_imm32(Reg::Rdi, b'-' as u32);
+        self.emissor.call_alvo("_print_char");
+        self.emissor.mov_reg_imm64(Reg::Rcx, 0x7FFF_FFFF_FFFF_FFFF);
+        self.emissor.movq_reg_xmm(Reg::Rax, 0);
+        self.emissor.and_reg_reg(Reg::Rax, Reg::Rcx);
+        self.emissor.movq_xmm_reg(0, Reg::Rax);
+        self.emissor.rotulo(&rot_sem_sinal);
+        self.emissor.movsd_mem_xmm(Reg::Rbp, -8, 0);
+
+        // Parte inteira (truncada).
+        self.emissor.cvttsd2si(Reg::Rax, 0);
+        self.emissor.mov_mem_reg(Reg::Rbp, -16, Reg::Rax);
+        self.emissor.movsd_xmm_mem(0, Reg::Rbp, -8);
+        self.emissor.cvtsi2sd(1, Reg::Rax);
+        self.emissor.subsd(0, 1);
+
+        // Fração arredondada para 6 casas: floor(frac*1e6 + 0.5).
+        self.emissor.mov_reg_imm64(Reg::Rax, 1_000_000.0f64.to_bits());
+        self.emissor.movq_xmm_reg(1, Reg::Rax);
+        self.emissor.mulsd(0, 1);
+        self.emissor.mov_reg_imm64(Reg::Rax, 0.5f64.to_bits());
+        self.emissor.movq_xmm_reg(1, Reg::Rax);
+        self.emissor.addsd(0, 1);
+        self.emissor.cvttsd2si(Reg::Rcx, 0);
+        self.emissor.cmp_reg_imm32(Reg::Rcx, 1_000_000);
+        self.emissor.jcc_alvo(Cond::Ne, &rot_sem_carry);
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::Rbp, -16);
+        self.emissor.inc_reg(Reg::Rax);
+        self.emissor.mov_mem_reg(Reg::Rbp, -16, Reg::Rax);
+        self.emissor.xor_reg_reg(Reg::Rcx, Reg::Rcx);
+        self.emissor.rotulo(&rot_sem_carry);
+        self.emissor.mov_mem_reg(Reg::Rbp, -24, Reg::Rcx);
+
+        // Imprime parte inteira, ponto e 6 dígitos da fração.
+        self.emissor.mov_reg_mem(Reg::Rdi, Reg::Rbp, -16);
+        self.emissor.call_alvo("_print_int");
+        self.emissor.mov_reg_imm32(Reg::Rdi, b'.' as u32);
+        self.emissor.call_alvo("_print_char");
+
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::Rbp, -24);
+        self.emissor.mov_reg_imm32(Reg::R10, 10);
+        self.emissor.lea(Reg::Rsi, Reg::Rbp, -32);
+        self.emissor.mov_reg_imm32(Reg::Rcx, 6);
+        self.emissor.rotulo(&rot_frac_loop);
+        self.emissor.xor_reg_reg(Reg::Rdx, Reg::Rdx);
+        self.emissor.div_reg(Reg::R10);
+        self.emissor.add_reg8_imm8(Reg::Rdx, b'0');
+        self.emissor.dec_reg(Reg::Rsi);
+        self.emissor.mov_mem8_reg(Reg::Rsi, 0, Reg::Rdx);
+        self.emissor.dec_reg(Reg::Rcx);
+        self.emissor.jcc_alvo(Cond::Ne, &rot_frac_loop);
+
+        self.emissor.mov_reg_imm64(Reg::Rax, Self::SYSCALL_BASE_MACOS + 1);
+        self.emissor.mov_reg_imm32(Reg::Rdi, 1);
+        self.emissor.mov_reg_reg(Reg::R10, Reg::Rdx);
+        self.emissor.mov_reg_reg(Reg::Rsi, Reg::Rsi);
+        self.emissor.syscall();
+        self.emissor.leave();
+        self.emissor.ret();
+    }
+
+    fn emitir_wrapper_syscall(&mut self, nome: &str, numero: u32) {
+        self.rotulo_auxiliar(nome);
+        self.emissor.mov_reg_imm32(Reg::Rax, numero);
+        self.emissor.syscall();
+        self.emissor.ret();
+    }
+
+    fn emitir_rotina_sys_write(&mut self) {
+        if self.formato == FormatoObjeto::Macho64 {
+            self.emitir_rotina_sys_write_macos();
+        } else {
+            self.emitir_wrapper_syscall("_sys_write", 1);
+        }
+    }
+    fn emitir_rotina_sys_read(&mut self) {
+        if self.formato == FormatoObjeto::Macho64 {
+            self.emitir_rotina_sys_read_macos();
+        } else {
+            self.emitir_wrapper_syscall("_sys_read", 0);
+        }
+    }
+    fn emitir_rotina_sys_exit(&mut self) {
+        if self.formato == FormatoObjeto::Macho64 {
+            self.emitir_rotina_sys_exit_macos();
+        } else {
+            self.emitir_wrapper_syscall("_sys_exit", 60);
+        }
+    }
+    fn emitir_rotina_sys_open(&mut self) {
+        if self.formato == FormatoObjeto::Macho64 {
+            self.emitir_rotina_sys_open_macos();
+        } else {
+            self.emitir_wrapper_syscall("_sys_open", 2);
+        }
+    }
+    fn emitir_rotina_sys_close(&mut self) {
+        if self.formato == FormatoObjeto::Macho64 {
+            self.emitir_rotina_sys_close_macos();
+        } else {
+            self.emitir_wrapper_syscall("_sys_close", 3);
+        }
+    }
+    fn emitir_rotina_sys_mmap(&mut self) {
+        if self.formato == FormatoObjeto::Macho64 {
+            self.emitir_rotina_sys_mmap_macos();
+        } else {
+            self.emitir_wrapper_syscall("_sys_mmap", 9);
+        }
+    }
+    fn emitir_rotina_sys_munmap(&mut self) {
+        if self.formato == FormatoObjeto::Macho64 {
+            self.emitir_rotina_sys_munmap_macos();
+        } else {
+            self.emitir_wrapper_syscall("_sys_munmap", 11);
+        }
+    }
+
+    // --------- Rotinas auxiliares macOS (syscalls do macOS) ---------
+
+    /// macOS x86_64 usa números de syscall diferentes do Linux:
+    ///   sys_write = 0x2000001
+    ///   sys_exit  = 0x2000001
+    /// Convenção: rax=número, rdi=arg1, rsi=arg2, rdx=arg3, r10=arg4
+    const SYSCALL_BASE_MACOS: u64 = 0x2000_0000;
+
+    fn emitir_rotina_sys_write_macos(&mut self) {
+        self.rotulo_auxiliar("_sys_write");
+        self.emissor.mov_reg_imm64(Reg::Rax, Self::SYSCALL_BASE_MACOS + 1);
+        self.emissor.mov_reg_imm32(Reg::Rdi, 1); // stdout
+        self.emissor.mov_reg_reg(Reg::Rsi, Reg::Rdi); // placeholder, ajustado pelo chamador
+        self.emissor.mov_reg_imm32(Reg::Rdx, 0);
+        self.emissor.mov_reg_reg(Reg::R10, Reg::Rdx);
+        self.emissor.syscall();
+        self.emissor.ret();
+    }
+
+    fn emitir_rotina_sys_read_macos(&mut self) {
+        self.rotulo_auxiliar("_sys_read");
+        self.emissor.mov_reg_imm64(Reg::Rax, Self::SYSCALL_BASE_MACOS + 3);
+        self.emissor.mov_reg_imm32(Reg::Rdi, 0); // stdin
+        self.emissor.mov_reg_reg(Reg::Rsi, Reg::Rdi);
+        self.emissor.mov_reg_imm32(Reg::Rdx, 0);
+        self.emissor.mov_reg_reg(Reg::R10, Reg::Rdx);
+        self.emissor.syscall();
+        self.emissor.ret();
+    }
+
+    fn emitir_rotina_sys_exit_macos(&mut self) {
+        self.rotulo_auxiliar("_sys_exit");
+        self.emissor.mov_reg_imm64(Reg::Rax, Self::SYSCALL_BASE_MACOS + 1);
+        self.emissor.mov_reg_reg(Reg::Rdi, Reg::Rdi);
+        self.emissor.syscall();
+        self.emissor.ret();
+    }
+
+    fn emitir_rotina_sys_open_macos(&mut self) {
+        self.rotulo_auxiliar("_sys_open");
+        self.emissor.mov_reg_imm64(Reg::Rax, Self::SYSCALL_BASE_MACOS + 5);
+        self.emissor.mov_reg_reg(Reg::Rdi, Reg::Rdi);
+        self.emissor.mov_reg_reg(Reg::Rsi, Reg::Rsi);
+        self.emissor.mov_reg_reg(Reg::Rdx, Reg::Rdx);
+        self.emissor.mov_reg_reg(Reg::R10, Reg::R10);
+        self.emissor.syscall();
+        self.emissor.ret();
+    }
+
+    fn emitir_rotina_sys_close_macos(&mut self) {
+        self.rotulo_auxiliar("_sys_close");
+        self.emissor.mov_reg_imm64(Reg::Rax, Self::SYSCALL_BASE_MACOS + 6);
+        self.emissor.mov_reg_reg(Reg::Rdi, Reg::Rdi);
+        self.emissor.syscall();
+        self.emissor.ret();
+    }
+
+    fn emitir_rotina_sys_mmap_macos(&mut self) {
+        self.rotulo_auxiliar("_sys_mmap");
+        self.emissor.mov_reg_imm64(Reg::Rax, Self::SYSCALL_BASE_MACOS + 0xc5);
+        self.emissor.mov_reg_reg(Reg::Rdi, Reg::Rdi);
+        self.emissor.mov_reg_reg(Reg::Rsi, Reg::Rsi);
+        self.emissor.mov_reg_reg(Reg::Rdx, Reg::Rdx);
+        self.emissor.mov_reg_reg(Reg::R10, Reg::R10);
+        self.emissor.mov_reg_reg(Reg::R8, Reg::R8);
+        self.emissor.mov_reg_reg(Reg::R9, Reg::R9);
+        self.emissor.syscall();
+        self.emissor.ret();
+    }
+
+    fn emitir_rotina_sys_munmap_macos(&mut self) {
+        self.rotulo_auxiliar("_sys_munmap");
+        self.emissor.mov_reg_imm64(Reg::Rax, Self::SYSCALL_BASE_MACOS + 0x49);
+        self.emissor.mov_reg_reg(Reg::Rdi, Reg::Rdi);
+        self.emissor.mov_reg_reg(Reg::Rsi, Reg::Rsi);
+        self.emissor.mov_reg_reg(Reg::R10, Reg::R10);
+        self.emissor.syscall();
+        self.emissor.ret();
+    }
+
+    /// `_start`: ponto de entrada ELF. Alinha a pilha, chama `main` e encerra
+    /// com `exit(60)` usando o valor de retorno como código de saída.
+    fn emitir_start(&mut self) {
+        self.emissor.rotulo("_start");
+        self.emissor.xor_reg_reg(Reg::Rbp, Reg::Rbp);
+        self.emissor.bytes(&[0x48, 0x83, 0xE4, 0xF0]); // and rsp, -16
+        self.emissor.call_alvo("main");
+        self.emissor.mov_reg_reg(Reg::Rdi, Reg::Rax);
+        self.emissor.mov_reg_imm32(Reg::Rax, 60);
+        self.emissor.syscall();
+        self.emissor.bytes(&[0x0F, 0x0B]); // ud2 (exit não retorna)
+    }
+
+    // --------- Montagem da tabela de símbolos ---------
+
+    fn construir_symtab(
+        &self,
+        va_text: u64,
+        text_idx: u16,
+    ) -> Result<(Vec<u8>, Vec<u8>, u32), String> {
+        let mut strtab = vec![0u8];
+        let mut syms = vec![0u8; 24]; // símbolo nulo
+
+        let mut qtd_locais: u32 = 0;
+        for rotina in &self.rotinas_auxiliares {
+            if let Some(off) = self.emissor.posicao_rotulo(rotina) {
+                let nome_off = adicionar_nome_strtab(&mut strtab, rotina);
+                escrever_simbolo(
+                    &mut syms,
+                    nome_off,
+                    0x02, // STB_LOCAL | STT_FUNC
+                    0,
+                    text_idx,
+                    va_text + off as u64,
+                    0,
+                );
+                qtd_locais += 1;
+            }
+        }
+
+        // A partir daqui todos os símbolos são globais.
+        let sh_info = 1 + qtd_locais;
+
+        let mut adicionar_funcao_global = |syms: &mut Vec<u8>,
+                                           strtab: &mut Vec<u8>,
+                                           nome: &str,
+                                           off: usize| {
+            let nome_off = adicionar_nome_strtab(strtab, nome);
+            escrever_simbolo(
+                syms,
+                nome_off,
+                0x12, // STB_GLOBAL | STT_FUNC
+                0,
+                text_idx,
+                va_text + off as u64,
+                0,
+            );
+        };
+
+        if let Some(off) = self.emissor.posicao_rotulo("_start") {
+            adicionar_funcao_global(&mut syms, &mut strtab, "_start", off);
+        } else {
+            return Err("rótulo _start não emitido".to_string());
+        }
+        for funcao in &self.funcoes_definidas {
+            let off = self
+                .emissor
+                .posicao_rotulo(funcao)
+                .ok_or_else(|| format!("rótulo da função '{}' não encontrado", funcao))?;
+            adicionar_funcao_global(&mut syms, &mut strtab, funcao, off);
+        }
+        for ext in &self.externas {
+            let nome_off = adicionar_nome_strtab(&mut strtab, &ext.nome);
+            escrever_simbolo(&mut syms, nome_off, 0x12, 0, 0, 0, 0);
+        }
+
+        Ok((syms, strtab, sh_info))
+    }
+
+    /// Converte o código gerado em um ELF64 executável para Linux x86_64.
+    /// Monta o binário nativo no formato especificado.
+    pub fn montar(&self, formato: FormatoObjeto, entrada: &str) -> Result<Vec<u8>, String> {
+        crate::native_backend::montar_para_formato(formato, self, entrada)
+    }
+
+    /// Escreve o binário nativo em `caminho` com permissão de execução (0755 no Unix).
+    pub fn gravar_nativo(
+        &self,
+        formato: FormatoObjeto,
+        caminho: &str,
+        entrada: &str,
+    ) -> Result<(), String> {
+        let binario = self.montar(formato, entrada)?;
+        fs::write(caminho, &binario)
+            .map_err(|e| format!("erro ao gravar '{}': {}", caminho, e))?;
+        #[cfg(unix)]
+        {
+            use std::fs::Permissions;
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissao = fs::metadata(caminho)
+                .map_err(|e| e.to_string())?
+                .permissions();
+            permissao.set_mode(0o755);
+            fs::set_permissions(caminho, permissao).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// Escreve o ELF64 Linux em `caminho` com permissão de execução (0755).
+    /// Mantido para compatibilidade; use `gravar_nativo(FormatoObjeto::Elf64, ...)`.
+    pub fn gravar_elf64(&self, caminho: &str, entrada: &str) -> Result<(), String> {
+        self.gravar_nativo(FormatoObjeto::Elf64, caminho, entrada)
+    }
+}
+
+/// Adiciona `nome` ao final de `strtab` e retorna o offset.
+pub(crate) fn adicionar_nome_strtab(strtab: &mut Vec<u8>, nome: &str) -> u32 {
+    let off = strtab.len() as u32;
+    strtab.extend_from_slice(nome.as_bytes());
+    strtab.push(0);
+    off
+}
+
+/// Escreve um símbolo ELF (24 bytes) em `dst`.
+pub(crate) fn escrever_simbolo(
+    dst: &mut Vec<u8>,
+    st_name: u32,
+    st_info: u8,
+    st_other: u8,
+    st_shndx: u16,
+    st_value: u64,
+    st_size: u64,
+) {
+    dst.extend_from_slice(&st_name.to_le_bytes());
+    dst.push(st_info);
+    dst.push(st_other);
+    dst.extend_from_slice(&st_shndx.to_le_bytes());
+    dst.extend_from_slice(&st_value.to_le_bytes());
+    dst.extend_from_slice(&st_size.to_le_bytes());
+}
+
+/// Escreve `data` em `dst` começando em `offset`.
+pub(crate) fn escrever_em(dst: &mut [u8], offset: usize, data: &[u8]) {
+    if data.is_empty() {
+        return;
+    }
+    dst[offset..offset + data.len()].copy_from_slice(data);
+}
+
+impl Default for NativeCodegen {
+    fn default() -> Self {
+        Self::novo()
+    }
+}

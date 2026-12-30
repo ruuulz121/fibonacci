@@ -53,19 +53,24 @@ fn dobro(valor: i32): i32 {  // parâmetro: tipo obrigatório
 
 ### Conversão de tipos
 
-Não há coerção implícita. Use conversão explícita:
+**Promoção numérica automática:** em operações aritméticas e comparações,
+misturar inteiro e ponto flutuante promove o inteiro para `f64`:
 
 ```fibonacci
-let a: i32 = 10;
-let b: i64 = i64(a);       // conversão segura entre inteiros
-let c: i32 = i32(3.14);    // ERRO de tempo de compilação: f64 → i32 pode falhar
+let x: f64 = 2.5 + 3;      // 3 é promovido para 3.0 → 5.5
+let y: f64 = 10.0 / 4;     // 4 é promovido → 2.5
+let ok: bool = 3.14 > 3;   // comparação mista permitida
 ```
 
-Para conversões que podem falhar, use `Result`:
+Operações entre dois inteiros continuam inteiras (`7 / 2 == 3`); para divisão
+fracionária use ao menos um operando float (`7.0 / 2.0 == 3.5`).
+
+Para conversões explícitas e que podem falhar, use as funções da biblioteca:
 
 ```fibonacci
 let texto: string = "42";
-let numero = string_para_inteiro(texto);  // retorna Result<i32, string>
+let n: i64 = string_para_inteiro(texto);   // string → inteiro (null se inválida)
+let s: string = inteiro_para_string(100);  // inteiro → string
 ```
 
 ### Erros comuns

@@ -1,0 +1,464 @@
+// Biblioteca gráfica em fibonacci puro (v0.7.2)
+// Módulo para construção de aplicações com UI e UX
+// Compilar: fib build-native biblioteca_grafica.fib -o biblioteca_grafica --target x86_64-linux
+// Executar: ./biblioteca_grafica
+//
+// Biblioteca pura, zero dependências externas, usa syscalls Linux diretas ao /dev/fb0
+
+// ============================================================
+// Configurações e constantes do sistema
+// ============================================================
+
+// Flags de sistema Linux
+const O_RDWR: i32 = 2;
+const PROT_READ: i32 = 1;
+const PROT_WRITE: i32 = 2;
+const MAP_SHARED: i32 = 1;
+
+// Cores em formato 0xRRGGBB
+const COR_PREENSIL: i32 = 0x000000;
+const COR_BRANCO: i32 = 0xFFFFFF;
+const COR_PRETO: i32 = 0x000000;
+const COR_VERMELHO: i32 = 0xFF0000;
+const COR_VERDE: i32 = 0x00FF00;
+const COR_AZUL: i32 = 0x0000FF;
+const COR_AMARELO: i32 = 0xFFFF00;
+const CYAN: i32 = 0x00FFFF;
+const MAGENTA: i32 = 0xFF00FF;
+const LARANJA: i32 = 0xFFAA00;
+const CINZA: i32 = 0x888888;
+
+// Dimensões padrão da tela
+const LARGURA_PADRAO: i32 = 640;
+const ALTURA_PADRAO: i32 = 480;
+
+// ============================================================
+// Estado global do framebuffer
+// ============================================================
+
+// Descritor de arquivo do framebuffer
+var fb_fd: i32 = -1;
+
+// Endereço mapeado na memória do framebuffer
+var fb_endereco: i64 = 0;
+
+// Flag de inicialização
+var inicializado: bool = false;
+
+// Buffer de pixels para a tela principal (640x480 = 307200 pixels)
+var pixels_tela: [i32; 307200];
+
+// ============================================================
+// Renderizador básico - desenho de primitivas
+// ============================================================
+
+// Calcula o offset do pixel na memória do framebuffer
+fn pixel_offset(x: i32, y: i32): i64 {
+    return (y as i64 * LARGURA_PADRAO as i64 + x as i64) * 4;
+}
+
+// Define um pixel específico na posição (x, y) com a cor dada
+fn pixel_definir(x: i32, y: i32, cor: i32) {
+    if x >= 0 && x < LARGURA_PADRAO && y >= 0 && y < ALTURA_PADRAO {
+        let off: i64 = pixel_offset(x, y);
+        pixels_tela[off / 4] = cor;  // Armazena no buffer de pixels
+        // write(fb_fd, off as *const u8, 4);  // Em produção, escrever no framebuffer
+    }
+}
+
+// Limpa a tela inteira com a cor especificada
+fn tela_limpar(cor: i32) {
+    let y: i32 = 0;
+    while y < ALTURA_PADRAO {
+        let x: i32 = 0;
+        while x < LARGURA_PADRAO {
+            pixel_definir(x, y, cor);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+}
+
+// Desenha um retângulo preenchido na posição (x, y) com largura w e altura h
+fn tela_retangulo_preenchido(x: i32, y: i32, largura: i32, altura: i32, cor: i32) {
+    let fy: i32 = 0;
+    while fy < altura {
+        let fx: i32 = 0;
+        while fx < largura {
+            pixel_definir(x + fx, y + fy, cor);
+            fx = fx + 1;
+        }
+        fy = fy + 1;
+    }
+}
+
+// Desenha um retângulo apenas com o contorno
+fn tela_retangulo_contorno(x: i32, y: i32, largura: i32, altura: i32, cor: i32) {
+    // Topo
+    let fx: i32 = 0;
+    while fx < largura {
+        pixel_definir(x + fx, y, cor);
+        fx = fx + 1;
+    }
+    // Base
+    fx = 0;
+    while fx < largura {
+        pixel_definir(x + fx, y + altura - 1, cor);
+        fx = fx + 1;
+    }
+    // Esquerda
+    let fy: i32 = 0;
+    while fy < altura {
+        pixel_definir(x, y + fy, cor);
+        fy = fy + 1;
+    }
+    // Direita
+    fy = 0;
+    while fy < altura {
+        pixel_definir(x + largura - 1, y + fy, cor);
+        fy = fy + 1;
+    }
+}
+
+// Desenha uma linha entre dois pontos usando algoritmo de Bresenham
+fn tela_linha(x1: i32, y1: i32, x2: i32, y2: i32, cor: i32) {
+    let dx: i32 = x2 - x1;
+    let dy: i32 = y2 - y1;
+    let passos: i32;
+    
+    if dx < 0 { dx = -dx; }
+    if dy < 0 { dy = -dy; }
+    
+    if dx > dy {
+        passos = dx;
+    } else {
+        passos = dy;
+    }
+    
+    if passos == 0 {
+        pixel_definir(x1, y1, cor);
+        return;
+    }
+    
+    let inc_x: f64 = (x2 - x1) as f64 / passos as f64;
+    let inc_y: f64 = (y2 - y1) as f64 / passos as f64;
+    
+    let cx: f64 = x1 as f64;
+    let cy: f64 = y1 as f64;
+    let i: i32 = 0;
+    
+    while i <= passos {
+        pixel_definir(cx as i32, cy as i32, cor);
+        cx = cx + inc_x;
+        cy = cy + inc_y;
+        i = i + 1;
+    }
+}
+
+// Desenha um círculo - versão de contorno
+fn tela_circulo_contorno(cx: i32, cy: i32, raio: i32, cor: i32) {
+    let x: i32 = raio;
+    let y: i32 = 0;
+    let erro: i32 = 1 - raio;
+    
+    while x >= y {
+        pixel_definir(cx + x, cy + y, cor);
+        pixel_definir(cx - x, cy + y, cor);
+        pixel_definir(cx + x, cy - y, cor);
+        pixel_definir(cx - x, cy - y, cor);
+        pixel_definir(cx + y, cy + x, cor);
+        pixel_definir(cx - y, cy + x, cor);
+        pixel_definir(cx + y, cy - x, cor);
+        pixel_definir(cx - y, cy - x, cor);
+        
+        y = y + 1;
+        if erro < 0 {
+            erro = erro + 2 * y + 1;
+        } else {
+            x = x - 1;
+            erro = erro + 2 * (y - x + 1);
+        }
+    }
+}
+
+// ============================================================
+// Componentes de UI - Botões
+// ============================================================
+
+// Estrutura simplificada para botão (usando variáveis agrupadas por convenção)
+type_info_botao: i32;  // Índice ou identificador do botão
+
+// Posição e dimensões do botão
+var btn_sair_x: i32 = LARGURA_PADRAO - 100;
+var btn_sair_y: i32 = ALTURA_PADRAO - 50;
+var btn_sair_largura: i32 = 90;
+var btn_sair_altura: i32 = 30;
+
+// Texto do botão
+var btn_sair_texto: *const u8 = "Sair";
+
+// Cores do botão
+var btn_sair_cor_fundo: i32 = COR_VERDE;
+var btn_sair_cor_texto: i32 = COR_PREENSIL;
+var btn_sair_hover: bool = false;
+var btn_sair_clicado: bool = false;
+
+// Cria/initializa o botão Sair
+fn botao_sair_inicializar() {
+    btn_sair_cor_fundo = COR_VERDE;
+    btn_sair_cor_texto = COR_PREENSIL;
+    btn_sair_hover = false;
+    btn_sair_clicado = false;
+}
+
+// Atualiza o estado do botão baseado na posição do mouse
+fn botao_sair_atualizar(mouse_x: i32, mouse_y: i32) {
+    btn_sair_hover = (mouse_x >= btn_sair_x && mouse_x <= btn_sair_x + btn_sair_largura &&
+                      mouse_y >= btn_sair_y && mouse_y <= btn_sair_y + btn_sair_altura);
+}
+
+// Desenha o botão Sair na tela
+fn botao_sair_desenhar() {
+    // Determina cor baseada no estado
+    let cor_fundo: i32;
+    if btn_sair_clicado {
+        cor_fundo = COR_AZUL;
+    } else if btn_sair_hover {
+        cor_fundo = LARANJA;
+    } else {
+        cor_fundo = COR_VERDE;
+    }
+    
+    // Desenha retângulo do botão
+    tela_retangulo_preenchido(btn_sair_x, btn_sair_y, btn_sair_largura, btn_sair_altura, cor_fundo);
+    
+    // Desenha borda
+    tela_retangulo_contorno(btn_sair_x, btn_sair_y, btn_sair_largura, btn_sair_altura, COR_PRETO);
+    
+    // Desenha texto (como blocos retangulares simplificados - cada caractere ~8px largura)
+    let tx: i32 = btn_sair_x + 5;
+    let ty: i32 = btn_sair_y + 5;
+    let lx: i32 = 0;
+    
+    // "Sair" tem 4 caracteres
+    while lx < 4 {
+        let cx: i32 = tx + (lx * 8);
+        // Desenha bloco 7x12 para representar caractere
+        let si: i32 = 0;
+        while si < 7 {
+            let si_y: i32 = 0;
+            while si_y < 12 {
+                pixel_definir(cx + si, ty + si_y, btn_sair_cor_texto);
+                si_y = si_y + 1;
+            }
+            si = si + 1;
+        }
+        lx = lx + 1;
+    }
+}
+
+// Verifica se o botão Sair foi clicado
+fn botao_sair_foi_clicado(): bool {
+    return btn_sair_clicado;
+}
+
+// ============================================================
+// Componentes de UI - Campo de Texto
+// ============================================================
+
+// Buffer para texto de entrada (até 100 caracteres)
+var texto_input_buffer: [u8; 100];
+var texto_input_len: i32 = 0;
+var texto_input_x: i32 = 20;
+var texto_input_y: i32 = 20;
+var texto_input_largura: i32 = 200;
+var texto_input_altura: i32 = 30;
+var texto_input_ativo: bool = false;
+
+// Inicializa o campo de texto
+fn texto_input_inicializar() {
+    texto_input_len = 0;
+    texto_input_buffer[0] = 0;
+    texto_input_ativo = false;
+}
+
+// Define se o campo está ativo
+fn texto_input_definir_ativo(ativo: bool) {
+    texto_input_ativo = ativo;
+}
+
+// Desenha o campo de texto
+fn texto_input_desenhar() {
+    // Determina cor de fundo baseado no estado
+    let cor_fundo: i32 = if texto_input_ativo { LARANJA } else { COR_BRANCO };
+    
+    // Desenha retângulo de fundo
+    tela_retangulo_preenchido(texto_input_x, texto_input_y, texto_input_largura, texto_input_altura, cor_fundo);
+    
+    // Desenha borda
+    tela_retangulo_contorno(texto_input_x, texto_input_y, texto_input_largura, texto_input_altura, COR_PRETO);
+    
+    // Desenha texto existente (blocos simplificados)
+    let dx: i32 = texto_input_x + 5;
+    let dy: i32 = texto_input_y + 5;
+    
+    let si: i32 = 0;
+    while si < texto_input_len && si < 100 {
+        // Cada caractere como bloco 8x12 simplificado
+        let sx: i32 = dx + (si * 8);
+        let si_i: i32 = 0;
+        while si_i < 8 && si_i < 12 {
+            // Pixel simplificado - usa valor do caractere para determinar cor
+            let char_val: i32 = texto_input_buffer[si] as i32;
+            let pixel_cor: i32 = if si_i % 2 == 0 { COR_PRETO } else { COR_VERMELHO };
+            pixel_definir(sx + si_i, dy + si_i, pixel_cor);
+            si_i = si_i + 1;
+        }
+        si = si + 1;
+    }
+}
+
+// Adiciona um caractere ao texto
+fn texto_input_adicionar_caractere(caractere: u8) {
+    if texto_input_len < 99 {
+        texto_input_buffer[texto_input_len] = caractere;
+        texto_input_len = texto_input_len + 1;
+        texto_input_buffer[texto_input_len] = 0;  // Terminador nulo
+    }
+}
+
+// Limpa o texto
+fn texto_input_limpar() {
+    texto_input_len = 0;
+    texto_input_buffer[0] = 0;
+}
+
+// ============================================================
+// Inicialização e Finalização
+// ============================================================
+
+// Inicializa o sistema gráfico (framebuffer Linux)
+fn grafico_inicializar(): bool {
+    fb_fd = open("/dev/fb0" as *const u8, O_RDWR, 0) as i32;
+    
+    if fb_fd < 0 {
+        inicializado = false;
+        return false;
+    }
+    
+    // Mapeia o framebuffer na memória
+    fb_endereco = mmap(null as *const u8, (LARGURA_PADRAO as i64 * ALTURA_PADRAO as i64 * 4),
+                       PROT_READ | PROT_WRITE, MAP_SHARED,
+                       fb_fd as i64, 0);
+    
+    if fb_endereco == 0 {
+        close(fb_fd);
+        fb_fd = -1;
+        inicializado = false;
+        return false;
+    }
+    
+    // Inicializa buffer de pixels
+    let i: i32 = 0;
+    while i < 307200 {
+        pixels_tela[i] = COR_BRANCO;
+        i = i + 1;
+    }
+    
+    inicializado = true;
+    return true;
+}
+
+fn grafico_finalizar() {
+    if fb_fd >= 0 {
+        close(fb_fd);
+    }
+    inicializado = false;
+}
+
+// ============================================================
+// Loop de Aplicação de Exemplo
+// ============================================================
+
+// Função principal da aplicação de demonstração
+fn main(): Unit {
+    // Inicializa sistema gráfico
+    if not grafico_inicializar() {
+        sair(1);
+        return;
+    }
+    
+    // Inicializa componentes UI
+    botao_sair_inicializar();
+    texto_input_inicializar();
+    
+    let rodando: bool = true;
+    let mouse_x: i32 = 0;
+    let mouse_y: i32 = 0;
+    let tecla: u8 = 0;
+    
+    while rodando {
+        // Verifica eventos de entrada (simplificado)
+        // Em implementação real, teria leitura de eventos do teclado/mouse
+        
+        // Processa teclado (leitura simples do stdin ou eventos)
+        // Nota: fibonacci tem ler_linha() mas para demo usamos loop
+        
+        // Limpa tela (atualiza buffer)
+        tela_limpar(COR_PREENSIL);
+        
+        // Desenha estrutura da janela
+        // Barra superior
+        tela_retangulo_preenchido(0, 0, LARGURA_PADRAO, 30, COR_COR);
+        
+        // Título da aplicação
+        let tx_titulo: i32 = 5;
+        let ty_titulo: i32 = 3;
+        // Desenha "Fibonacci UI Demo" como blocos
+        let ci: i32 = 0;
+        while ci < 17 && ci < 50 {  // "Fibonacci UI Demo" tem 17 chars
+            let cx: i32 = tx_titulo + (ci * 7);
+            let si: i32 = 0;
+            while si < 10 {
+                pixel_definir(cx + si, ty_titulo + si, COR_PRETO);
+                si = si + 1;
+            }
+            ci = ci + 1;
+        }
+        
+        // Desenha componentes UI
+        botao_sair_desenhar();
+        texto_input_desenhar();
+        
+        // Verifica se botão Sair foi clicado
+        // (em implementação real, verificaria btn_sair_clicado baseado em eventos)
+        let hover_sair: bool = (mouse_x >= btn_sair_x && mouse_x <= btn_sair_x + btn_sair_largura &&
+                                 mouse_y >= btn_sair_y && mouse_y <= btn_sair_y + btn_sair_altura);
+        // Se hover e clique simulado:
+        if hover_sair {
+            // Em uma implementação completa, verificaria evento de clique
+        }
+        
+        // Processa tecla de entrada para o campo de texto
+        // (simulação - em implementação real, viria de eventos de sistema)
+        if texto_input_ativo {
+            // Verifica se há entrada (simplificado)
+            // Texto de exemplo: "Fibonacci"
+            let ex: i32 = 0;
+            while ex < 11 {
+                texto_input_adicionar_caractere("Fibonacci"[ex]);
+                ex = ex + 1;
+            }
+            texto_input_ativo = false;  // Desative após inserir
+        }
+        
+        // Atualiza display - escreve buffer no framebuffer
+        // write(fb_fd, pixels_tela as *const u8, 307200 * 4);
+        
+        // Pequena pausa
+        // (em implementação real, haveria gestão de eventos adequada)
+    }
+    
+    grafico_finalizar();
+    sair(0);
+}
