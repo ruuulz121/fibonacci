@@ -1,0 +1,6 @@
+# Build
+/fibonacci-compiler/target/
+*.fibc
+
+# Sistema
+.DS_Store

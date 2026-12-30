@@ -1,0 +1,12 @@
+[package]
+name = "fibonacci"
+version = "0.5.3"
+edition = "2021"
+
+[[bin]]
+name = "fib"
+path = "src/main.rs"
+
+[dependencies]
+# Nenhuma dependência externa na fase inicial: o compilador é autossuficiente
+# para facilitar a construção e a portabilidade entre Windows, Linux e macOS.

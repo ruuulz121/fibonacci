@@ -1,0 +1,605 @@
+//! Compilador de AST para bytecode (versão 0.2).
+//! Percorre a AST e emite instruções da VM fibonacci.
+//! Novidades na v0.2:
+//!   - Tabela de símbolos de funções para chamadas reais
+//!   - Cada função compila para seu próprio bloco de bytecode
+//!   - ChamarFuncao salta para o endereço da função, RetornarFuncao restaura o frame
+
+use std::collections::HashMap;
+
+use crate::ast::*;
+use crate::bytecode::{Chunk, FuncaoExternaInfo, Instrucao, Opcode, ValorConstante};
+
+/// Erro de compilação.
+#[derive(Debug)]
+pub struct ErroCompilacao {
+    pub mensagem: String,
+}
+
+impl ErroCompilacao {
+    fn novo(mensagem: &str) -> Self {
+        Self { mensagem: mensagem.to_string() }
+    }
+}
+
+impl std::fmt::Display for ErroCompilacao {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.mensagem)
+    }
+}
+
+/// Entrada da tabela de símbolos de funções.
+#[derive(Debug, Clone)]
+pub struct SimboloFuncao {
+    pub nome: String,
+    pub endereco: usize,   // posição no bytecode onde a função começa
+    pub num_parametros: usize,
+    pub eh_externa: bool,  // true se é função FFI (extern "C")
+    /// Índice em `Chunk::funcoes_externas` quando `eh_externa` é true.
+    pub indice_externo: Option<usize>,
+}
+
+pub struct Compilador {
+    chunk: Chunk,
+    contador_locais: usize,
+    tabela_simbolos: Vec<SimboloFuncao>,
+    variaveis_locais: HashMap<String, usize>, // nome -> índice local
+    funcao_atual: Option<String>,
+    funcoes_externas: Vec<FuncaoExternaInfo>,
+}
+
+impl Compilador {
+    pub fn novo() -> Self {
+        Self {
+            chunk: Chunk::novo(),
+            contador_locais: 0,
+            tabela_simbolos: Vec::new(),
+            variaveis_locais: HashMap::new(),
+            funcao_atual: None,
+            funcoes_externas: Vec::new(),
+        }
+    }
+
+    pub fn compilar(&mut self, declaracoes: &[Declaracao]) -> Result<Chunk, ErroCompilacao> {
+        // Primeira passagem: coletar funções (internas e externas) na tabela de
+        // símbolos, preservando a ordem de declaração para que chamadas possam
+        // referenciar funções declaradas mais tarde no arquivo.
+        for decl in declaracoes {
+            match decl {
+                Declaracao::Funcao { nome, parametros, .. } => {
+                    self.tabela_simbolos.push(SimboloFuncao {
+                        nome: nome.clone(),
+                        endereco: 0, // será preenchido na segunda passagem
+                        num_parametros: parametros.len(),
+                        eh_externa: false,
+                        indice_externo: None,
+                    });
+                }
+                Declaracao::FuncaoExterna { nome, biblioteca, parametros, retorno, variadica } => {
+                    let indice = self.funcoes_externas.len();
+                    self.funcoes_externas.push(FuncaoExternaInfo {
+                        nome: nome.clone(),
+                        biblioteca: biblioteca.clone(),
+                        parametros: parametros.iter().map(|(_, t)| t.clone()).collect(),
+                        retorno: retorno.clone().unwrap_or(Tipo::Primitivo(TipoPrimitivo::Unidade)),
+                        variadica: *variadica,
+                    });
+                    self.tabela_simbolos.push(SimboloFuncao {
+                        nome: nome.clone(),
+                        endereco: 0,
+                        num_parametros: parametros.len(),
+                        eh_externa: true,
+                        indice_externo: Some(indice),
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        // Segunda passagem: emitir bytecode para cada declaração
+        for decl in declaracoes {
+            self.compilar_declaracao(decl)?;
+        }
+
+        // Preencher endereços_funcoes no chunk com os endereços reais
+        for simbolo in &self.tabela_simbolos {
+            self.chunk.enderecos_funcoes.push(simbolo.endereco);
+        }
+
+        // Encontrar endereço de main e emitir salto no início
+        if let Some(main_simbolo) = self.tabela_simbolos.iter().find(|s| s.nome == "main") {
+            // O endereço de main será deslocado por 3 bytes (o Pulo que vamos inserir).
+            // O salto é relativo ao byte seguinte ao operando: como o Pulo ocupa
+            // exatamente 3 bytes, o deslocamento é o endereço original de main.
+            let deslocamento_main = main_simbolo.endereco;
+
+            // Recriar o chunk com Pulo no início
+            let mut novo_codigo = Vec::new();
+            let mut novas_linhas = Vec::new();
+
+            // Pulo para main (deslocamento relativo de 16 bits)
+            novo_codigo.push(Opcode::Pulo as u8);
+            novas_linhas.push(0);
+            novo_codigo.push((deslocamento_main & 0xFF) as u8);
+            novas_linhas.push(0);
+            novo_codigo.push(((deslocamento_main >> 8) & 0xFF) as u8);
+            novas_linhas.push(0);
+            
+            // Copiar o código existente
+            novo_codigo.extend_from_slice(&self.chunk.codigo);
+            novas_linhas.extend_from_slice(&self.chunk.linhas);
+            
+            self.chunk.codigo = novo_codigo;
+            self.chunk.linhas = novas_linhas;
+            
+            // Ajustar endereços_funcoes (deslocados por 3 bytes do Pulo)
+            for endereco in self.chunk.enderecos_funcoes.iter_mut() {
+                *endereco += 3;
+            }
+        }
+
+        // Marca fim do programa
+        self.emitir_instrucao(Instrucao::Fim, 0);
+
+        // Anexa a tabela de funções externas ao chunk (usada pela VM via dlsym).
+        self.chunk.funcoes_externas = self.funcoes_externas.clone();
+
+        Ok(std::mem::replace(&mut self.chunk, Chunk::novo()))
+    }
+
+    fn compilar_declaracao(&mut self, decl: &Declaracao) -> Result<(), ErroCompilacao> {
+        match decl {
+            Declaracao::Funcao { nome, parametros, corpo, .. } => {
+                // Registra que estamos compilando esta função
+                self.funcao_atual = Some(nome.clone());
+                self.contador_locais = 0;
+                self.variaveis_locais.clear();
+
+                // Registra parâmetros como variáveis locais (índices 0, 1, 2, ...)
+                for (i, (nome_param, _)) in parametros.iter().enumerate() {
+                    self.variaveis_locais.insert(nome_param.clone(), i);
+                }
+                self.contador_locais = parametros.len();
+
+                // Marca o início da função na tabela de símbolos (endereço real agora)
+                if let Some(simbolo) = self.tabela_simbolos.iter_mut().find(|s| s.nome == *nome) {
+                    simbolo.endereco = self.chunk.codigo.len();
+                }
+
+                // Compila o corpo da função (parâmetros já estão nos locais do frame)
+                self.compilar_bloco(corpo)?;
+
+                // Se o corpo não terminar com Retornar, adiciona RetornarFuncao
+                let ultimo = self.chunk.codigo.last();
+                if ultimo != Some(&(Opcode::RetornarFuncao as u8)) {
+                    self.emitir_instrucao(Instrucao::RetornarFuncao, 0);
+                }
+
+                self.funcao_atual = None;
+                Ok(())
+            }
+            Declaracao::VariavelGlobal { nome, valor, .. } => {
+                self.compilar_expressao(valor)?;
+                self.emitir_instrucao(Instrucao::ArmazenarGlobal, 0);
+                Ok(())
+            }
+            Declaracao::Constante { valor, .. } => {
+                self.compilar_expressao(valor)?;
+                self.emitir_instrucao(Instrucao::ArmazenarGlobal, 0);
+                Ok(())
+            }
+            Declaracao::Estrutura { .. } | Declaracao::Enumeracao { .. } |
+            Declaracao::TipoAlias { .. } | Declaracao::Trait { .. } |
+            Declaracao::Impl { .. } | Declaracao::Importacao { .. } => {
+                // Estruturas de tipo não geram bytecode neste esqueleto
+                Ok(())
+            }
+            Declaracao::FuncaoExterna { .. } => {
+                // Já registrada na primeira passagem; não gera bytecode.
+                Ok(())
+            }
+        }
+    }
+
+    fn compilar_bloco(&mut self, bloco: &Bloco) -> Result<(), ErroCompilacao> {
+        for comando in &bloco.comandos {
+            self.compilar_comando(comando)?;
+        }
+        Ok(())
+    }
+
+    fn compilar_comando(&mut self, comando: &Comando) -> Result<(), ErroCompilacao> {
+        match comando {
+            Comando::DeclaracaoLocal { nome, valor, .. } => {
+                self.compilar_expressao(valor)?;
+                let indice = self.contador_locais;
+                self.variaveis_locais.insert(nome.clone(), indice);
+                self.emitir_instrucao(Instrucao::ArmazenarLocal, 0);
+                self.emitir_byte(indice as u8, 0);
+                self.contador_locais += 1;
+                Ok(())
+            }
+            Comando::Expressao(expressao) => {
+                self.compilar_expressao(expressao)?;
+                // Descarta o resultado de expressões que deixam um valor na pilha.
+                // Controle de fluxo, retorno e atribuições não empilham resultado.
+                match expressao {
+                    Expressao::Retorno { .. }
+                    | Expressao::If { .. }
+                    | Expressao::Bloco(_)
+                    | Expressao::Match { .. }
+                    | Expressao::Try { .. } => {}
+                    _ => {
+                        self.emitir_instrucao(Instrucao::Pop, 0);
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn compilar_expressao(&mut self, expr: &Expressao) -> Result<(), ErroCompilacao> {
+        match expr {
+            Expressao::Literal(lit) => {
+                let indice = match lit {
+                    Literal::Inteiro(n) => {
+                        self.chunk.adicionar_constante(ValorConstante::Inteiro(*n))
+                    }
+                    Literal::Flutuante(f) => {
+                        self.chunk.adicionar_constante(ValorConstante::Flutuante(*f))
+                    }
+                    Literal::Booleano(b) => {
+                        self.chunk.adicionar_constante(ValorConstante::Booleano(*b))
+                    }
+                    Literal::Texto(s) => {
+                        self.chunk.adicionar_constante(ValorConstante::Texto(s.clone()))
+                    }
+                    Literal::Caractere(c) => {
+                        self.chunk.adicionar_constante(ValorConstante::Inteiro(*c as i64))
+                    }
+                    Literal::Nulo => {
+                        self.chunk.adicionar_constante(ValorConstante::Nulo)
+                    }
+                };
+                self.emitir_instrucao(Instrucao::CarregarConstante, 0);
+                self.emitir_byte(indice as u8, 0);
+                Ok(())
+            }
+            Expressao::Identificador(nome) => {
+                // Funções built-in (print, println) não precisam ser carregadas como variáveis
+                if nome == "print" || nome == "println" {
+                    return Ok(());
+                }
+                // Busca o índice da variável local
+                let indice_local = self.variaveis_locais.get(nome).cloned();
+                if let Some(indice) = indice_local {
+                    self.emitir_instrucao(Instrucao::CarregarLocal, 0);
+                    self.emitir_byte(indice as u8, 0);
+                } else {
+                    // Variável não encontrada localmente, tenta índice 0 (fallback)
+                    self.emitir_instrucao(Instrucao::CarregarLocal, 0);
+                    self.emitir_byte(0, 0);
+                }
+                Ok(())
+            }
+            Expressao::Binario { esquerda, operador, direita } => {
+                self.compilar_expressao(esquerda)?;
+                self.compilar_expressao(direita)?;
+                let instrucao = match operador {
+                    OperadorBinario::Mais => Instrucao::Adicionar,
+                    OperadorBinario::Menos => Instrucao::Subtrair,
+                    OperadorBinario::Vezes => Instrucao::Multiplicar,
+                    OperadorBinario::Divisao => Instrucao::Dividir,
+                    OperadorBinario::Modulo => Instrucao::Resto,
+                    OperadorBinario::Igual => Instrucao::Igual,
+                    OperadorBinario::Diferente => Instrucao::Diferente,
+                    OperadorBinario::Menor => Instrucao::Menor,
+                    OperadorBinario::Maior => Instrucao::Maior,
+                    OperadorBinario::MenorIgual => Instrucao::MenorOuIgual,
+                    OperadorBinario::MaiorIgual => Instrucao::MaiorOuIgual,
+                    OperadorBinario::E => Instrucao::E,
+                    OperadorBinario::Ou => Instrucao::Ou,
+                };
+                self.emitir_instrucao(instrucao, 0);
+                Ok(())
+            }
+            Expressao::Unario { operador, operando } => {
+                self.compilar_expressao(operando)?;
+                match operador {
+                    OperadorUnario::Nao => self.emitir_instrucao(Instrucao::Nao, 0),
+                    OperadorUnario::Menos => self.emitir_instrucao(Instrucao::Negar, 0),
+                    OperadorUnario::Mais => {} // identidade: mantém o operando na pilha
+                    _ => self.emitir_instrucao(Instrucao::Pop, 0),
+                }
+                Ok(())
+            }
+            Expressao::Chamada { funcao, argumentos } => {
+                // Funções built-in print/println são tratadas como chamadas nativas
+                if let Expressao::Identificador(ref nome) = funcao.as_ref() {
+                    if nome == "print" || nome == "println" {
+                        for arg in argumentos {
+                            self.compilar_expressao(arg)?;
+                        }
+                        let id_nativa: u8 = if nome == "println" { 1 } else { 0 };
+                        self.emitir_instrucao(Instrucao::ChamadaNativa, 0);
+                        self.emitir_byte(id_nativa, 0); // 0 = print, 1 = println
+                        self.emitir_byte(argumentos.len() as u8, 0);
+                        return Ok(());
+                    }
+                    if nome == "send" {
+                        // send(canal, valor)
+                        for arg in argumentos {
+                            self.compilar_expressao(arg)?;
+                        }
+                        self.emitir_instrucao(Instrucao::CanalEnviar, 0);
+                        return Ok(());
+                    }
+                    if nome == "recv" {
+                        // recv(canal)
+                        for arg in argumentos {
+                            self.compilar_expressao(arg)?;
+                        }
+                        self.emitir_instrucao(Instrucao::CanalReceber, 0);
+                        return Ok(());
+                    }
+                    if nome == "canal_novo" {
+                        // canal_novo() - cria canal sem buffer
+                        self.emitir_instrucao(Instrucao::CanalNovo, 0);
+                        self.emitir_byte(0, 0); // capacidade 0 (síncrono)
+                        return Ok(());
+                    }
+                }
+
+                // Empilha os argumentos da esquerda para a direita
+                for arg in argumentos {
+                    self.compilar_expressao(arg)?;
+                }
+
+                // Busca o índice da função na tabela de símbolos
+                if let Expressao::Identificador(ref nome) = funcao.as_ref() {
+                    if let Some(pos) = self.tabela_simbolos.iter().position(|s| s.nome == *nome) {
+                        let simbolo = &self.tabela_simbolos[pos];
+                        if let Some(indice_externo) = simbolo.indice_externo {
+                            // Chamada FFI: índice em Chunk::funcoes_externas + nº de args.
+                            self.emitir_instrucao(Instrucao::ChamadaExterna, 0);
+                            self.emitir_byte(indice_externo as u8, 0);
+                            self.emitir_byte(argumentos.len() as u8, 0);
+                        } else {
+                            // Chamada de função normal
+                            self.emitir_instrucao(Instrucao::ChamarFuncao, 0);
+                            self.emitir_byte(pos as u8, 0); // índice da função na tabela
+                            self.emitir_byte(argumentos.len() as u8, 0); // número de argumentos
+                        }
+                    } else {
+                        return Err(ErroCompilacao::novo(&format!(
+                            "Função '{}' não encontrada na tabela de símbolos", nome
+                        )));
+                    }
+                } else {
+                    return Err(ErroCompilacao::novo("Chamada de função não é um identificador"));
+                }
+                Ok(())
+            }
+            Expressao::If { condicao, entao, senao } => {
+                self.compilar_expressao(condicao)?;
+                let pos_pulo_se_falso = self.emitir_salto(Instrucao::PuloSeFalso);
+                self.compilar_bloco(entao)?;
+                let pos_pulo_final = match senao {
+                    Some(_) => Some(self.emitir_salto(Instrucao::Pulo)),
+                    None => None,
+                };
+                self.corrigir_salto(pos_pulo_se_falso);
+                if let Some(senao) = senao {
+                    self.compilar_bloco(senao)?;
+                    if let Some(pos) = pos_pulo_final {
+                        self.corrigir_salto(pos);
+                    }
+                }
+                Ok(())
+            }
+            Expressao::Bloco(bloco) => self.compilar_bloco(bloco),
+            Expressao::Match { .. } => {
+                // Match compilado como saltos condicionais (esqueleto simplificado)
+                self.emitir_instrucao(Instrucao::Pop, 0);
+                Ok(())
+            }
+            Expressao::Try { .. } => {
+                // Tratamento de erro: esqueleto
+                self.emitir_instrucao(Instrucao::Tentar, 0);
+                Ok(())
+            }
+            Expressao::PropagarErro => {
+                self.emitir_instrucao(Instrucao::PropagarErro, 0);
+                Ok(())
+            }
+            Expressao::ConstrucaoEstrutura { campos, .. } => {
+                for (_, valor) in campos {
+                    self.compilar_expressao(valor)?;
+                }
+                self.emitir_instrucao(Instrucao::CriarEstrutura, 0);
+                self.emitir_byte(campos.len() as u8, 0);
+                Ok(())
+            }
+            Expressao::ConstrucaoArray { elementos } => {
+                for elem in elementos {
+                    self.compilar_expressao(elem)?;
+                }
+                self.emitir_instrucao(Instrucao::CriarArray, 0);
+                self.emitir_byte(elementos.len() as u8, 0);
+                Ok(())
+            }
+            Expressao::Campo { objeto, campo: _ } => {
+                self.compilar_expressao(objeto)?;
+                self.emitir_instrucao(Instrucao::AcessoCampo, 0);
+                Ok(())
+            }
+            Expressao::Indexacao { objeto, indice } => {
+                self.compilar_expressao(objeto)?;
+                self.compilar_expressao(indice)?;
+                self.emitir_instrucao(Instrucao::Indice, 0);
+                Ok(())
+            }
+            Expressao::Atribuicao { alvo, valor } => {
+                let indice = self.variaveis_locais.get(alvo).cloned().ok_or_else(|| {
+                    ErroCompilacao::novo(&format!(
+                        "Variável '{}' não encontrada para atribuição",
+                        alvo
+                    ))
+                })?;
+                self.compilar_expressao(valor)?;
+                self.emitir_instrucao(Instrucao::ArmazenarLocal, 0);
+                self.emitir_byte(indice as u8, 0);
+                // Atribuição é expressão: deixa o valor armazenado na pilha.
+                self.emitir_instrucao(Instrucao::CarregarLocal, 0);
+                self.emitir_byte(indice as u8, 0);
+                Ok(())
+            }
+            Expressao::AtribuicaoComposta { alvo, operador, valor } => {
+                let indice = self.variaveis_locais.get(alvo).cloned().ok_or_else(|| {
+                    ErroCompilacao::novo(&format!(
+                        "Variável '{}' não encontrada para atribuição",
+                        alvo
+                    ))
+                })?;
+                self.emitir_instrucao(Instrucao::CarregarLocal, 0);
+                self.emitir_byte(indice as u8, 0);
+                self.compilar_expressao(valor)?;
+                let instrucao = match operador {
+                    OperadorBinario::Mais => Instrucao::Adicionar,
+                    OperadorBinario::Menos => Instrucao::Subtrair,
+                    OperadorBinario::Vezes => Instrucao::Multiplicar,
+                    OperadorBinario::Divisao => Instrucao::Dividir,
+                    OperadorBinario::Modulo => Instrucao::Resto,
+                    outro => {
+                        return Err(ErroCompilacao::novo(&format!(
+                            "Operador {:?} não suportado em atribuição composta",
+                            outro
+                        )))
+                    }
+                };
+                self.emitir_instrucao(instrucao, 0);
+                self.emitir_instrucao(Instrucao::ArmazenarLocal, 0);
+                self.emitir_byte(indice as u8, 0);
+                self.emitir_instrucao(Instrucao::CarregarLocal, 0);
+                self.emitir_byte(indice as u8, 0);
+                Ok(())
+            }
+            Expressao::Retorno { valor } => {
+                if let Some(v) = valor {
+                    self.compilar_expressao(v)?;
+                    self.emitir_instrucao(Instrucao::RetornarFuncao, 0);
+                } else {
+                    self.emitir_instrucao(Instrucao::RetornarFuncao, 0);
+                }
+                Ok(())
+            }
+            Expressao::Esperar(operando) => {
+                // await futuro: o futuro deve estar na pilha antes de Suspender
+                self.compilar_expressao(operando)?;
+                self.emitir_instrucao(Instrucao::Suspender, 0);
+                Ok(())
+            }
+            Expressao::EnviarCanal(expressao_canal) => {
+                // send(canal, valor): precisamos do canal e valor na pilha
+                // A expressão unária send(recv) é simplificada - o valor vem da pilha
+                self.compilar_expressao(expressao_canal)?;
+                self.emitir_instrucao(Instrucao::CanalEnviar, 0);
+                Ok(())
+            }
+            Expressao::ReceberCanal(expressao_canal) => {
+                // recv(canal): o canal deve estar na pilha antes de CanalReceber
+                self.compilar_expressao(expressao_canal)?;
+                self.emitir_instrucao(Instrucao::CanalReceber, 0);
+                Ok(())
+            }
+            _ => Err(ErroCompilacao::novo("Expressão não suportada pelo compilador nesta versão")),
+        }
+    }
+
+    // --------- Helpers de emissão ---------
+
+    fn emitir_instrucao(&mut self, instrucao: Instrucao, linha: usize) {
+        let opcode = instrucao_para_opcode(&instrucao);
+        self.chunk.escrever(opcode as u8, linha);
+    }
+
+    fn emitir_byte(&mut self, byte: u8, linha: usize) {
+        self.chunk.escrever(byte, linha);
+    }
+
+    fn emitir_salto(&mut self, instrucao: Instrucao) -> usize {
+        self.emitir_instrucao(instrucao, 0);
+        self.emitir_byte(0xFF, 0); // placeholder para endereço baixo
+        self.emitir_byte(0xFF, 0); // placeholder para endereço alto (16 bits)
+        self.chunk.codigo.len() - 2 // retorna posição do placeholder
+    }
+
+    fn corrigir_salto(&mut self, posicao: usize) {
+        // O salto é relativo ao byte seguinte ao operando de 16 bits.
+        let proxima_instrucao = posicao + 2;
+        let alvo = self.chunk.codigo.len() as i64;
+        let deslocamento = alvo - proxima_instrucao as i64;
+        if deslocamento < i16::MIN as i64 || deslocamento > i16::MAX as i64 {
+            // O compilador não propaga erro aqui; registra um salto nulo e
+            // deixa a validação para o chamador (programas cabem em 32 KiB).
+            let nulo = 0u16.to_le_bytes();
+            self.chunk.codigo[posicao] = nulo[0];
+            self.chunk.codigo[posicao + 1] = nulo[1];
+            return;
+        }
+        let bytes = (deslocamento as i16).to_le_bytes();
+        self.chunk.codigo[posicao] = bytes[0];
+        self.chunk.codigo[posicao + 1] = bytes[1];
+    }
+}
+
+fn instrucao_para_opcode(instrucao: &Instrucao) -> Opcode {
+    match instrucao {
+        Instrucao::CarregarConstante => Opcode::CarregarConstante,
+        Instrucao::CarregarLocal => Opcode::CarregarLocal,
+        Instrucao::ArmazenarLocal => Opcode::ArmazenarLocal,
+        Instrucao::CarregarGlobal => Opcode::CarregarGlobal,
+        Instrucao::ArmazenarGlobal => Opcode::ArmazenarGlobal,
+        Instrucao::Pop => Opcode::Pop,
+        Instrucao::Dup => Opcode::Dup,
+        Instrucao::Adicionar => Opcode::Adicionar,
+        Instrucao::Subtrair => Opcode::Subtrair,
+        Instrucao::Multiplicar => Opcode::Multiplicar,
+        Instrucao::Dividir => Opcode::Dividir,
+        Instrucao::Resto => Opcode::Resto,
+        Instrucao::Negar => Opcode::Negar,
+        Instrucao::Nao => Opcode::Nao,
+        Instrucao::E => Opcode::E,
+        Instrucao::Ou => Opcode::Ou,
+        Instrucao::Igual => Opcode::Igual,
+        Instrucao::Diferente => Opcode::Diferente,
+        Instrucao::Menor => Opcode::Menor,
+        Instrucao::Maior => Opcode::Maior,
+        Instrucao::MenorOuIgual => Opcode::MenorOuIgual,
+        Instrucao::MaiorOuIgual => Opcode::MaiorOuIgual,
+        Instrucao::Pulo => Opcode::Pulo,
+        Instrucao::PuloSeFalso => Opcode::PuloSeFalso,
+        Instrucao::ChamarFuncao => Opcode::ChamarFuncao,
+        Instrucao::RetornarFuncao => Opcode::RetornarFuncao,
+        Instrucao::CriarArray => Opcode::CriarArray,
+        Instrucao::Indice => Opcode::Indice,
+        Instrucao::AtribuirIndice => Opcode::AtribuirIndice,
+        Instrucao::CriarEstrutura => Opcode::CriarEstrutura,
+        Instrucao::AcessoCampo => Opcode::AcessoCampo,
+        Instrucao::AtribuirCampo => Opcode::AtribuirCampo,
+        Instrucao::CriarFechamento => Opcode::CriarFechamento,
+        Instrucao::FecharUpvalue => Opcode::FecharUpvalue,
+        Instrucao::CanalNovo => Opcode::CanalNovo,
+        Instrucao::CanalEnviar => Opcode::CanalEnviar,
+        Instrucao::CanalReceber => Opcode::CanalReceber,
+        Instrucao::CriarFuturo => Opcode::CriarFuturo,
+        Instrucao::Suspender => Opcode::Suspender,
+        Instrucao::Resumir => Opcode::Resumir,
+        Instrucao::Tentar => Opcode::Tentar,
+        Instrucao::Tratar => Opcode::Tratar,
+        Instrucao::PropagarErro => Opcode::PropagarErro,
+        Instrucao::ChamadaNativa => Opcode::ChamadaNativa,
+        Instrucao::ChamadaExterna => Opcode::ChamadaExterna,
+        Instrucao::Fim => Opcode::Fim,
+    }
+}
