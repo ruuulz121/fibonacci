@@ -266,8 +266,8 @@ impl Compilador {
                 Ok(())
             }
             Expressao::Identificador(nome) => {
-                // Funções built-in (print, println) não precisam ser carregadas como variáveis
-                if nome == "print" || nome == "println" {
+                // Funções built-in (print, println, ler_linha) não precisam ser carregadas como variáveis
+                if nome == "print" || nome == "println" || nome == "ler_linha" {
                     return Ok(());
                 }
                 // Busca o índice da variável local
@@ -324,6 +324,13 @@ impl Compilador {
                         self.emitir_instrucao(Instrucao::ChamadaNativa, 0);
                         self.emitir_byte(id_nativa, 0); // 0 = print, 1 = println
                         self.emitir_byte(argumentos.len() as u8, 0);
+                        return Ok(());
+                    }
+                    if nome == "ler_linha" {
+                        // ler_linha() não recebe argumentos
+                        self.emitir_instrucao(Instrucao::ChamadaNativa, 0);
+                        self.emitir_byte(2, 0); // 2 = ler_linha
+                        self.emitir_byte(0, 0); // 0 argumentos
                         return Ok(());
                     }
                     if nome == "send" {

@@ -475,14 +475,22 @@ impl VM {
                     } else if id == 1 {
                         // Built-in println.
                         let _ = print_nativa(args, true);
+                    } else if id == 2 {
+                        // Built-in ler_linha.
+                        let resultado = ler_linha_nativa();
+                        self.pilha.push(resultado);
+                        // ler_linha não recebe argumentos; ignora args.
+                        // O resultado já foi deixado na pilha.
                     } else {
                         return Err(ErroExecucao::novo(&format!(
                             "Função nativa desconhecida (id {})",
                             id
                         )));
                     }
-                    // Toda chamada deixa um valor na pilha (resultado da expressão).
-                    self.pilha.push(Valor::Unidade);
+                    // print e println deixam Unidade na pilha (resultado da expressão).
+                    if id == 0 || id == 1 {
+                        self.pilha.push(Valor::Unidade);
+                    }
                 }
                 Opcode::ChamadaExterna => {
                     let indice = self.ler_byte(frame_idx)? as usize;
@@ -681,6 +689,24 @@ fn print_nativa(args: Vec<Valor>, nova_linha: bool) -> Valor {
         println!();
     }
     Valor::Unidade
+}
+
+/// Função nativa ler_linha: lê uma linha do stdin e retorna como Texto.
+fn ler_linha_nativa() -> Valor {
+    let mut linha = String::new();
+    match std::io::stdin().read_line(&mut linha) {
+        Ok(_) => {
+            // Remove o caractere de nova linha final, se presente.
+            if linha.ends_with('\n') {
+                linha.pop();
+                if linha.ends_with('\r') {
+                    linha.pop();
+                }
+            }
+            Valor::Texto(Rc::new(linha))
+        }
+        Err(_) => Valor::Nulo,
+    }
 }
 
 /// Converte uma constante do pool em um valor de runtime.

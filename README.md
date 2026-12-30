@@ -12,6 +12,7 @@ Linguagem de programação fibonacci e seu compilador `fib` (versão **0.5.4**),
 - **FFI C real** (`extern "C"`): tipos primitivos, strings C, ponteiros e funções variádicas.
   - Na VM (`fib run`): resolução de símbolos via `dlopen`/`dlsym`.
   - No nativo (`fib build-native`): símbolos resolvidos pelo carregador dinâmico de cada SO.
+- **Entrada do usuário**: `ler_linha(): string` lê uma linha do stdin.
 - **Ferramentas**: `fib run`, `fib build`, `fib build-native`, `fib test`, `fib fmt`, `fib new`, `fib add`, `fib install`.
 
 ## Estrutura

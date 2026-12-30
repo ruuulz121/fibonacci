@@ -99,6 +99,7 @@ Versão atual: **0.5.4** (pré-lançamento, API instável).
 - Alvos CLI: `x86_64-linux` (padrão), `x86_64-macos`, `x86_64-windows`.
 - FFI C real em todas as plataformas: símbolos resolvidos pelo carregador dinâmico de cada SO (dyld no macOS, Import Address Table no Windows).
 - Layouts de endereço: Linux `0x400000`, macOS `0x100000000`, Windows `0x140000000`.
+- **Nova built-in `ler_linha(): string`**: lê uma linha do stdin e retorna como texto. Disponível como `ler_linha()` (built-in global) e como símbolo no módulo `io`.
 - Limitações conhecidas: VM sem mistura de argumentos inteiros/ponteiros e flutuantes; nativo sem argumentos na pilha, sem `argc`/`argv`, sem `struct`/`enum`/arrays/globals; execução final de binários nativos deve ser feita na plataforma correspondente.
 
 ### v1.0.0 (planejado)

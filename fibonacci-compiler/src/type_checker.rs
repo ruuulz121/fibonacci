@@ -40,6 +40,7 @@ impl ContextoTipos {
         // Funções built-in
         funcoes.insert("print".to_string(), (vec![Tipo::Primitivo(TipoPrimitivo::String)], Tipo::Primitivo(TipoPrimitivo::Unidade)));
         funcoes.insert("println".to_string(), (vec![Tipo::Primitivo(TipoPrimitivo::String)], Tipo::Primitivo(TipoPrimitivo::Unidade)));
+        funcoes.insert("ler_linha".to_string(), (vec![], Tipo::Primitivo(TipoPrimitivo::String)));
         funcoes.insert("canal_novo".to_string(), (vec![], Tipo::Canal(Box::new(Tipo::Primitivo(TipoPrimitivo::Unidade)))));
         funcoes.insert("send".to_string(), (vec![Tipo::Canal(Box::new(Tipo::Primitivo(TipoPrimitivo::Unidade))), Tipo::Primitivo(TipoPrimitivo::Unidade)], Tipo::Primitivo(TipoPrimitivo::Unidade)));
         funcoes.insert("recv".to_string(), (vec![Tipo::Canal(Box::new(Tipo::Primitivo(TipoPrimitivo::Unidade)))], Tipo::Primitivo(TipoPrimitivo::Unidade)));
@@ -47,6 +48,7 @@ impl ContextoTipos {
         let mut variaveis = std::collections::HashMap::new();
         variaveis.insert("print".to_string(), Tipo::Funcao(vec![Tipo::Primitivo(TipoPrimitivo::String)], Box::new(Tipo::Primitivo(TipoPrimitivo::Unidade))));
         variaveis.insert("println".to_string(), Tipo::Funcao(vec![Tipo::Primitivo(TipoPrimitivo::String)], Box::new(Tipo::Primitivo(TipoPrimitivo::Unidade))));
+        variaveis.insert("ler_linha".to_string(), Tipo::Funcao(vec![], Box::new(Tipo::Primitivo(TipoPrimitivo::String))));
         variaveis.insert("canal_novo".to_string(), Tipo::Funcao(vec![], Box::new(Tipo::Canal(Box::new(Tipo::Primitivo(TipoPrimitivo::Unidade))))));
         variaveis.insert("send".to_string(), Tipo::Funcao(vec![Tipo::Canal(Box::new(Tipo::Primitivo(TipoPrimitivo::Unidade))), Tipo::Primitivo(TipoPrimitivo::Unidade)], Box::new(Tipo::Primitivo(TipoPrimitivo::Unidade))));
         variaveis.insert("recv".to_string(), Tipo::Funcao(vec![Tipo::Canal(Box::new(Tipo::Primitivo(TipoPrimitivo::Unidade)))], Box::new(Tipo::Primitivo(TipoPrimitivo::Unidade))));
@@ -282,12 +284,15 @@ impl TypeChecker {
             Expressao::Chamada { funcao, argumentos } => {
                 // Funções built-in aceitam qualquer tipo nos argumentos
                 if let Expressao::Identificador(nome) = funcao.as_ref() {
-                    if nome == "print" || nome == "println" || nome == "send" || nome == "recv" || nome == "canal_novo" {
+                    if nome == "print" || nome == "println" || nome == "send" || nome == "recv" || nome == "canal_novo" || nome == "ler_linha" {
                         for arg in argumentos {
                             self.verificar_expressao(arg)?;
                         }
                         if nome == "recv" {
                             return Ok(Tipo::Primitivo(TipoPrimitivo::Unidade));
+                        }
+                        if nome == "ler_linha" {
+                            return Ok(Tipo::Primitivo(TipoPrimitivo::String));
                         }
                         return Ok(Tipo::Primitivo(TipoPrimitivo::Unidade));
                     }

@@ -42,6 +42,7 @@ impl Runtime {
         // Funções de E/S
         self.registrar_nativa("print", 1);
         self.registrar_nativa("println", 1);
+        self.registrar_nativa("ler_linha", 0);
         // Conversões
         self.registrar_nativa("string_para_inteiro", 1);
         self.registrar_nativa("inteiro_para_string", 1);
