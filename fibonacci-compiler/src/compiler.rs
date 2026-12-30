@@ -570,9 +570,56 @@ impl Compilador {
 
                 Ok(())
             }
-            Expressao::Try { .. } => {
-                // Tratamento de erro: esqueleto
+            Expressao::Try { bloco, tratamentos, senao } => {
+                // Estrutura:
+                //   Tentar <ip_handler_lo> <ip_handler_hi>
+                //   <corpo do try>
+                //   Pulo <fim>          // sucesso: pular handlers
+                //   Tratar:             // handler 1
+                //   <corpo do handler>
+                //   Pulo <fim>
+                //   <senao>             // else se handlers não correspondem
+                // Fim:
+
+                // Emitir Tentar com placeholder para o IP do handler (será corrigido depois)
                 self.emitir_instrucao(Instrucao::Tentar, 0);
+                let pos_ip_handler = self.chunk.codigo.len();
+                self.emitir_byte(0x00, 0); // Placeholder byte baixo
+                self.emitir_byte(0x00, 0); // Placeholder byte alto
+
+                // Compilar o corpo do try
+                self.compilar_bloco(bloco)?;
+
+                // Pular handlers se sucesso
+                let pos_pulo_fim = self.emitir_salto(Instrucao::Pulo);
+
+                // Handlers (Tratar)
+                let ip_handler = self.chunk.codigo.len();
+                if !tratamentos.is_empty() {
+                    for (_pattern, handler_bloco) in tratamentos {
+                        self.emitir_instrucao(Instrucao::Tratar, 0);
+                        self.compilar_bloco(handler_bloco)?;
+                        // Pular para o fim após handler
+                        let pos_pulo_handler_fim = self.emitir_salto(Instrucao::Pulo);
+                        self.corrigir_salto(pos_pulo_handler_fim);
+                    }
+                }
+
+                // Senao (else)
+                if let Some(senao_bloco) = senao {
+                    self.compilar_bloco(senao_bloco)?;
+                }
+
+                // Fim: corrigir o Pulo do try para cá
+                let fim = self.chunk.codigo.len();
+                self.corrigir_salto(pos_pulo_fim);
+
+                // Corrigir o IP do handler no Tentar
+                let ip_handler_lo = (ip_handler & 0xFF) as u8;
+                let ip_handler_hi = ((ip_handler >> 8) & 0xFF) as u8;
+                self.chunk.codigo[pos_ip_handler] = ip_handler_lo;
+                self.chunk.codigo[pos_ip_handler + 1] = ip_handler_hi;
+
                 Ok(())
             }
             Expressao::PropagarErro => {
