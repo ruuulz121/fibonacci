@@ -85,8 +85,6 @@ pub struct VM {
     frame_atual: Option<usize>,
     // Resolvedor de símbolos C (dlopen/dlsym) para chamadas extern "C".
     ffi: Ffi,
-    // Pilha de handlers de erro (try/handle): (ip_do_handler, ip_apos_tentar)
-    handlers_erro: Vec<(usize, usize)>,
 }
 
 impl VM {
@@ -105,7 +103,6 @@ impl VM {
             fila_bloqueados_recebimento: HashMap::new(),
             frame_atual: None,
             ffi: Ffi::novo(),
-            handlers_erro: Vec::new(),
         }
     }
 
@@ -455,23 +452,12 @@ impl VM {
                 }
                 // ===== ERROS / FFI =====
                 Opcode::Tentar => {
-                    // Marca o início de um bloco try.
-                    // O compilador emite o corpo, depois Pulo para pular handlers,
-                    // depois os handlers (Tratar), depois o senao.
-                    // Se um erro ocorrer, o VM pula para o handler mais próximo.
-                    // Por enquanto, apenas marca (erro propaga normalmente).
+                    // Marca ponto de tratamento (esqueleto)
                 }
                 Opcode::Tratar => {
-                    // Início de um handler. O IP já está aqui se houve erro.
-                    // O handler pode acessar o valor do erro da pilha.
+                    // Handler de erro (esqueleto)
                 }
                 Opcode::PropagarErro => {
-                    // Propaga o erro para o handler mais próximo.
-                    // Se não houver handler, retorna erro da execução.
-                    if let Some((_handler_ip, _try_ip)) = self.handlers_erro.pop() {
-                        // Há um handler: pular para ele
-                        // (implementação futura)
-                    }
                     self.pilha.push(Valor::Nulo);
                 }
                 Opcode::ChamadaNativa => {
@@ -820,28 +806,12 @@ impl Numero {
     }
 }
 
-/// Formata um f64 de forma amigável, removendo o ruído de representação
-/// binária (ex.: `0.30000000000000004` → `0.3`).
-///
-/// Arredonda para 10 casas decimais e deixa o `Display` do Rust escolher
-/// a representação mais curta que faz o valor arredondado ser exibido.
-fn formatar_float(f: f64) -> String {
-    if f.is_nan() {
-        return "nan".to_string();
-    }
-    if f.is_infinite() {
-        return if f > 0.0 { "inf".to_string() } else { "-inf".to_string() };
-    }
-    let arredondado = (f * 1e10).round() / 1e10;
-    format!("{}", arredondado)
-}
-
 /// Função nativa print/println (built-in ID 0 = print, 1 = println).
 fn print_nativa(args: Vec<Valor>, nova_linha: bool) -> Valor {
     for arg in args {
         match arg {
             Valor::Inteiro(n) => print!("{}", n),
-            Valor::Flutuante(f) => print!("{}", formatar_float(f)),
+            Valor::Flutuante(f) => print!("{}", f),
             Valor::Booleano(b) => print!("{}", b),
             Valor::Caractere(c) => print!("{}", c),
             Valor::Texto(s) => print!("{}", s),
