@@ -669,17 +669,23 @@ impl Parser {
                 expressao = Expressao::Chamada { funcao: Box::new(expressao), argumentos };
             } else if self.eh(Token::Ponto) {
                 self.avancar();
-                let metodo = self.espera_identificador()?;
-                self.espera(Token::AbreParentes)?;
-                let mut argumentos = Vec::new();
-                if !self.eh(Token::FechaParentes) {
-                    loop {
-                        argumentos.push(self.parse_expressao()?);
-                        if self.eh(Token::Virgula) { self.avancar(); } else { break; }
+                let nome = self.espera_identificador()?;
+                if self.eh(Token::AbreParentes) {
+                    // Chamada de método: objeto.metodo(args)
+                    self.avancar();
+                    let mut argumentos = Vec::new();
+                    if !self.eh(Token::FechaParentes) {
+                        loop {
+                            argumentos.push(self.parse_expressao()?);
+                            if self.eh(Token::Virgula) { self.avancar(); } else { break; }
+                        }
                     }
+                    self.espera(Token::FechaParentes)?;
+                    expressao = Expressao::Metodo { objeto: Box::new(expressao), metodo: nome, argumentos };
+                } else {
+                    // Acesso a campo: objeto.campo
+                    expressao = Expressao::Campo { objeto: Box::new(expressao), campo: nome };
                 }
-                self.espera(Token::FechaParentes)?;
-                expressao = Expressao::Metodo { objeto: Box::new(expressao), metodo, argumentos };
             } else if self.eh(Token::AbreColchete) {
                 self.avancar();
                 let indice = self.parse_expressao()?;
@@ -705,7 +711,6 @@ impl Parser {
             }
             Token::Identificador(_) => {
                 let nome = self.espera_identificador()?;
-                // Pode ser construção de enum ou estrutura
                 if self.eh(Token::DoisPontos) {
                     // enum::Variacao
                     self.avancar();

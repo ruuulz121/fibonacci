@@ -481,8 +481,50 @@ impl VM {
                         // Built-in ler_linha.
                         let resultado = ler_linha_nativa();
                         self.pilha.push(resultado);
-                        // ler_linha não recebe argumentos; ignora args.
-                        // O resultado já foi deixado na pilha.
+                    } else if id == 3 {
+                        // Built-in string_para_inteiro.
+                        if args.len() != 1 {
+                            return Err(ErroExecucao::novo("string_para_inteiro espera 1 argumento"));
+                        }
+                        match &args[0] {
+                            Valor::Texto(s) => match s.parse::<i64>() {
+                                Ok(n) => self.pilha.push(Valor::Inteiro(n)),
+                                Err(_) => self.pilha.push(Valor::Nulo),
+                            },
+                            _ => return Err(ErroExecucao::novo("string_para_inteiro espera uma string")),
+                        }
+                    } else if id == 4 {
+                        // Built-in inteiro_para_string.
+                        if args.len() != 1 {
+                            return Err(ErroExecucao::novo("inteiro_para_string espera 1 argumento"));
+                        }
+                        match &args[0] {
+                            Valor::Inteiro(n) => self.pilha.push(Valor::Texto(Rc::new(n.to_string()))),
+                            _ => return Err(ErroExecucao::novo("inteiro_para_string espera um inteiro")),
+                        }
+                    } else if id == 5 {
+                        // Built-in array_tamanho.
+                        if args.len() != 1 {
+                            return Err(ErroExecucao::novo("array_tamanho espera 1 argumento"));
+                        }
+                        match &args[0] {
+                            Valor::Array(arr) => self.pilha.push(Valor::Inteiro(arr.len() as i64)),
+                            _ => return Err(ErroExecucao::novo("array_tamanho espera um array")),
+                        }
+                    } else if id == 6 {
+                        // Built-in array_empurrar(array, valor).
+                        if args.len() != 2 {
+                            return Err(ErroExecucao::novo("array_empurrar espera 2 argumentos"));
+                        }
+                        let valor = args.remove(1);
+                        let mut array = args.remove(0);
+                        match array {
+                            Valor::Array(ref mut arr) => {
+                                arr.push(valor);
+                                self.pilha.push(Valor::Array(arr.clone()));
+                            }
+                            _ => return Err(ErroExecucao::novo("array_empurrar espera um array como primeiro argumento")),
+                        }
                     } else {
                         return Err(ErroExecucao::novo(&format!(
                             "Função nativa desconhecida (id {})",
@@ -520,12 +562,107 @@ impl VM {
                 Opcode::Fim => {
                     break;
                 }
-                // Opcodes não implementados nesta versão
-                Opcode::CriarArray | Opcode::Indice | Opcode::AtribuirIndice |
-                Opcode::CriarEstrutura | Opcode::AcessoCampo | Opcode::AtribuirCampo |
+                // --- Arrays ---
+                Opcode::CriarArray => {
+                    let tamanho = self.ler_byte(frame_idx)? as usize;
+                    let mut elementos = Vec::with_capacity(tamanho);
+                    for _ in 0..tamanho {
+                        elementos.push(self.pilha.pop().ok_or_else(|| ErroExecucao::novo("Pilha vazia"))?);
+                    }
+                    elementos.reverse();
+                    self.pilha.push(Valor::Array(elementos));
+                }
+                Opcode::Indice => {
+                    let indice = self.pilha_pop_numero()?;
+                    let objeto = self.pilha.pop().ok_or_else(|| ErroExecucao::novo("Pilha vazia"))?;
+                    match objeto {
+                        Valor::Array(arr) => {
+                            if indice < 0 || indice >= arr.len() as i64 {
+                                return Err(ErroExecucao::novo("Índice de array fora dos limites"));
+                            }
+                            self.pilha.push(arr[indice as usize].clone());
+                        }
+                        Valor::Texto(s) => {
+                            if indice < 0 || indice >= s.len() as i64 {
+                                return Err(ErroExecucao::novo("Índice de string fora dos limites"));
+                            }
+                            let c = s.as_bytes()[indice as usize] as char;
+                            self.pilha.push(Valor::Caractere(c));
+                        }
+                        _ => return Err(ErroExecucao::novo("Indexação apenas em arrays e strings")),
+                    }
+                }
+                Opcode::AtribuirIndice => {
+                    let valor = self.pilha.pop().ok_or_else(|| ErroExecucao::novo("Pilha vazia"))?;
+                    let indice = self.pilha_pop_numero()?;
+                    let mut objeto = self.pilha.pop().ok_or_else(|| ErroExecucao::novo("Pilha vazia"))?;
+                    match objeto {
+                        Valor::Array(ref mut arr) => {
+                            if indice < 0 || indice >= arr.len() as i64 {
+                                return Err(ErroExecucao::novo("Índice de array fora dos limites"));
+                            }
+                            arr[indice as usize] = valor;
+                            self.pilha.push(Valor::Unidade);
+                        }
+                        _ => return Err(ErroExecucao::novo("Atribuição por índice apenas em arrays")),
+                    }
+                }
+                // --- Structs ---
+                Opcode::CriarEstrutura => {
+                    let n_campos = self.ler_byte(frame_idx)? as usize;
+                    let mut campos = HashMap::new();
+                    for _ in 0..n_campos {
+                        let valor = self.pilha.pop().ok_or_else(|| ErroExecucao::novo("Pilha vazia"))?;
+                        let nome = match self.pilha.pop().ok_or_else(|| ErroExecucao::novo("Pilha vazia"))? {
+                            Valor::Texto(s) => s.to_string(),
+                            _ => return Err(ErroExecucao::novo("Nome de campo deve ser string")),
+                        };
+                        campos.insert(nome, valor);
+                    }
+                    self.pilha.push(Valor::Estrutura(campos));
+                }
+                Opcode::AcessoCampo => {
+                    let campo = self.ler_byte(frame_idx)? as usize;
+                    // O nome do campo está como índice na tabela de constantes (string)
+                    let constante = self.chunk.constantes.get(campo).cloned()
+                        .ok_or_else(|| ErroExecucao::novo("Constante de campo não encontrada"))?;
+                    let nome_campo = match valor_da_constante(&constante) {
+                        Valor::Texto(s) => s.to_string(),
+                        _ => return Err(ErroExecucao::novo("Nome de campo inválido")),
+                    };
+                    let objeto = self.pilha.pop().ok_or_else(|| ErroExecucao::novo("Pilha vazia"))?;
+                    match objeto {
+                        Valor::Estrutura(campos) => {
+                            match campos.get(&nome_campo) {
+                                Some(v) => self.pilha.push(v.clone()),
+                                None => return Err(ErroExecucao::novo(&format!("Campo '{}' não encontrado", nome_campo))),
+                            }
+                        }
+                        _ => return Err(ErroExecucao::novo("Acesso a campo apenas em structs")),
+                    }
+                }
+                Opcode::AtribuirCampo => {
+                    let valor = self.pilha.pop().ok_or_else(|| ErroExecucao::novo("Pilha vazia"))?;
+                    let campo = self.ler_byte(frame_idx)? as usize;
+                    let constante = self.chunk.constantes.get(campo).cloned()
+                        .ok_or_else(|| ErroExecucao::novo("Constante de campo não encontrada"))?;
+                    let nome_campo = match valor_da_constante(&constante) {
+                        Valor::Texto(s) => s.to_string(),
+                        _ => return Err(ErroExecucao::novo("Nome de campo inválido")),
+                    };
+                    let mut objeto = self.pilha.pop().ok_or_else(|| ErroExecucao::novo("Pilha vazia"))?;
+                    match objeto {
+                        Valor::Estrutura(ref mut campos) => {
+                            campos.insert(nome_campo, valor);
+                            self.pilha.push(Valor::Unidade);
+                        }
+                        _ => return Err(ErroExecucao::novo("Atribuição de campo apenas em structs")),
+                    }
+                }
+                // Opcones realmente não implementados
                 Opcode::CriarFechamento | Opcode::FecharUpvalue => {
                     return Err(ErroExecucao::novo(
-                        &format!("Opcode {:?} não implementado na VM v0.2", opcode)
+                        &format!("Opcode {:?} não implementado na VM", opcode)
                     ));
                 }
             }

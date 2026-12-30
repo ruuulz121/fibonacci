@@ -46,6 +46,8 @@ pub struct Compilador {
     variaveis_locais: HashMap<String, usize>, // nome -> índice local
     funcao_atual: Option<String>,
     funcoes_externas: Vec<FuncaoExternaInfo>,
+    /// Saltos pendentes para correção posterior (posição, rótulo)
+    pendentes_salto: Vec<(usize, String)>,
 }
 
 impl Compilador {
@@ -57,6 +59,7 @@ impl Compilador {
             variaveis_locais: HashMap::new(),
             funcao_atual: None,
             funcoes_externas: Vec::new(),
+            pendentes_salto: Vec::new(),
         }
     }
 
@@ -309,7 +312,7 @@ impl Compilador {
             }
             Expressao::Identificador(nome) => {
                 // Funções built-in (print, println, ler_linha) não precisam ser carregadas como variáveis
-                if nome == "print" || nome == "println" || nome == "ler_linha" {
+                if nome == "print" || nome == "println" || nome == "ler_linha" || nome == "string_para_inteiro" || nome == "inteiro_para_string" || nome == "array_tamanho" || nome == "array_empurrar" {
                     return Ok(());
                 }
                 // Busca o índice da variável local
@@ -373,6 +376,42 @@ impl Compilador {
                         self.emitir_instrucao(Instrucao::ChamadaNativa, 0);
                         self.emitir_byte(2, 0); // 2 = ler_linha
                         self.emitir_byte(0, 0); // 0 argumentos
+                        return Ok(());
+                    }
+                    if nome == "string_para_inteiro" {
+                        for arg in argumentos {
+                            self.compilar_expressao(arg)?;
+                        }
+                        self.emitir_instrucao(Instrucao::ChamadaNativa, 0);
+                        self.emitir_byte(3, 0); // 3 = string_para_inteiro
+                        self.emitir_byte(1, 0); // 1 argumento
+                        return Ok(());
+                    }
+                    if nome == "inteiro_para_string" {
+                        for arg in argumentos {
+                            self.compilar_expressao(arg)?;
+                        }
+                        self.emitir_instrucao(Instrucao::ChamadaNativa, 0);
+                        self.emitir_byte(4, 0); // 4 = inteiro_para_string
+                        self.emitir_byte(1, 0); // 1 argumento
+                        return Ok(());
+                    }
+                    if nome == "array_tamanho" {
+                        for arg in argumentos {
+                            self.compilar_expressao(arg)?;
+                        }
+                        self.emitir_instrucao(Instrucao::ChamadaNativa, 0);
+                        self.emitir_byte(5, 0); // 5 = array_tamanho
+                        self.emitir_byte(1, 0); // 1 argumento
+                        return Ok(());
+                    }
+                    if nome == "array_empurrar" {
+                        for arg in argumentos {
+                            self.compilar_expressao(arg)?;
+                        }
+                        self.emitir_instrucao(Instrucao::ChamadaNativa, 0);
+                        self.emitir_byte(6, 0); // 6 = array_empurrar
+                        self.emitir_byte(2, 0); // 2 argumentos
                         return Ok(());
                     }
                     if nome == "send" {
@@ -447,9 +486,88 @@ impl Compilador {
                 Ok(())
             }
             Expressao::Bloco(bloco) => self.compilar_bloco(bloco),
-            Expressao::Match { .. } => {
-                // Match compilado como saltos condicionais (esqueleto simplificado)
-                self.emitir_instrucao(Instrucao::Pop, 0);
+            Expressao::Match { expressao, ramos } => {
+                // Compilar a expressão de match (deixa o valor na pilha)
+                self.compilar_expressao(expressao)?;
+
+                let n_ramos = ramos.len();
+                for (i, ramo) in ramos.iter().enumerate() {
+                    // Verificar padrão
+                    match &ramo.padrao {
+                        Pattern::Literal(Literal::Inteiro(n)) => {
+                            // Duplica o valor para comparação (exceto se for o último ramo com curinga)
+                            self.emitir_instrucao(Instrucao::Dup, 0);
+                            // Empurra o literal do padrão
+                            let indice_const = self.chunk.adicionar_constante(ValorConstante::Inteiro(*n));
+                            self.emitir_instrucao(Instrucao::CarregarConstante, 0);
+                            self.emitir_byte(indice_const as u8, 0);
+                            // Compara
+                            self.emitir_instrucao(Instrucao::Igual, 0);
+                        }
+                        Pattern::Curinga => {
+                            // Curinga sempre corresponde, não precisa de verificação
+                        }
+                        Pattern::Identificador(nome) => {
+                            // Duplica o valor e armazena na variável local
+                            self.emitir_instrucao(Instrucao::Dup, 0);
+                            // Registra a variável se ainda não existe
+                            let indice = match self.variaveis_locais.get(nome) {
+                                Some(&idx) => idx,
+                                None => {
+                                    let idx = self.contador_locais;
+                                    self.variaveis_locais.insert(nome.clone(), idx);
+                                    self.contador_locais += 1;
+                                    idx
+                                }
+                            };
+                            self.emitir_instrucao(Instrucao::ArmazenarLocal, 0);
+                            self.emitir_byte(indice as u8, 0);
+                        }
+                        _ => {
+                            return Err(ErroCompilacao::novo(
+                                "Padrão de match não suportado nesta versão",
+                            ));
+                        }
+                    }
+
+                    // Se não for curinga, pular o corpo se não corresponder
+                    if !matches!(ramo.padrao, Pattern::Curinga) {
+                        let pos_pulo_se_falso = self.emitir_salto(Instrucao::PuloSeFalso);
+                        // Compilar corpo do ramo
+                        self.compilar_expressao(&ramo.corpo)?;
+                        // Pular para o fim (se não for o último ramo)
+                        if i < n_ramos - 1 {
+                            let pos_pulo_fim = self.emitir_salto(Instrucao::Pulo);
+                            // Corrigir PuloSeFalso para apontar após o Pulo
+                            self.corrigir_salto(pos_pulo_se_falso);
+                            // Corrigir Pulo para apontar para o fim (será corrigido depois)
+                            self.pendentes_salto.push((pos_pulo_fim, "fim_match".to_string()));
+                        } else {
+                            // Último ramo: corrigir PuloSeFalso para apontar após o corpo
+                            self.corrigir_salto(pos_pulo_se_falso);
+                        }
+                    } else {
+                        // Curinga: apenas compilar o corpo
+                        self.compilar_expressao(&ramo.corpo)?;
+                    }
+                }
+
+                // Corrigir todos os saltos pendentes para o fim do match
+                let fim_match = self.chunk.codigo.len();
+                for (pos, _label) in self.pendentes_salto.iter() {
+                    // O deslocamento é relativo ao byte após o operando
+                    let deslocamento = fim_match as i64 - (*pos as i64 + 2);
+                    if deslocamento < i16::MIN as i64 || deslocamento > i16::MAX as i64 {
+                        return Err(ErroCompilacao::novo(
+                            "Salto de match excede o limite de 16 bits",
+                        ));
+                    }
+                    let bytes = (deslocamento as i16).to_le_bytes();
+                    self.chunk.codigo[*pos] = bytes[0];
+                    self.chunk.codigo[*pos + 1] = bytes[1];
+                }
+                self.pendentes_salto.clear();
+
                 Ok(())
             }
             Expressao::Try { .. } => {
@@ -462,7 +580,12 @@ impl Compilador {
                 Ok(())
             }
             Expressao::ConstrucaoEstrutura { campos, .. } => {
-                for (_, valor) in campos {
+                for (nome_campo, valor) in campos {
+                    // Empurra o nome do campo como constante de string
+                    let indice_nome = self.chunk.adicionar_constante(ValorConstante::Texto(nome_campo.clone()));
+                    self.emitir_instrucao(Instrucao::CarregarConstante, 0);
+                    self.emitir_byte(indice_nome as u8, 0);
+                    // Empurra o valor do campo
                     self.compilar_expressao(valor)?;
                 }
                 self.emitir_instrucao(Instrucao::CriarEstrutura, 0);
@@ -477,9 +600,12 @@ impl Compilador {
                 self.emitir_byte(elementos.len() as u8, 0);
                 Ok(())
             }
-            Expressao::Campo { objeto, campo: _ } => {
+            Expressao::Campo { objeto, campo } => {
                 self.compilar_expressao(objeto)?;
+                // Empurra o nome do campo como constante de string
+                let indice_campo = self.chunk.adicionar_constante(ValorConstante::Texto(campo.clone()));
                 self.emitir_instrucao(Instrucao::AcessoCampo, 0);
+                self.emitir_byte(indice_campo as u8, 0);
                 Ok(())
             }
             Expressao::Indexacao { objeto, indice } => {

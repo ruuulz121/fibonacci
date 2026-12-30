@@ -177,6 +177,9 @@ impl Lexer {
                 if self.caractere_atual == Some('=') {
                     self.avancar();
                     Ok(Token::Igual)
+                } else if self.caractere_atual == Some('>') {
+                    self.avancar();
+                    Ok(Token::SetaGorda)
                 } else {
                     Ok(Token::Atribuicao)
                 }

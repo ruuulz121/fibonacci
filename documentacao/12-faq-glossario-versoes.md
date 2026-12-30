@@ -52,7 +52,7 @@ O projeto segue versionamento semântico simplificado (`MAJOR.MINOR.PATCH`):
 - **MINOR**: novos recursos retrocompatíveis.
 - **PATCH**: correções de bugs retrocompatíveis.
 
-Versão atual: **0.5.7** (pré-lançamento, API instável).
+Versão atual: **0.5.8** (pré-lançamento, API instável).
 
 ## 12.4 Changelog
 
@@ -94,9 +94,16 @@ Versão atual: **0.5.7** (pré-lançamento, API instável).
 - Programas sem `extern "C"` continuam gerando ELF64 estático e autocontido, sem libc.
 - Correções: tamanho de frame nativo baseado no pico de slots, salto relativo de 16 bits na VM, `print`/`println` e atribuições/atribuições compostas em variáveis locais na VM.
 
-### v0.5.7 (atual)
+### v0.5.8 (atual)
+- **Arrays `[...]`**: `CriarArray`, `Índice` (leitura de elementos), `array_tamanho`, `array_empurrar`.
+- **Structs**: `CriarEstrutura`, `AcessoCampo` (leitura de campos).
+- **`match`**: implementação completa com saltos condicionais para padrões literal inteiro, curinga `_` e identificador.
+- **Conversões**: `string_para_inteiro()`, `inteiro_para_string()`.
+- Todas as funcionalidades testadas e funcionando na VM.
+
+### v0.5.7 (entregue)
 - **Documentação de versionamento SemVer**: MAJOR.MINOR.PATCH com exemplos de quando usar cada um.
-- **Lista de recursos não implementados**: Arrays (`CriarArray`/`Índice`), Structs (`CriarEstrutura`/`AcessoCampo`), `match` (esqueleto), `io::ler_linha()` (não implementado), `string_para_inteiro`/`inteiro_para_string`/`array_empurrar` (registrados sem corpo).
+- **Lista de recursos não implementados**: Arrays, Structs, match, io::ler_linha, conversões.
 
 ### v0.5.6 (entregue)
 - **Laços de repetição `while` e `loop`**: suporte a laços com saltos relativos de 16 bits.
