@@ -1,6 +1,6 @@
 # fibonacci
 
-Linguagem de programação fibonacci e seu compilador `fib` (versão **0.7.0**), escritos em Rust usando apenas a biblioteca padrão (`std`).
+Linguagem de programação fibonacci e seu compilador `fib` (versão **0.7.1**), escritos em Rust usando apenas a biblioteca padrão (`std`).
 
 ## Recursos
 
@@ -57,6 +57,7 @@ Consulte `documentacao/01-introducao.md` e `fibonacci-compiler/FERRAMENTAS.md` p
 
 ## Changelog resumido
 
+- **v0.7.1** — Builds pré-compilados do compilador para Linux (musl estático), macOS e Windows (PE32+); shim dlopen no Windows.
 - **v0.7.0** — Ponto flutuante robusto na VM: promoção automática int/float, formatação limpa, 6 testes de integração; backend nativo macOS Mach-O experimental.
 - **v0.6.0** — Arrays `[...]` com indexação, structs com campos, `match` com padrões, `string_para_inteiro`, `inteiro_para_string`, `array_empurrar`, `array_tamanho`.
 - **v0.5.7** — Documentação de SemVer (MAJOR.MINOR.PATCH) e lista de recursos não implementados.

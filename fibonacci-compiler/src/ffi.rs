@@ -17,11 +17,42 @@ use crate::ast::{Tipo, TipoPrimitivo};
 use crate::bytecode::FuncaoExternaInfo;
 use crate::vm::Valor;
 
-#[cfg_attr(target_os = "linux", link(name = "dl"))]
+// No glibc (Linux GNU), dlopen/dlsym ficam na libdl. No musl, fazem parte
+// do próprio libc, então não linkamos `dl` para não quebrar o build estático.
+#[cfg_attr(all(target_os = "linux", target_env = "gnu"), link(name = "dl"))]
 extern "C" {
     fn dlopen(nome: *const c_char, flags: c_int) -> *mut c_void;
     fn dlsym(handle: *mut c_void, simbolo: *const c_char) -> *mut c_void;
     fn dlerror() -> *const c_char;
+}
+
+// Shim POSIX dlopen/dlsym/dlerror sobre a API Win32 para que o compilador
+// fib (e a VM FFI) também linkem no Windows sem uma camada POSIX extra.
+#[cfg(target_os = "windows")]
+mod dl_shim_windows {
+    use std::ffi::{c_char, c_void};
+
+    type Hmodule = *mut c_void;
+
+    extern "system" {
+        fn LoadLibraryA(nome: *const c_char) -> Hmodule;
+        fn GetProcAddress(modulo: Hmodule, nome: *const c_char) -> *mut c_void;
+    }
+
+    #[no_mangle]
+    pub extern "C" fn dlopen(nome: *const c_char, _flags: i32) -> Hmodule {
+        unsafe { LoadLibraryA(nome) }
+    }
+
+    #[no_mangle]
+    pub extern "C" fn dlsym(handle: Hmodule, simbolo: *const c_char) -> *mut c_void {
+        unsafe { GetProcAddress(handle, simbolo) }
+    }
+
+    #[no_mangle]
+    pub extern "C" fn dlerror() -> *const c_char {
+        b"dynamic loading error\0".as_ptr() as *const c_char
+    }
 }
 
 const RTLD_NOW: c_int = 2;
