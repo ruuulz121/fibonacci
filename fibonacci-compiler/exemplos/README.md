@@ -11,7 +11,8 @@
 ## Executar na VM
 
 ```bash
-cd fibonacci-compiler
+git clone https://github.com/ruuulz121/fibonacci.git
+cd fibonacci/fibonacci-compiler
 cargo build --release
 ./target/release/fib run exemplos/ffi_c.fib
 ```

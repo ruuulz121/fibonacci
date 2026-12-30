@@ -18,8 +18,15 @@ Linguagem de programação fibonacci e seu compilador `fib` (versão **0.5.3**),
 ## Construir e executar
 
 ```bash
+# 1. Clonar o repositório
+git clone https://github.com/ruuulz121/fibonacci.git
+cd fibonacci
+
+# 2. Compilar o compilador (o crate fica em fibonacci-compiler/)
 cd fibonacci-compiler
 cargo build --release
+
+# 3. Executar o exemplo
 ./target/release/fib run exemplos/ffi_c.fib
 ```
 

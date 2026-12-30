@@ -122,13 +122,14 @@ Como o compilador é escrito em Rust, você precisará do [Rust toolchain](https
 
 ```bash
 # Clonar o repositório
-git clone https://exemplo.com/fibonacci-lang.git
-cd fibonacci-lang
+git clone https://github.com/ruuulz121/fibonacci.git
+cd fibonacci
 
-# Compilar
+# Compilar (o crate do compilador fica em fibonacci-compiler/)
+cd fibonacci-compiler
 cargo build --release
 
-# O binário ficará em target/release/fib
+# O binário ficará em fibonacci-compiler/target/release/fib
 ```
 
 ## 2.6 Desinstalação
