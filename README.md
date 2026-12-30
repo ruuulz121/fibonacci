@@ -1,6 +1,6 @@
 # fibonacci
 
-Linguagem de programação fibonacci e seu compilador `fib` (versão **0.5.4**), escritos em Rust usando apenas a biblioteca padrão (`std`).
+Linguagem de programação fibonacci e seu compilador `fib` (versão **0.5.5**), escritos em Rust usando apenas a biblioteca padrão (`std`).
 
 ## Recursos
 
@@ -12,7 +12,7 @@ Linguagem de programação fibonacci e seu compilador `fib` (versão **0.5.4**),
 - **FFI C real** (`extern "C"`): tipos primitivos, strings C, ponteiros e funções variádicas.
   - Na VM (`fib run`): resolução de símbolos via `dlopen`/`dlsym`.
   - No nativo (`fib build-native`): símbolos resolvidos pelo carregador dinâmico de cada SO.
-- **Entrada do usuário**: `ler_linha(): string` lê uma linha do stdin.
+- **Entrada do usuário**: `ler_linha(): string` lê uma linha do stdin (nova na v0.5.5).
 - **Ferramentas**: `fib run`, `fib build`, `fib build-native`, `fib test`, `fib fmt`, `fib new`, `fib add`, `fib install`.
 
 ## Estrutura
@@ -56,6 +56,7 @@ Consulte `documentacao/01-introducao.md` e `fibonacci-compiler/FERRAMENTAS.md` p
 
 ## Changelog resumido
 
+- **v0.5.5** — Built-in `ler_linha(): string` para entrada do usuário (stdin).
 - **v0.5.4** — Compilação nativa multi-plataforma: ELF64 Linux, Mach-O macOS, PE32+ Windows, sem ferramentas externas.
 - **v0.5.3** — FFI C real (`extern "C"` sem `unsafe`): VM via `dlopen`/`dlsym`, nativo com ELF64 dinâmico/PLT/GOT.
 - **v0.5.0** — Compilador nativo AOT x86_64, GC mark-and-sweep, strings e ponto flutuante no código nativo.
