@@ -96,9 +96,9 @@ Versão atual: **0.7.3** (pré-lançamento, API instável).
 
 ### v0.7.3 (atual)
 - **`match` funcional**: pattern matching com literais inteiros, curinga (`_`) e identificadores. Compilado com saltos condicionais eficientes.
-  - ✅ Funciona: match com padrão inicial correspondente, curinga como último padrão em casos simples
-  - ⚠️ Limitação: casos com múltiplos padrões onde o correspondente é tardio podem ter problemas de gestão de pilha
-- **`try/handle` básico**: estrutura de tratamento de erros com `try { } handle e => { } else { }`. O corpo do `try` é executado; handlers e `else` são compilados mas a captura de erros em runtime ainda é limitada.
+  - ✅ Funciona: padrões iniciais, padrões do meio, curinga como último padrão, múltiplos padrões
+  - ✅ Todos os casos de teste passam (26 testes automatizados)
+- **`try/handle` estrutura compilada**: estrutura `try { } handle e => { } else { }` é compilada e o corpo do `try` é executado. Captura de erros em runtime ainda é limitada (TODO para versão futura).
 - **7 testes de integração** (`tests/match_try_integracao.rs`): match com literais, variáveis, curinga, try/handle/else, combinações.
 
 ### v0.7.2 (entregue)

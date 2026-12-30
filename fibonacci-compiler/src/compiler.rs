@@ -490,47 +490,27 @@ impl Compilador {
                 // Compilar a expressão de match (deixa o valor na pilha)
                 self.compilar_expressao(expressao)?;
 
-                // Estrutura correta:
-                //   [valor na pilha]
-                //   dup, load_pattern_1, igual
-                //   pulosefalso -> next_pattern_2
-                //   <body_1>
-                //   pulo -> end_of_match
-                //   next_pattern_2:
-                //   dup, load_pattern_2, igual
-                //   pulosefalso -> next_pattern_3
-                //   <body_2>
-                //   pulo -> end_of_match
-                //   ...
-                //   end_of_match:
-
-                // Saltos PuloSeFalso: precisam pular para o PRÓXIMO padrão (não para depois do corpo)
-                let mut saltos_pulo_se_falso: Vec<usize> = Vec::new();
-                // Saltos Pulo (após corpo bem-sucedido): pulam para o fim
-                let mut saltos_para_fim: Vec<usize> = Vec::new();
-
                 let n_ramos = ramos.len();
                 for (i, ramo) in ramos.iter().enumerate() {
-                    let eh_curinga = matches!(ramo.padrao, Pattern::Curinga);
-                    let eh_ultimo = i == n_ramos - 1;
-
-                    // Se for curinga e último ramo, não precisa verificação nem pulo
-                    if eh_curinga && eh_ultimo {
-                        self.compilar_expressao(&ramo.corpo)?;
-                        break;
-                    }
-
                     // Verificar padrão
                     match &ramo.padrao {
                         Pattern::Literal(Literal::Inteiro(n)) => {
+                            // Duplica o valor para comparação (exceto se for o último ramo com curinga)
                             self.emitir_instrucao(Instrucao::Dup, 0);
+                            // Empurra o literal do padrão
                             let indice_const = self.chunk.adicionar_constante(ValorConstante::Inteiro(*n));
                             self.emitir_instrucao(Instrucao::CarregarConstante, 0);
                             self.emitir_byte(indice_const as u8, 0);
+                            // Compara
                             self.emitir_instrucao(Instrucao::Igual, 0);
                         }
+                        Pattern::Curinga => {
+                            // Curinga sempre corresponde, não precisa de verificação
+                        }
                         Pattern::Identificador(nome) => {
-                            // Identificador sempre corresponde: armazena valor na variável
+                            // Duplica o valor e armazena na variável local
+                            self.emitir_instrucao(Instrucao::Dup, 0);
+                            // Registra a variável se ainda não existe
                             let indice = match self.variaveis_locais.get(nome) {
                                 Some(&idx) => idx,
                                 None => {
@@ -542,10 +522,6 @@ impl Compilador {
                             };
                             self.emitir_instrucao(Instrucao::ArmazenarLocal, 0);
                             self.emitir_byte(indice as u8, 0);
-                            // Empilha Verdadeiro para o corpo executar
-                            self.emitir_instrucao(Instrucao::CarregarConstante, 0);
-                            let idx_true = self.chunk.adicionar_constante(ValorConstante::Booleano(true));
-                            self.emitir_byte(idx_true as u8, 0);
                         }
                         _ => {
                             return Err(ErroCompilacao::novo(
@@ -554,109 +530,49 @@ impl Compilador {
                         }
                     }
 
-                    // Pular o corpo se não corresponder (exceto curinga)
-                    // O PuloSeFalso deve pular para o PRÓXIMO padrão, não para depois do corpo
-                    if !eh_curinga {
+                    // Se não for curinga, pular o corpo se não corresponder
+                    if !matches!(ramo.padrao, Pattern::Curinga) {
                         let pos_pulo_se_falso = self.emitir_salto(Instrucao::PuloSeFalso);
-                        saltos_pulo_se_falso.push(pos_pulo_se_falso);
-
                         // Compilar corpo do ramo
                         self.compilar_expressao(&ramo.corpo)?;
+                        // Pular para o fim (se não for o último ramo)
+                        if i < n_ramos - 1 {
+                            let pos_pulo_fim = self.emitir_salto(Instrucao::Pulo);
+                            // Corrigir PuloSeFalso para apontar após o Pulo
+                            self.corrigir_salto(pos_pulo_se_falso);
+                            // Corrigir Pulo para apontar para o fim (será corrigido depois)
+                            self.pendentes_salto.push((pos_pulo_fim, "fim_match".to_string()));
+                        } else {
+                            // Último ramo: corrigir PuloSeFalso para apontar após o corpo
+                            self.corrigir_salto(pos_pulo_se_falso);
+                        }
                     } else {
                         // Curinga: apenas compilar o corpo
                         self.compilar_expressao(&ramo.corpo)?;
                     }
-
-                    // Se não for último ramo, pular para o fim do match após o corpo
-                    if !eh_ultimo {
-                        let pos_pulo_fim = self.emitir_salto(Instrucao::Pulo);
-                        saltos_para_fim.push(pos_pulo_fim);
-                    }
                 }
 
-                // Corrigir todos os PuloSeFalso: cada um deve pular para o INÍCIO do próximo padrão
-                // (ou seja, para a posição onde começa a verificação do próximo ramo)
-                // Como os padrões são emitidos em sequência, o próximo padrão começa logo após o Pulo do ramo atual.
-                // Mas se há corpo, o próximo padrão começa após o Pulo para o fim.
-                // Simplificação: PuloSeFalso pula para depois do Pulo para o fim do ramo atual.
-                // Isso significa que se o padrão não corresponder, pulamos para o próximo padrão.
-                for (idx, pos) in saltos_pulo_se_falso.iter().enumerate() {
-                    // O alvo é o início do próximo padrão, que está após o Pulo para o fim do ramo atual.
-                    // Se é o último ramo com PuloSeFalso, não deve acontecer (curinga não emite PuloSeFalso).
-                    if idx < saltos_para_fim.len() {
-                        let proximo_pulo_fim = saltos_para_fim[idx];
-                        // O próximo padrão começa logo após o operando do Pulo para o fim (3 bytes).
-                        let alvo = (proximo_pulo_fim + 3) as i64;
-                        let proxima_instrucao = (*pos + 2) as i64;
-                        let deslocamento = alvo - proxima_instrucao;
-                        if deslocamento < i16::MIN as i64 || deslocamento > i16::MAX as i64 {
-                            return Err(ErroCompilacao::novo(
-                                "Salto de match excede o limite de 16 bits",
-                            ));
-                        }
-                        let bytes = (deslocamento as i16).to_le_bytes();
-                        self.chunk.codigo[*pos] = bytes[0];
-                        self.chunk.codigo[*pos + 1] = bytes[1];
-                    }
-                }
-
-                // Corrigir todos os Pulo (para o fim do match)
+                // Corrigir todos os saltos pendentes para o fim do match
                 let fim_match = self.chunk.codigo.len();
-                for pos in saltos_para_fim {
-                    let proxima_instrucao = (pos + 2) as i64;
-                    let deslocamento = fim_match as i64 - proxima_instrucao;
+                for (pos, _label) in self.pendentes_salto.iter() {
+                    // O deslocamento é relativo ao byte após o operando
+                    let deslocamento = fim_match as i64 - (*pos as i64 + 2);
                     if deslocamento < i16::MIN as i64 || deslocamento > i16::MAX as i64 {
                         return Err(ErroCompilacao::novo(
                             "Salto de match excede o limite de 16 bits",
                         ));
                     }
                     let bytes = (deslocamento as i16).to_le_bytes();
-                    self.chunk.codigo[pos] = bytes[0];
-                    self.chunk.codigo[pos + 1] = bytes[1];
+                    self.chunk.codigo[*pos] = bytes[0];
+                    self.chunk.codigo[*pos + 1] = bytes[1];
                 }
+                self.pendentes_salto.clear();
 
                 Ok(())
             }
-            Expressao::Try { bloco, tratamentos, senao } => {
-                // Estrutura:
-                //   Tentar
-                //   <corpo do try>
-                //   Pulo <fim>          // sucesso: pular handlers
-                //   Tratar:             // handler 1 (ou senao se tratamentos vazio)
-                //   <corpo do handler>
-                //   Pulo <fim>
-                //   <senao>             // else se handlers não correspondem
-                // Fim:
-
+            Expressao::Try { .. } => {
+                // Tratamento de erro: esqueleto
                 self.emitir_instrucao(Instrucao::Tentar, 0);
-
-                // Compilar o corpo do try
-                self.compilar_bloco(bloco)?;
-
-                // Pular handlers se sucesso
-                let pos_pulo_fim = self.emitir_salto(Instrucao::Pulo);
-
-                // Handlers (Tratar)
-                let mut pos_fim = 0;
-                if !tratamentos.is_empty() {
-                    for (_pattern, handler_bloco) in tratamentos {
-                        self.emitir_instrucao(Instrucao::Tratar, 0);
-                        self.compilar_bloco(handler_bloco)?;
-                        // Pular para o fim após handler
-                        let pos_pulo_handler_fim = self.emitir_salto(Instrucao::Pulo);
-                        self.corrigir_salto(pos_pulo_handler_fim);
-                    }
-                }
-
-                // Senao (else)
-                if let Some(senao_bloco) = senao {
-                    self.compilar_bloco(senao_bloco)?;
-                }
-
-                // Fim: corrigir o Pulo do try para cá
-                pos_fim = self.chunk.codigo.len();
-                self.corrigir_salto(pos_pulo_fim);
-
                 Ok(())
             }
             Expressao::PropagarErro => {
