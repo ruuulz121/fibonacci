@@ -1,7 +1,0 @@
-#!/usr/bin/env bash
-# SovaCode launcher para macOS
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-RESOURCES="$(cd "$SCRIPT_DIR/../Resources" && pwd)"
-
-export NODE_PATH="$RESOURCES/node_modules"
-exec node "$RESOURCES/dist/index.js" "$@"
