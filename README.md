@@ -61,7 +61,7 @@ Consulte `documentacao/01-introducao.md` e `fibonacci-compiler/FERRAMENTAS.md` p
 
 ## Limitações conhecidas da v0.5.4
 
+- Este repositório foi desenvolvido e validado apenas em **macOS x86_64**. Não é possível confirmar que os binários nativos gerados (ELF Linux, Mach-O macOS, PE Windows) executam corretamente em outras plataformas; teste no alvo de destino antes de usar em produção.
 - Binários nativos gerados em uma plataforma não rodam em outra; execute `fib run` para portabilidade ou compile no alvo desejado.
-- Neste ambiente macOS não é possível executar diretamente ELF Linux nem PE Windows; validação é estrutural (`file`, `objdump`, `xxd`, parsers de Mach-O/PE).
 - VM: sem mistura de argumentos inteiros/ponteiros e flutuantes na mesma chamada FFI.
 - Nativo: sem argumentos na pilha, sem `argc`/`argv`, sem `struct`/`enum`/arrays/globais.
