@@ -57,7 +57,6 @@ Consulte `documentacao/01-introducao.md` e `fibonacci-compiler/FERRAMENTAS.md` p
 
 ## Changelog resumido
 
-- **v0.7.0** — Biblioteca gráfica pura em fibonacci com syscalls Linux diretas (/dev/fb0), renderizador de software (retângulos, linhas, círculos, limpeza), zero dependências externas.
 - **v0.6.0** — Arrays `[...]` com indexação, structs com campos, `match` com padrões, `string_para_inteiro`, `inteiro_para_string`, `array_empurrar`, `array_tamanho`.
 - **v0.5.7** — Documentação de SemVer (MAJOR.MINOR.PATCH) e lista de recursos não implementados.
 - **v0.5.6** — Laços de repetição `while` e `loop` com saltos relativos de 16 bits.
@@ -87,7 +86,7 @@ Os seguintes itens estão registrados no código mas **não têm implementação
 - **`string_para_inteiro` / `inteiro_para_string`**: registradas como nativas mas sem corpo.
 - **`array_empurrar`**: registrado como nativo mas sem corpo.
 
-## Limitações conhecidas da v0.7.0
+## Limitações conhecidas da v0.5.6
 
 - Este repositório foi desenvolvido e validado apenas em **macOS x86_64**. Não é possível confirmar que os binários nativos gerados (ELF Linux, Mach-O macOS, PE Windows) executam corretamente em outras plataformas; teste no alvo de destino antes de usar em produção.
 - Binários nativos gerados em uma plataforma não rodam em outra; execute `fib run` para portabilidade ou compile no alvo desejado.
