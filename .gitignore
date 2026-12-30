@@ -1,3 +1,7 @@
+# Build
+/fibonacci-compiler/target/
+*.fibc
+
 # Arquivos temporários
 tempCodeRunnerFile.fib
 *.fib.tmp
@@ -8,13 +12,16 @@ build/
 dist/
 *.o
 
+# Sistema
+.DS_Store
+Thumbs.db
+
+# Binario compilado da linguagem
+fib
+
 # IDE
 .idea/
+.vscode/
 *.swp
 *.swo
 *~
-
-# OS
-.DS_Store
-Thumbs.db
-fib

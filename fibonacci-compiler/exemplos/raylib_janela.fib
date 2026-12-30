@@ -1,0 +1,49 @@
+// Exemplo raylib: janela simples com desenho (v0.6.1)
+// 
+// Requer libraylib instalada no sistema alvo.
+// Compilar: fib build-native raylib_janela.fib -o raylib_janela --target x86_64-linux
+// Executar: ./raylib_janela
+
+extern "C" {
+    // Inicialização
+    fn InitWindow(largura: i32, altura: i32, titulo: *const u8): void;
+    fn CloseWindow(): void;
+    fn WindowShouldClose(): bool;
+    fn SetTargetFPS(fps: i32): void;
+
+    // Desenho
+    fn BeginDrawing(): void;
+    fn EndDrawing(): void;
+    fn ClearBackground(cor: i32): void;  // Cor como 0xRRGGBBAA
+
+    // Primitivas
+    fn DrawRectangle(x: i32, y: i32, largura: i32, altura: i32, cor: i32): void;
+    fn DrawCircle(x: i32, y: i32, raio: f64, cor: i32): void;
+    fn DrawText(texto: *const u8, x: i32, y: i32, tamanho: i32, cor: i32): void;
+
+    // Cores pré-definidas (valor 0xRRGGBBAA)
+    const RAYWHITE: i32 = 0xF5F5F5FF;
+    const BLACK: i32 = 0x000000FF;
+    const RED: i32 = 0xFF0000FF;
+    const GREEN: i32 = 0x00FF00FF;
+    const BLUE: i32 = 0x0000FFFF;
+    const YELLOW: i32 = 0xFFD900FF;
+}
+
+fn main(): Unit {
+    InitWindow(800, 450, "Janela raylib - fibonacci");
+    SetTargetFPS(60);
+
+    while !WindowShouldClose() {
+        BeginDrawing();
+        ClearBackground(RAYWHITE);
+
+        DrawText("Ola, raylib!", 190, 200, 20, BLACK);
+        DrawRectangle(200, 240, 100, 100, RED);
+        DrawCircle(400, 250, 40, BLUE);
+
+        EndDrawing();
+    }
+
+    CloseWindow();
+}

@@ -1,0 +1,13 @@
+[package]
+name = "fibonacci"
+version = "0.6.0"
+description = "Linguagem fibonacci: compilador fib em Rust, VM, compilação nativa multi-plataforma (ELF64 Linux, Mach-O macOS, PE32+ Windows), FFI C real, built-in ler_linha(): string, laços while/loop, documentação de SemVer e recursos não implementados"
+edition = "2021"
+
+[[bin]]
+name = "fib"
+path = "src/main.rs"
+
+[dependencies]
+# Nenhuma dependência externa na fase inicial: o compilador é autossuficiente
+# para facilitar a construção e a portabilidade entre Windows, Linux e macOS.

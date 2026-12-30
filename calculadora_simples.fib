@@ -15,10 +15,6 @@ fn multiplicar(a: i64, b: i64): i64 {
 }
 
 fn dividir(a: i64, b: i64): i64 {
-    let zero: i64 = 0;
-    if b == zero {
-        return 0;
-    }
     return a / b;
 }
 
@@ -38,9 +34,37 @@ fn mostrar_resultado(operacao: string, resultado: i64) {
     println(resultado);
 }
 
-fn mostrar_erro(mensagem: string) {
+fn mostrar_erro_div_zero() {
     print("  Erro: ");
-    println(mensagem);
+    println("Divisao por zero nao permitida");
+}
+
+fn mostrar_erro_invalido() {
+    print("  Erro: ");
+    println("Operacao invalida");
+}
+
+// ==================== EXECUCAO (sem atribuicao em if) ====================
+
+fn executar_soma(n1: i64, n2: i64) {
+    mostrar_resultado("Soma", somar(n1, n2));
+}
+
+fn executar_sub(n1: i64, n2: i64) {
+    mostrar_resultado("Subtracao", subtrair(n1, n2));
+}
+
+fn executar_mult(n1: i64, n2: i64) {
+    mostrar_resultado("Multiplicacao", multiplicar(n1, n2));
+}
+
+fn executar_div(n1: i64, n2: i64) {
+    let zero: i64 = 0;
+    if n2 == zero {
+        mostrar_erro_div_zero();
+    } else {
+        mostrar_resultado("Divisao", dividir(n1, n2));
+    }
 }
 
 // ==================== MAIN ====================
@@ -60,19 +84,15 @@ fn main(): Unit {
     let texto_op: string = ler_linha();
 
     if texto_op == "1" {
-        mostrar_resultado("Soma", somar(n1, n2));
+        executar_soma(n1, n2);
     } else if texto_op == "2" {
-        mostrar_resultado("Subtracao", subtrair(n1, n2));
+        executar_sub(n1, n2);
     } else if texto_op == "3" {
-        mostrar_resultado("Multiplicacao", multiplicar(n1, n2));
+        executar_mult(n1, n2);
     } else if texto_op == "4" {
-        if n2 == 0 {
-            mostrar_erro("Divisao por zero nao permitida");
-        } else {
-            mostrar_resultado("Divisao", dividir(n1, n2));
-        }
+        executar_div(n1, n2);
     } else {
-        mostrar_erro("Operacao invalida");
+        mostrar_erro_invalido();
     }
 
     println("");
