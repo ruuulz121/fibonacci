@@ -1,0 +1,118 @@
+package fibonacci;
+
+// ==================== SEQUÊNCIA DE FIBONACCI ====================
+// Linguagem Fibonacci v0.5.3
+// Calcula o n-ésimo termo e imprime a sequência até n.
+
+// ==================== FUNÇÃO ITERATIVA ====================
+// Complexidade: O(n) tempo, O(1) espaço
+fn fib_iterativo(n: i64): i64 {
+    if n <= 0 {
+        return 0;
+    }
+    if n == 1 {
+        return 1;
+    }
+    let mut anterior: i64 = 0;
+    let mut atual: i64 = 1;
+    let mut i: i64 = 2;
+    let um: i64 = 1;
+    while i <= n {
+        let proximo: i64 = anterior + atual;
+        anterior = atual;
+        atual = proximo;
+        i = i + um;
+    }
+    return atual;
+}
+
+// ==================== FUNÇÃO RECURSIVA ====================
+// Complexidade: O(2^n) tempo (simples didática)
+fn fib_recursivo(n: i64): i64 {
+    if n <= 0 {
+        return 0;
+    }
+    if n == 1 {
+        return 1;
+    }
+    return fib_recursivo(n - um_()) + fib_recursivo(n - dois_());
+}
+
+fn um_(): i64 {
+    return 1;
+}
+
+fn dois_(): i64 {
+    return 2;
+}
+
+// ==================== FUNÇÕES DE EXIBIÇÃO ====================
+
+fn linha() {
+    println("========================================");
+}
+
+fn titulo() {
+    println("");
+    linha();
+    println("  SEQUÊNCIA DE FIBONACCI");
+    println("  Linguagem Fibonacci v0.5.3");
+    linha();
+}
+
+fn imprimir_termo(posicao: i64, valor: i64) {
+    print("  F(");
+    print(posicao);
+    print(") = ");
+    println(valor);
+}
+
+fn pedir_n(): i64 {
+    print("  Digite a posição n: ");
+    let texto: string = ler_linha();
+    return string_para_inteiro(texto);
+}
+
+// ==================== MAIN ====================
+
+fn main(): Unit {
+    titulo();
+
+    let n: i64 = pedir_n();
+
+    if n < 0 {
+        println("");
+        println("  Posição inválida! Use n >= 0.");
+        println("");
+        return;
+    }
+
+    println("");
+    println("  Resultado (iterativo):");
+    imprimir_termo(n, fib_iterativo(n));
+
+    println("");
+    println("  Sequência de F(0) até F(");
+    print(n);
+    println("):");
+    linha();
+
+    let mut i: i64 = 0;
+    let um: i64 = 1;
+    while i <= n {
+        imprimir_termo(i, fib_iterativo(i));
+        i = i + um;
+    }
+
+    linha();
+    println("");
+    println("  Resultado (recursivo) de F(");
+    print(n);
+    print(") = ");
+    println(fib_recursivo(n));
+    println("");
+    linha();
+    println("  Fim do programa Fibonacci.");
+    linha();
+    println("");
+}

@@ -1,0 +1,29 @@
+{
+    "name": "fibonacci-language",
+    "displayName": "Fibonacci Language",
+    "description": "Syntax highlighting e tarefas para a linguagem fibonacci (.fib)",
+    "version": "0.1.0",
+    "engines": {
+        "vscode": "^1.60.0"
+    },
+    "categories": [
+        "Programming Languages"
+    ],
+    "contributes": {
+        "languages": [
+            {
+                "id": "fibonacci",
+                "aliases": ["Fibonacci", "fibonacci"],
+                "extensions": [".fib"],
+                "configuration": "./language-configuration.json"
+            }
+        ],
+        "grammars": [
+            {
+                "language": "fibonacci",
+                "scopeName": "source.fibonacci",
+                "path": "./syntaxes/fibonacci.tmLanguage.json"
+            }
+        ]
+    }
+}

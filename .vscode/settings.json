@@ -1,0 +1,10 @@
+{
+    "files.associations": {
+        "*.fib": "fibonacci"
+    },
+    "code-runner.executorMapByFileExtension": {
+        ".fib": "/tmp/fibonacci-repo/fibonacci-compiler/target/release/fib run $fileName"
+    },
+    "code-runner.runInTerminal": true,
+    "code-runner.clearPreviousOutput": true
+}

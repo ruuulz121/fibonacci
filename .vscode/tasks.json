@@ -1,0 +1,29 @@
+{
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "label": "fib: run (executar arquivo atual)",
+            "type": "shell",
+            "command": "/tmp/fibonacci-repo/fibonacci-compiler/target/release/fib",
+            "args": ["run", "${relativeFile}"],
+            "group": {
+                "kind": "build",
+                "isDefault": true
+            },
+            "problemMatcher": []
+        },
+        {
+            "label": "fib: build (gerar .fibc)",
+            "type": "shell",
+            "command": "/tmp/fibonacci-repo/fibonacci-compiler/target/release/fib",
+            "args": [
+                "build",
+                "${relativeFile}",
+                "-o",
+                "${fileBasenameNoExtension}.fibc"
+            ],
+            "group": "build",
+            "problemMatcher": []
+        }
+    ]
+}
