@@ -1,0 +1,13 @@
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+const plugins_1 = require("./plugins");
+const theme_1 = require("./theme");
+console.log("========================================");
+console.log("      SovaCode - Agente de Código Aberto");
+console.log("========================================");
+console.log("Tema:", theme_1.theme.name);
+console.log("Cores: Azul escuro e preto");
+console.log("----------------------------------------");
+(0, plugins_1.loadOpenCodeUnlimitedPlugin)();
+console.log("----------------------------------------");
+console.log("SovaCode iniciado com sucesso.");

@@ -1,0 +1,22 @@
+{
+  "name": "sovcode",
+  "displayName": "SovaCode",
+  "version": "0.1.0",
+  "description": "SovaCode - Agente de codificação de código aberto (fork do OpenCode)",
+  "main": "dist/index.js",
+  "bin": {
+    "sovcode": "bin/sovcode.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "dev": "tsx watch src/index.ts",
+    "start": "node dist/index.js",
+    "appimage:dir": "mkdir -p AppDir/usr/lib/sovcode && cp -r dist/* AppDir/usr/lib/sovcode/ && cp -r src/plugins AppDir/usr/lib/sovcode/plugins && cp -r bin AppDir/usr/lib/sovcode/bin && chmod +x AppDir/usr/bin/sovcode AppDir/AppRun",
+    "appimage": "npm run appimage:dir && appimagetool AppDir sovacode-x86_64.AppImage || echo 'Instale appimagetool para gerar o .AppImage final'"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "tsx": "^4.23.18",
+    "typescript": "^7.1.2"
+  }
+}

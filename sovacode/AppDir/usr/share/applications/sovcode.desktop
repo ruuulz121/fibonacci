@@ -1,0 +1,11 @@
+[Desktop Entry]
+Name=SovaCode
+GenericName=AI Coding Agent
+Comment=SovaCode - Agente de codificação de código aberto (fork do OpenCode)
+Exec=sovcode %F
+Icon=sovcode
+Terminal=false
+Type=Application
+Categories=Development;TextEditor;IDE;
+StartupNotify=true
+MimeType=text/plain;text/x-code;text/javascript;text/typescript;

@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# SovaCode AppImage launcher
+APPDIR="${APPDIR:-$(dirname "$(readlink -f "$0")")/..}"
+export NODE_PATH="$APPDIR/usr/lib/node_modules"
+exec node "$APPDIR/usr/lib/sovcode/dist/index.js" "$@"
