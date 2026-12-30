@@ -52,7 +52,7 @@ O projeto segue versionamento semântico simplificado (`MAJOR.MINOR.PATCH`):
 - **MINOR**: novos recursos retrocompatíveis.
 - **PATCH**: correções de bugs retrocompatíveis.
 
-Versão atual: **0.5.3** (pré-lançamento, API instável).
+Versão atual: **0.5.4** (pré-lançamento, API instável).
 
 ## 12.4 Changelog
 
@@ -87,13 +87,19 @@ Versão atual: **0.5.3** (pré-lançamento, API instável).
 - Rotina `_print_float` para impressão de float64.
 - Operações aritméticas de ponto flutuante (add, sub, mul, div) para literais.
 
-### v0.5.3 (atual)
+### v0.5.3 (entregue)
 - **FFI C real** com `extern "C"` (sem `unsafe`): tipos primitivos, strings C, ponteiros e funções variádicas.
 - Na VM (`fib run`): resolução dinâmica de símbolos com `dlopen`/`dlsym` e chamada pela ABI do sistema anfitrião.
 - No compilador nativo (`fib build-native`): ELF64 dinâmico para Linux x86_64 com `.interp`, `.hash`, `.dynsym`/`.dynstr`, `.rela.dyn` (`R_X86_64_GLOB_DAT`), `.got`, `.plt` e `.dynamic` (`DT_NEEDED libc.so.6`); stubs PLT por função externa.
 - Programas sem `extern "C"` continuam gerando ELF64 estático e autocontido, sem libc.
 - Correções: tamanho de frame nativo baseado no pico de slots, salto relativo de 16 bits na VM, `print`/`println` e atribuições/atribuições compostas em variáveis locais na VM.
-- Limitações conhecidas: VM sem mistura de argumentos inteiros/ponteiros e flutuantes; nativo sem argumentos na pilha, sem bibliotecas além de `libc.so.6` e restrito a Linux x86_64 (alvos macOS/Windows rejeitados); JIT não implementado.
+
+### v0.5.4 (atual)
+- **Compilação nativa multi-plataforma**: ELF64 para Linux x86_64, Mach-O para macOS x86_64 e PE32+ para Windows x86_64, sem ferramentas externas (sem `ld`, `as`, `cl.exe`).
+- Alvos CLI: `x86_64-linux` (padrão), `x86_64-macos`, `x86_64-windows`.
+- FFI C real em todas as plataformas: símbolos resolvidos pelo carregador dinâmico de cada SO (dyld no macOS, Import Address Table no Windows).
+- Layouts de endereço: Linux `0x400000`, macOS `0x100000000`, Windows `0x140000000`.
+- Limitações conhecidas: VM sem mistura de argumentos inteiros/ponteiros e flutuantes; nativo sem argumentos na pilha, sem `argc`/`argv`, sem `struct`/`enum`/arrays/globals; execução final de binários nativos deve ser feita na plataforma correspondente.
 
 ### v1.0.0 (planejado)
 - API da linguagem estável.

@@ -23,6 +23,8 @@ use crate::native_asm::{Cond, Emissor, Fixup, Reg};
 use std::collections::HashMap;
 use std::fs;
 
+use crate::native_backend::FormatoObjeto;
+
 const BASE_VA: u64 = 0x400000;
 const PAGE_SIZE: usize = 0x1000;
 
@@ -103,8 +105,8 @@ struct Assinatura {
 }
 
 #[derive(Debug, Clone)]
-struct ExternoNativo {
-    nome: String,
+pub(crate) struct ExternoNativo {
+    pub(crate) nome: String,
 }
 
 #[derive(Debug, Clone)]
@@ -160,6 +162,66 @@ impl NativeCodegen {
     }
 
     // --------- API pública ---------
+
+    /// Retorna os bytes de código gerados no emissor.
+    pub fn codigo_bytes(&self) -> &[u8] {
+        &self.emissor.bytes
+    }
+
+    /// Retorna os rótulos do emissor.
+    pub fn codigo_rotulos(&self) -> &HashMap<String, usize> {
+        &self.emissor.rotulos
+    }
+
+    /// Retorna os fixups pendentes do emissor.
+    pub fn codigo_fixups(&self) -> &[Fixup] {
+        &self.emissor.fixups
+    }
+
+    /// Retorna os dados somente-leitura (rodata).
+    pub fn rodata_bytes(&self) -> &[u8] {
+        &self.rodata
+    }
+
+    /// Retorna os dados inicializados (.data).
+    pub fn dados_bytes(&self) -> &[u8] {
+        &self.dados
+    }
+
+    /// Retorna o tamanho do BSS não inicializado.
+    pub fn tamanho_bss(&self) -> u64 {
+        self.tamanho_bss
+    }
+
+    /// Retorna as declarações de funções externas.
+    pub fn externas(&self) -> &[ExternoNativo] {
+        &self.externas
+    }
+
+    /// Retorna os rótulos de stubs PLT.
+    pub fn rotulos_plt(&self) -> &HashMap<String, usize> {
+        &self.rotulos_plt
+    }
+
+    /// Retorna os bytes dos stubs PLT.
+    pub fn plt_bytes(&self) -> &[u8] {
+        &self.plt
+    }
+
+    /// Retorna as funções definidas.
+    pub fn funcoes_definidas(&self) -> &[String] {
+        &self.funcoes_definidas
+    }
+
+    /// Retorna as rotinas auxiliares.
+    pub fn rotinas_auxiliares(&self) -> &[String] {
+        &self.rotinas_auxiliares
+    }
+
+    /// Verifica se o gerador foi finalizado.
+    pub fn esta_finalizado(&self) -> bool {
+        self.finalizado
+    }
 
     /// Compila todas as declarações de nível superior e finaliza o módulo
     /// (rotinas nativas, `_start` e stubs PLT).
@@ -1412,540 +1474,19 @@ impl NativeCodegen {
     }
 
     /// Converte o código gerado em um ELF64 executável para Linux x86_64.
-    pub fn para_elf64(&self, _entrada: &str) -> Result<Vec<u8>, String> {
-        if !self.finalizado {
-            return Err("gerador nativo não finalizado: chame compilar_programa/finalizar antes".to_string());
-        }
-
-        let n_ext = self.externas.len();
-        let dinamico = n_ext > 0;
-        let n_phdr: usize = if dinamico { 6 } else { 4 };
-        let text_len = self.emissor.len();
-        let plt_len = self.plt.len();
-        let rodata_len = self.rodata.len();
-        let data_len = self.dados.len();
-        let bss_size = self.tamanho_bss as usize;
-
-        // ----- Metadados dinâmicos independentes de endereço -----
-        let interp: Vec<u8> = if dinamico {
-            b"/lib64/ld-linux-x86-64.so.2\0".to_vec()
-        } else {
-            Vec::new()
-        };
-
-        let mut dynstr = vec![0u8];
-        let mut libc_nome_off = 0u32;
-        let mut nomes_dynsym_off: Vec<u32> = Vec::new();
-        if dinamico {
-            libc_nome_off = dynstr.len() as u32;
-            dynstr.extend_from_slice(b"libc.so.6\0");
-            for ext in &self.externas {
-                let off = dynstr.len() as u32;
-                dynstr.extend_from_slice(ext.nome.as_bytes());
-                dynstr.push(0);
-                nomes_dynsym_off.push(off);
-            }
-        }
-
-        let mut dynsym = Vec::new();
-        if dinamico {
-            dynsym.extend_from_slice(&[0u8; 24]); // símbolo nulo
-            for off_nome in &nomes_dynsym_off {
-                escrever_simbolo(&mut dynsym, *off_nome, 0x12, 0, 0, 0, 0);
-            }
-        }
-
-        // Tabela hash SysV mínima: 1 bucket com todos os símbolos encadeados.
-        let mut hash_bytes = Vec::new();
-        if dinamico {
-            hash_bytes.extend_from_slice(&1u32.to_le_bytes()); // nbucket
-            hash_bytes.extend_from_slice(&((n_ext + 1) as u32).to_le_bytes()); // nchain
-            hash_bytes.extend_from_slice(&1u32.to_le_bytes()); // bucket[0] = símbolo 1
-            hash_bytes.extend_from_slice(&0u32.to_le_bytes()); // chain[0]
-            for i in 1..=n_ext {
-                let prox = if i < n_ext { (i + 1) as u32 } else { 0 };
-                hash_bytes.extend_from_slice(&prox.to_le_bytes());
-            }
-        }
-
-        // ----- Layout do arquivo -----
-        let mut cursor = 64 + n_phdr * 56;
-
-        let off_interp = if dinamico {
-            let x = cursor;
-            cursor += interp.len();
-            x
-        } else {
-            0
-        };
-        let off_hash = if dinamico {
-            let x = alinhar(cursor, 4);
-            cursor = x + hash_bytes.len();
-            x
-        } else {
-            0
-        };
-        let off_dynsym = if dinamico {
-            let x = alinhar(cursor, 8);
-            cursor = x + dynsym.len();
-            x
-        } else {
-            0
-        };
-        let off_dynstr = if dinamico {
-            let x = cursor;
-            cursor += dynstr.len();
-            x
-        } else {
-            0
-        };
-        let off_rela = if dinamico {
-            let x = alinhar(cursor, 8);
-            cursor = x + 24 * n_ext;
-            x
-        } else {
-            0
-        };
-        let off_rodata = alinhar(cursor, 8);
-        cursor = off_rodata + rodata_len;
-        let off_text = alinhar(cursor, PAGE_SIZE);
-        let off_plt = off_text + text_len;
-        let rx_size = text_len + plt_len;
-        cursor = off_plt + plt_len;
-        let off_rw = alinhar(cursor, PAGE_SIZE);
-        let off_got = off_rw;
-        let got_size = 8 * n_ext;
-        cursor = off_got + got_size;
-        let off_data = alinhar(cursor, 8);
-        cursor = off_data + data_len;
-        let dynamic_size = if dinamico { 16 * 11 } else { 0 };
-        let off_dynamic = if dinamico {
-            let x = alinhar(cursor, 8);
-            cursor = x + dynamic_size;
-            x
-        } else {
-            0
-        };
-        let off_bss = cursor;
-        let rw_filesz = cursor - off_rw;
-        let rw_memsz = rw_filesz + bss_size;
-
-        // ----- Nomes e índices das seções -----
-        let mut nomes: Vec<&'static str> = vec![""];
-        if dinamico {
-            nomes.extend_from_slice(&[".interp", ".hash", ".dynsym", ".dynstr", ".rela.dyn"]);
-        }
-        nomes.extend_from_slice(&[".rodata", ".text"]);
-        if dinamico {
-            nomes.extend_from_slice(&[".plt", ".got"]);
-        }
-        nomes.push(".data");
-        if dinamico {
-            nomes.push(".dynamic");
-        }
-        nomes.extend_from_slice(&[".bss", ".symtab", ".strtab", ".shstrtab"]);
-        let n_sec = nomes.len();
-        let indice_secao = |nome: &str| -> u32 {
-            nomes
-                .iter()
-                .position(|n| *n == nome)
-                .unwrap_or_else(|| panic!("seção ausente: {}", nome)) as u32
-        };
-
-        let va = |off: usize| -> u64 { BASE_VA + off as u64 };
-        let va_rodata = va(off_rodata);
-        let va_text = va(off_text);
-        let va_plt = va(off_plt);
-        let va_got = va(off_got);
-        let va_hash = va(off_hash);
-        let va_dynsym = va(off_dynsym);
-        let va_dynstr = va(off_dynstr);
-        let va_rela = va(off_rela);
-        let va_dynamic = va(off_dynamic);
-
-        // ----- Conteúdo do .rela.dyn e .dynamic (dependentes de VA) -----
-        let mut rela_bytes = Vec::new();
-        if dinamico {
-            for i in 0..n_ext {
-                let r_offset = va_got + (i * 8) as u64;
-                let r_info = (((i + 1) as u64) << 32) | 6u64; // R_X86_64_GLOB_DAT
-                rela_bytes.extend_from_slice(&r_offset.to_le_bytes());
-                rela_bytes.extend_from_slice(&r_info.to_le_bytes());
-                rela_bytes.extend_from_slice(&0u64.to_le_bytes());
-            }
-        }
-
-        let mut dynamic_bytes = Vec::new();
-        if dinamico {
-            let entradas: [(u64, u64); 11] = [
-                (1, libc_nome_off as u64),            // DT_NEEDED
-                (4, va_hash),                         // DT_HASH
-                (5, va_dynstr),                       // DT_STRTAB
-                (6, va_dynsym),                       // DT_SYMTAB
-                (10, dynstr.len() as u64),            // DT_STRSZ
-                (11, 24),                             // DT_SYMENT
-                (7, va_rela),                         // DT_RELA
-                (8, rela_bytes.len() as u64),         // DT_RELASZ
-                (9, 24),                              // DT_RELAENT
-                (3, va_got),                          // DT_PLTGOT
-                (0, 0),                               // DT_NULL
-            ];
-            for (tag, valor) in entradas {
-                dynamic_bytes.extend_from_slice(&tag.to_le_bytes());
-                dynamic_bytes.extend_from_slice(&valor.to_le_bytes());
-            }
-        }
-
-        // ----- Tabela de símbolos e strings (não carregadas) -----
-        let text_idx = indice_secao(".text") as u16;
-        let (symtab_bytes, strtab_bytes, symtab_info) = self.construir_symtab(va_text, text_idx)?;
-
-        let off_symtab = alinhar(cursor, 8);
-        let off_strtab = off_symtab + symtab_bytes.len();
-        let off_shstrtab = off_strtab + strtab_bytes.len();
-
-        // Conteúdo de .shstrtab
-        let mut shstrtab = vec![0u8];
-        let mut nome_secao_offsets: Vec<u32> = Vec::with_capacity(n_sec);
-        for nome in &nomes {
-            if nome.is_empty() {
-                nome_secao_offsets.push(0);
-            } else {
-                let off = shstrtab.len() as u32;
-                shstrtab.extend_from_slice(nome.as_bytes());
-                shstrtab.push(0);
-                nome_secao_offsets.push(off);
-            }
-        }
-        let off_shdr = alinhar(off_shstrtab + shstrtab.len(), 8);
-        let tamanho_total = off_shdr + 64 * n_sec;
-
-        // ----- Seções -----
-        let mut secoes: Vec<SecaoElf> = Vec::with_capacity(n_sec);
-        secoes.push(SecaoElf::nula());
-        if dinamico {
-            secoes.push(SecaoElf::nova(
-                SHT_PROGBITS, SHF_ALLOC, va(off_interp), off_interp, interp.len(), 0, 0, 1, 0, None,
-            ));
-            secoes.push(SecaoElf::nova(
-                SHT_HASH, SHF_ALLOC, va_hash, off_hash, hash_bytes.len(), 0, 0, 4, 4,
-                Some(".dynsym"),
-            ));
-            secoes.push(SecaoElf::nova(
-                SHT_DYNSYM,
-                SHF_ALLOC,
-                va_dynsym,
-                off_dynsym,
-                dynsym.len(),
-                1, // sh_info: primeiro símbolo global (após o nulo local)
-                0,
-                8,
-                24,
-                Some(".dynstr"),
-            ));
-            secoes.push(SecaoElf::nova(
-                SHT_STRTAB, SHF_ALLOC, va_dynstr, off_dynstr, dynstr.len(), 0, 0, 1, 0, None,
-            ));
-            secoes.push(SecaoElf::nova(
-                SHT_RELA, SHF_ALLOC, va_rela, off_rela, rela_bytes.len(), 0, 0, 8, 24,
-                Some(".dynsym"),
-            ));
-        }
-        secoes.push(SecaoElf::nova(
-            SHT_PROGBITS, SHF_ALLOC, va_rodata, off_rodata, rodata_len, 0, 0, 8, 0, None,
-        ));
-        secoes.push(SecaoElf::nova(
-            SHT_PROGBITS,
-            SHF_ALLOC | SHF_EXECINSTR,
-            va_text,
-            off_text,
-            text_len,
-            0,
-            0,
-            16,
-            0,
-            None,
-        ));
-        if dinamico {
-            secoes.push(SecaoElf::nova(
-                SHT_PROGBITS,
-                SHF_ALLOC | SHF_EXECINSTR,
-                va_plt,
-                off_plt,
-                plt_len,
-                0,
-                0,
-                16,
-                0,
-                None,
-            ));
-            secoes.push(SecaoElf::nova(
-                SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, va_got, off_got, got_size, 0, 0, 8, 0, None,
-            ));
-        }
-        secoes.push(SecaoElf::nova(
-            SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, va(off_data), off_data, data_len, 0, 0, 8, 0, None,
-        ));
-        if dinamico {
-            secoes.push(SecaoElf::nova(
-                SHT_DYNAMIC,
-                SHF_ALLOC | SHF_WRITE,
-                va_dynamic,
-                off_dynamic,
-                dynamic_bytes.len(),
-                0,
-                0,
-                8,
-                16,
-                Some(".dynstr"),
-            ));
-        }
-        secoes.push(SecaoElf::nova(
-            SHT_NOBITS,
-            SHF_ALLOC | SHF_WRITE,
-            va(off_bss),
-            off_bss,
-            bss_size,
-            0,
-            0,
-            8,
-            0,
-            None,
-        ));
-        secoes.push(SecaoElf::nova(
-            SHT_SYMTAB,
-            0,
-            0,
-            off_symtab,
-            symtab_bytes.len(),
-            symtab_info,
-            0,
-            8,
-            24,
-            Some(".strtab"),
-        ));
-        secoes.push(SecaoElf::nova(
-            SHT_STRTAB, 0, 0, off_strtab, strtab_bytes.len(), 0, 0, 1, 0, None,
-        ));
-        secoes.push(SecaoElf::nova(
-            SHT_STRTAB, 0, 0, off_shstrtab, shstrtab.len(), 0, 0, 1, 0, None,
-        ));
-        if secoes.len() != n_sec {
-            return Err(format!(
-                "erro interno ELF: {} seções descritas, {} esperadas",
-                secoes.len(),
-                n_sec
-            ));
-        }
-        let link_por_nome: HashMap<&str, u32> = nomes
-            .iter()
-            .enumerate()
-            .map(|(i, n)| (*n, i as u32))
-            .collect();
-        for sec in secoes.iter_mut() {
-            if let Some(nome_link) = sec.link_nome {
-                sec.link = *link_por_nome
-                    .get(nome_link)
-                    .ok_or_else(|| format!("seção de link '{}' ausente", nome_link))?;
-            }
-        }
-
-        // ----- Resolve fixups do texto -----
-        let mut texto = self.emissor.bytes.clone();
-        for fixup in &self.emissor.fixups {
-            match fixup {
-                Fixup::Rel32 { pos, alvo } => {
-                    let alvo_off = if let Some(off) = self.emissor.rotulos.get(alvo) {
-                        *off as i64
-                    } else if let Some(off) = self.rotulos_plt.get(alvo) {
-                        (text_len + *off) as i64
-                    } else {
-                        return Err(format!("referência a rótulo não definido: '{}'", alvo));
-                    };
-                    let rel = alvo_off - (*pos as i64 + 4);
-                    if rel < i32::MIN as i64 || rel > i32::MAX as i64 {
-                        return Err(format!("salto relativo fora do alcance para '{}'", alvo));
-                    }
-                    if *pos + 4 > texto.len() {
-                        return Err("fixup de salto fora do código".to_string());
-                    }
-                    texto[*pos..*pos + 4].copy_from_slice(&(rel as i32).to_le_bytes());
-                }
-                Fixup::StringImm { pos, offset } => {
-                    if *pos + 8 > texto.len() {
-                        return Err("fixup de string fora do código".to_string());
-                    }
-                    let endereco = va_rodata + *offset as u64;
-                    texto[*pos..*pos + 8].copy_from_slice(&endereco.to_le_bytes());
-                }
-            }
-        }
-
-        // ----- Stubs PLT: jmp qword ptr [rip + disp32] -> slot do GOT -----
-        let mut plt_bytes = self.plt.clone();
-        if dinamico {
-            for i in 0..n_ext {
-                let got_slot = va_got + (i * 8) as u64;
-                let proxima_instrucao = va_plt + (i * 16) as u64 + 6;
-                let disp = got_slot as i64 - proxima_instrucao as i64;
-                if disp < i32::MIN as i64 || disp > i32::MAX as i64 {
-                    return Err("stub PLT fora do alcance de disp32".to_string());
-                }
-                let base = i * 16 + 2;
-                if base + 4 > plt_bytes.len() {
-                    return Err("stub PLT inválido".to_string());
-                }
-                plt_bytes[base..base + 4].copy_from_slice(&(disp as i32).to_le_bytes());
-            }
-        }
-
-        // ----- Cabeçalho ELF e program headers -----
-        let entry = self
-            .emissor
-            .posicao_rotulo("_start")
-            .map(|off| va_text + off as u64)
-            .ok_or_else(|| "ponto de entrada _start ausente".to_string())?;
-
-        let mut hdr = Vec::with_capacity(64);
-        hdr.extend_from_slice(b"\x7fELF");
-        hdr.extend_from_slice(&[2, 1, 1, 0]);
-        hdr.extend_from_slice(&[0u8; 8]);
-        hdr.extend_from_slice(&2u16.to_le_bytes()); // ET_EXEC
-        hdr.extend_from_slice(&62u16.to_le_bytes()); // EM_X86_64
-        hdr.extend_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
-        hdr.extend_from_slice(&entry.to_le_bytes());
-        hdr.extend_from_slice(&64u64.to_le_bytes()); // e_phoff
-        hdr.extend_from_slice(&(off_shdr as u64).to_le_bytes()); // e_shoff
-        hdr.extend_from_slice(&0u32.to_le_bytes()); // e_flags
-        hdr.extend_from_slice(&64u16.to_le_bytes());
-        hdr.extend_from_slice(&56u16.to_le_bytes());
-        hdr.extend_from_slice(&(n_phdr as u16).to_le_bytes());
-        hdr.extend_from_slice(&64u16.to_le_bytes());
-        hdr.extend_from_slice(&(n_sec as u16).to_le_bytes());
-        hdr.extend_from_slice(&(indice_secao(".shstrtab") as u16).to_le_bytes());
-        if hdr.len() != 64 {
-            return Err("erro interno: cabeçalho ELF com tamanho inválido".to_string());
-        }
-
-        let mut phdrs = Vec::with_capacity(n_phdr * 56);
-        let adicionar_phdr = |dst: &mut Vec<u8>,
-                              tipo: u32,
-                              flags: u32,
-                              offset: usize,
-                              vaddr: u64,
-                              filesz: usize,
-                              memsz: usize,
-                              align: u64| {
-            dst.extend_from_slice(&tipo.to_le_bytes());
-            dst.extend_from_slice(&flags.to_le_bytes());
-            dst.extend_from_slice(&(offset as u64).to_le_bytes());
-            dst.extend_from_slice(&vaddr.to_le_bytes());
-            dst.extend_from_slice(&vaddr.to_le_bytes()); // p_paddr
-            dst.extend_from_slice(&(filesz as u64).to_le_bytes());
-            dst.extend_from_slice(&(memsz as u64).to_le_bytes());
-            dst.extend_from_slice(&align.to_le_bytes());
-        };
-
-        if dinamico {
-            adicionar_phdr(
-                &mut phdrs,
-                PT_INTERP,
-                PF_R,
-                off_interp,
-                va(off_interp),
-                interp.len(),
-                interp.len(),
-                1,
-            );
-        }
-        // Segmento R: cabeçalho, metadados e .rodata (offset 0 até .text).
-        adicionar_phdr(&mut phdrs, PT_LOAD, PF_R, 0, BASE_VA, off_text, off_text, PAGE_SIZE as u64);
-        // Segmento RX: .text + .plt.
-        adicionar_phdr(
-            &mut phdrs,
-            PT_LOAD,
-            PF_R | PF_X,
-            off_text,
-            va_text,
-            rx_size,
-            rx_size,
-            PAGE_SIZE as u64,
-        );
-        // Segmento RW: .got + .data + .dynamic (+ .bss em memória).
-        adicionar_phdr(
-            &mut phdrs,
-            PT_LOAD,
-            PF_R | PF_W,
-            off_rw,
-            va(off_rw),
-            rw_filesz,
-            rw_memsz,
-            PAGE_SIZE as u64,
-        );
-        if dinamico {
-            adicionar_phdr(
-                &mut phdrs,
-                PT_DYNAMIC,
-                PF_R | PF_W,
-                off_dynamic,
-                va_dynamic,
-                dynamic_bytes.len(),
-                dynamic_bytes.len(),
-                8,
-            );
-        }
-        adicionar_phdr(&mut phdrs, PT_GNU_STACK, PF_R | PF_W, 0, 0, 0, 0, 0x10);
-
-        // ----- Monta o arquivo -----
-        let mut saida = vec![0u8; tamanho_total];
-        escrever_em(&mut saida, 0, &hdr);
-        escrever_em(&mut saida, 64, &phdrs);
-        if dinamico {
-            escrever_em(&mut saida, off_interp, &interp);
-            escrever_em(&mut saida, off_hash, &hash_bytes);
-            escrever_em(&mut saida, off_dynsym, &dynsym);
-            escrever_em(&mut saida, off_dynstr, &dynstr);
-            escrever_em(&mut saida, off_rela, &rela_bytes);
-            escrever_em(&mut saida, off_dynamic, &dynamic_bytes);
-        }
-        escrever_em(&mut saida, off_rodata, &self.rodata);
-        escrever_em(&mut saida, off_text, &texto);
-        if dinamico {
-            escrever_em(&mut saida, off_plt, &plt_bytes);
-            // .got começa zerado; o carregador dinâmico preenche via .rela.dyn.
-        }
-        if !self.dados.is_empty() {
-            escrever_em(&mut saida, off_data, &self.dados);
-        }
-        escrever_em(&mut saida, off_symtab, &symtab_bytes);
-        escrever_em(&mut saida, off_strtab, &strtab_bytes);
-        escrever_em(&mut saida, off_shstrtab, &shstrtab);
-
-        // Cabeçalhos de seção.
-        for (i, sec) in secoes.iter().enumerate() {
-            let mut sh = Vec::with_capacity(64);
-            sh.extend_from_slice(&nome_secao_offsets[i].to_le_bytes());
-            sh.extend_from_slice(&sec.tipo.to_le_bytes());
-            sh.extend_from_slice(&sec.flags.to_le_bytes());
-            sh.extend_from_slice(&sec.addr.to_le_bytes());
-            sh.extend_from_slice(&(sec.offset as u64).to_le_bytes());
-            sh.extend_from_slice(&(sec.size as u64).to_le_bytes());
-            sh.extend_from_slice(&sec.link.to_le_bytes());
-            sh.extend_from_slice(&sec.info.to_le_bytes());
-            sh.extend_from_slice(&sec.addralign.to_le_bytes());
-            sh.extend_from_slice(&sec.entsize.to_le_bytes());
-            if sh.len() != 64 {
-                return Err("erro interno: section header inválido".to_string());
-            }
-            escrever_em(&mut saida, off_shdr + i * 64, &sh);
-        }
-
-        Ok(saida)
+    /// Monta o binário nativo no formato especificado.
+    pub fn montar(&self, formato: FormatoObjeto, entrada: &str) -> Result<Vec<u8>, String> {
+        crate::native_backend::montar_para_formato(formato, self, entrada)
     }
 
-    /// Escreve o ELF64 gerado em `caminho` com permissão de execução (0755).
-    pub fn gravar_elf64(&self, caminho: &str, entrada: &str) -> Result<(), String> {
-        let binario = self.para_elf64(entrada)?;
+    /// Escreve o binário nativo em `caminho` com permissão de execução (0755 no Unix).
+    pub fn gravar_nativo(
+        &self,
+        formato: FormatoObjeto,
+        caminho: &str,
+        entrada: &str,
+    ) -> Result<(), String> {
+        let binario = self.montar(formato, entrada)?;
         fs::write(caminho, &binario)
             .map_err(|e| format!("erro ao gravar '{}': {}", caminho, e))?;
         #[cfg(unix)]
@@ -1960,97 +1501,24 @@ impl NativeCodegen {
         }
         Ok(())
     }
-}
 
-// --------- Constantes e utilitários ELF64 ---------
-
-const PT_LOAD: u32 = 1;
-const PT_DYNAMIC: u32 = 2;
-const PT_INTERP: u32 = 3;
-const PT_GNU_STACK: u32 = 0x6474_E551;
-
-const PF_X: u32 = 1;
-const PF_W: u32 = 2;
-const PF_R: u32 = 4;
-
-const SHT_PROGBITS: u32 = 1;
-const SHT_SYMTAB: u32 = 2;
-const SHT_STRTAB: u32 = 3;
-const SHT_RELA: u32 = 4;
-const SHT_HASH: u32 = 5;
-const SHT_DYNAMIC: u32 = 6;
-const SHT_NOBITS: u32 = 8;
-const SHT_DYNSYM: u32 = 11;
-
-const SHF_WRITE: u64 = 1;
-const SHF_ALLOC: u64 = 2;
-const SHF_EXECINSTR: u64 = 4;
-
-struct SecaoElf {
-    tipo: u32,
-    flags: u64,
-    addr: u64,
-    offset: usize,
-    size: usize,
-    link: u32,
-    link_nome: Option<&'static str>,
-    info: u32,
-    addralign: u64,
-    entsize: u64,
-}
-
-impl SecaoElf {
-    fn nula() -> Self {
-        Self {
-            tipo: 0,
-            flags: 0,
-            addr: 0,
-            offset: 0,
-            size: 0,
-            link: 0,
-            link_nome: None,
-            info: 0,
-            addralign: 0,
-            entsize: 0,
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn nova(
-        tipo: u32,
-        flags: u64,
-        addr: u64,
-        offset: usize,
-        size: usize,
-        info: u32,
-        _reservado: u32,
-        addralign: u64,
-        entsize: u64,
-        link_nome: Option<&'static str>,
-    ) -> Self {
-        Self {
-            tipo,
-            flags,
-            addr,
-            offset,
-            size,
-            link: 0,
-            link_nome,
-            info,
-            addralign,
-            entsize,
-        }
+    /// Escreve o ELF64 Linux em `caminho` com permissão de execução (0755).
+    /// Mantido para compatibilidade; use `gravar_nativo(FormatoObjeto::Elf64, ...)`.
+    pub fn gravar_elf64(&self, caminho: &str, entrada: &str) -> Result<(), String> {
+        self.gravar_nativo(FormatoObjeto::Elf64, caminho, entrada)
     }
 }
 
-fn adicionar_nome_strtab(strtab: &mut Vec<u8>, nome: &str) -> u32 {
+/// Adiciona `nome` ao final de `strtab` e retorna o offset.
+pub(crate) fn adicionar_nome_strtab(strtab: &mut Vec<u8>, nome: &str) -> u32 {
     let off = strtab.len() as u32;
     strtab.extend_from_slice(nome.as_bytes());
     strtab.push(0);
     off
 }
 
-fn escrever_simbolo(
+/// Escreve um símbolo ELF (24 bytes) em `dst`.
+pub(crate) fn escrever_simbolo(
     dst: &mut Vec<u8>,
     st_name: u32,
     st_info: u8,
@@ -2067,7 +1535,8 @@ fn escrever_simbolo(
     dst.extend_from_slice(&st_size.to_le_bytes());
 }
 
-fn escrever_em(dst: &mut [u8], offset: usize, data: &[u8]) {
+/// Escreve `data` em `dst` começando em `offset`.
+pub(crate) fn escrever_em(dst: &mut [u8], offset: usize, data: &[u8]) {
     if data.is_empty() {
         return;
     }

@@ -8,6 +8,7 @@ use std::process;
 
 use crate::ast::{Declaracao, Tipo};
 use crate::formatter;
+use crate::native_backend::FormatoObjeto;
 use crate::package_manager;
 
 /// Comando disponível na CLI.
@@ -204,7 +205,7 @@ impl Cli {
         println!("Comandos:");
         println!("  run <arquivo.fib>           Executa um programa-fonte");
         println!("  build <arquivo.fib> [-o <saida>]  Compila para bytecode");
-        println!("  build-native <arquivo.fib> [-o <saida>] [-t <alvo>]  Compila nativo (x86_64)");
+        println!("  build-native <arquivo.fib> [-o <saida>] [-t <alvo>]  Compila nativo (x86_64-linux, x86_64-macos, x86_64-windows)");
         println!("  test [caminho]              Executa testes do pacote");
         println!("  fmt [arquivos...] [--check] Formata código-fonte");
         println!("  new <nome> [diretorio]      Cria um novo projeto");
@@ -274,15 +275,18 @@ impl Cli {
     }
 
     fn cmd_compilar_nativo(arquivo: &str, saida: Option<&str>, alvo: &str) -> Result<(), String> {
-        // Validar alvo suportado. A v0.5.3 emite apenas ELF64 para Linux x86_64;
-        // outros alvos são rejeitados explicitamente para não gerar artefatos
-        // com formato incorreto.
-        if alvo != "x86_64-linux" {
-            return Err(format!(
-                "Alvo '{}' não suportado nesta versão: o compilador nativo emite ELF64 para x86_64-linux",
-                alvo
-            ));
-        }
+        // Validar alvo suportado e mapear para o formato de objeto.
+        let formato = match alvo {
+            "x86_64-linux" => FormatoObjeto::Elf64,
+            "x86_64-macos" => FormatoObjeto::Macho64,
+            "x86_64-windows" => FormatoObjeto::Pe64,
+            _ => {
+                return Err(format!(
+                    "Alvo '{}' não suportado. Use: x86_64-linux, x86_64-macos, x86_64-windows",
+                    alvo
+                ))
+            }
+        };
 
         // Ler o arquivo-fonte.
         let codigo = fs::read_to_string(arquivo)
@@ -312,10 +316,11 @@ impl Cli {
                 .unwrap_or("programa")
         });
 
-        // Emitir ELF64.
-        codegen.gravar_elf64(&saida_nome, "main")?;
+        // Emitir binário nativo no formato do alvo.
+        codegen.gravar_nativo(formato, &saida_nome, "main")?;
 
-        println!("Compilado nativo para {}: {} ({} bytes)", alvo, saida_nome, std::fs::metadata(&saida_nome).map(|m| m.len()).unwrap_or(0));
+        let tamanho = std::fs::metadata(&saida_nome).map(|m| m.len()).unwrap_or(0);
+        println!("Compilado nativo para {}: {} ({} bytes)", alvo, saida_nome, tamanho);
         Ok(())
     }
 

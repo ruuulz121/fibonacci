@@ -13,6 +13,7 @@ mod package_manager;
 mod gc;
 mod native_asm;
 mod native_codegen;
+mod native_backend;
 
 use std::process;
 

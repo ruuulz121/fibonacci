@@ -151,11 +151,12 @@ Cada pacote instalado contém um marcador `.fibonacci-pkg` com a versão resolvi
 
 ---
 
-## 5. Compilação nativa (v0.5.3)
+## 5. Compilação nativa (v0.5.4)
 
 A v0.4 introduziu a compilação AOT (Ahead-of-Time) para x86_64 com montagem
-própria do ELF64, sem `ld`, `as` ou qualquer ferramenta externa. A v0.5.3
-completa a FFI C real e mantém o compilador usando apenas `std` do Rust.
+própria de binários, sem `ld`, `as` ou qualquer ferramenta externa. A v0.5.4
+expande o suporte para três plataformas e mantém o compilador usando apenas
+`std` do Rust.
 
 ### Comando `build-native`
 
@@ -163,8 +164,10 @@ completa a FFI C real e mantém o compilador usando apenas `std` do Rust.
 fib build-native <arquivo.fib> [-o <saida>] [-t <alvo>]
 ```
 
-- `x86_64-linux` — Linux x86_64 (ELF64). É o único alvo implementado; `-t`/`--target` é opcional e tem esse valor como padrão.
-- `x86_64-macos` e `x86_64-windows` são **rejeitados** nesta versão (o CLI retorna erro em vez de gerar um ELF incorreto).
+- `x86_64-linux` — Linux x86_64 (ELF64, estático sem FFI; dinâmico com `libc.so.6` se houver `extern "C"`).
+- `x86_64-macos` — macOS x86_64 (Mach-O, link fraco com libSystem via dyld).
+- `x86_64-windows` — Windows x86_64 (PE32+, importando `kernel32.dll`/`ucrtbase`).
+O padrão é `x86_64-linux` quando `-t`/`--target` não é informado.
 
 ```bash
 # Programa sem FFI: ELF64 estático e autocontido (sem libc)
@@ -178,8 +181,10 @@ fib build-native exemplos/ffi_c.fib -o programa_ffi
 
 | Modo | Quando | Características |
 |------|--------|-----------------|
-| **Estático** | Sem declarações `extern "C"` | 3 `PT_LOAD`, `_start` → `main` → `exit(60)`, syscalls Linux diretas (`write`, `read`, `open`, `close`, `mmap`, `munmap`, `exit`), sem libc. |
-| **Dinâmico** | Com ao menos uma `extern "C"` | `PT_INTERP` `/lib64/ld-linux-x86-64.so.2`, `.interp`, `.hash` (SysV), `.dynsym`/`.dynstr`, `.rela.dyn` (`R_X86_64_GLOB_DAT`), `.got`, `.plt`, `.dynamic` com `DT_NEEDED libc.so.6`. |
+| **Linux ELF64 (estático)** | Sem `extern "C"` | 3 `PT_LOAD`, `_start` → `main` → `exit(60)`, syscalls Linux diretas (`write`, `read`, `open`, `close`, `mmap`, `munmap`, `exit`), sem libc. |
+| **Linux ELF64 (dinâmico)** | Com `extern "C"` | `PT_INTERP` `/lib64/ld-linux-x86-64.so.2`, `.interp`, `.hash`, `.dynsym`/`.dynstr`, `.rela.dyn` (`R_X86_64_GLOB_DAT`), `.got`, `.plt`, `.dynamic` com `DT_NEEDED libc.so.6`. |
+| **macOS Mach-O** | Com ou sem `extern "C"` | Segmentos `__TEXT` e `__DATA`, `LC_UNIXTHREAD` (entry = `main`), `LC_LOAD_DYLINKER` `/usr/lib/dyld`, `LC_LOAD_DYLIB` `libSystem.B.dylib`, símbolos indefinidos resolvidos pelo `dyld`. |
+| **Windows PE32+** | Com ou sem `extern "C"` | Cabeçalho DOS + PE, seções `.text`/`.rdata`/`.data`/`.bss`, `ImageBase` `0x140000000`, subsistema CUI, entry point `main`. |
 
 Ambos incluem `.rodata`, `.text`, `.data`, `.bss`, `.symtab`, `.strtab`,
 `.shstrtab` e tabela de cabeçalhos de seção. O código é vinculado em
@@ -244,13 +249,14 @@ parâmetro fixo). Não é necessário `unsafe`.
   (C terminado em NUL). Na VM, retornos `*u8`/`*const u8`/`string` são lidos
   como texto C; no nativo, `*u8`/`*const u8` é impresso como string.
 
-### Limitações conhecidas da v0.5.3
+### Limitações conhecidas da v0.5.4
 
-- **Sem execução de ELF Linux no ambiente de desenvolvimento macOS**: não há
-  `docker`, `qemu-x86_64` nem `readelf` neste ambiente. Os binários nativos são
-  validados com `file`, `objdump -h/-d`, `xxd`, um validador ELF escrito em
-  Python e a execução das funções puras/código gerado em harness x86_64; a
-  execução final de um ELF Linux deve ser feita em Linux x86_64.
+- **Sem execução direta de binários nativos em macOS**: não há
+  `docker`, `qemu-x86_64` nem `readelf` neste ambiente. Os binários nativos
+  são validados estruturalmente com `file`, `objdump`, `xxd`, parsers de
+  Mach-O/PE e harnesses de código x86_64. A execução final de binários
+  nativos (Linux ELF, macOS Mach-O ou Windows PE) deve ser feita na
+  plataforma correspondente.
 - **Apenas `extern "C"` e apenas `libc.so.6` no nativo**: não há linkagem de
   bibliotecas arbitrárias (`libm`, `libsqlite3`, etc.) nem `-l`/`-L`. Funções
   de `libm` (ex.: `pow`, `sqrt`) não estão garantidas no ELF nativo.
@@ -264,8 +270,11 @@ parâmetro fixo). Não é necessário `unsafe`.
   flutuantes em registradores; argumentos além disso (na pilha) não são
   suportados. Chamadas variádicas definem `%al` com o número de registradores
   XMM usados; argumentos `f32` variádicos são promovidos a `f64`.
-- **Nativo — layout fixo**: binário vinculado em `0x400000` (não PIE) e
-  `_start` usa a syscall `exit` (60); não há suporte a `argc`/`argv`.
+- **Nativo — layouts de endereço**:
+  - Linux x86_64: vinculado em `0x400000` (não PIE), `_start` → `main` → `exit(60)`.
+  - macOS x86_64: vinculado em `0x100000000` (não PIE), `LC_UNIXTHREAD` define `rip` = `main`.
+  - Windows x86_64: `ImageBase` `0x140000000`, entry point = `main`, subsistema CUI.
+- **Nativo — nenhum suporte a `argc`/`argv`.**
 - **VM — limite e classes de argumentos**: até 6 argumentos por chamada; os
   argumentos devem ser todos inteiros/ponteiros ou todos flutuantes (misturar
   `printf("%d %f", ...)` na mesma chamada é rejeitado). Funções variádicas na
@@ -298,5 +307,6 @@ parâmetro fixo). Não é necessário `unsafe`.
 | 6.5 | Compilação nativa AOT, GC, `build-native` | Entregue na v0.4 |
 | 6.6 | Strings, ponto flutuante, `_print_float` no código nativo | Entregue na v0.5 |
 | 6.7 | FFI C real (VM via `dlopen`/`dlsym`, nativo com ELF64 dinâmico/PLT/GOT) | Entregue na v0.5.3 |
+| 6.8 | Compilação nativa multi-plataforma: ELF64 Linux, Mach-O macOS, PE32+ Windows | Entregue na v0.5.4 |
 
 ---

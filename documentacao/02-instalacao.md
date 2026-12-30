@@ -130,7 +130,28 @@ cd fibonacci-compiler
 cargo build --release
 
 # O binário ficará em fibonacci-compiler/target/release/fib
+
+### Alvos de compilação nativa
+
+O comando `fib build-native` suporta três alvos (`-t`/`--target`):
+
+| Alvo | Formato | Plataforma |
+|------|---------|------------|
+| `x86_64-linux` | ELF64 | Linux x86_64 (padrão) |
+| `x86_64-macos` | Mach-O | macOS x86_64 |
+| `x86_64-windows` | PE32+ | Windows x86_64 |
+
+Exemplos:
+
+```bash
+fib build-native src/main.fib -o programa                          # Linux ELF64 (padrão)
+fib build-native src/main.fib -o programa --target x86_64-macos    # macOS Mach-O
+fib build-native src/main.fib -o programa.exe --target x86_64-windows  # Windows PE32+
 ```
+
+Binários gerados em uma plataforma não são executáveis em outra (por exemplo,
+um ELF Linux não roda em macOS nem Windows). Use `fib run` para executar em
+qualquer plataforma com o Rust instalado.
 
 ## 2.6 Desinstalação
 
