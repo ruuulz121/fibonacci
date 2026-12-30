@@ -806,12 +806,28 @@ impl Numero {
     }
 }
 
+/// Formata um float de forma limpa, removendo ruído de representação binária.
+/// Exemplos: 0.30000000000000004 -> "0.3", 5.140000000000001 -> "5.14"
+fn formatar_float(f: f64) -> String {
+    // Arredonda para 10 casas decimais e remove zeros à direita
+    let arredondado = (f * 1e10).round() / 1e10;
+    let s = format!("{}", arredondado);
+    // Se tem ponto decimal, remove zeros à direita
+    if s.contains('.') {
+        let s = s.trim_end_matches('0');
+        let s = s.trim_end_matches('.');
+        s.to_string()
+    } else {
+        s
+    }
+}
+
 /// Função nativa print/println (built-in ID 0 = print, 1 = println).
 fn print_nativa(args: Vec<Valor>, nova_linha: bool) -> Valor {
     for arg in args {
         match arg {
             Valor::Inteiro(n) => print!("{}", n),
-            Valor::Flutuante(f) => print!("{}", f),
+            Valor::Flutuante(f) => print!("{}", formatar_float(f)),
             Valor::Booleano(b) => print!("{}", b),
             Valor::Caractere(c) => print!("{}", c),
             Valor::Texto(s) => print!("{}", s),
