@@ -25,3 +25,6 @@ fib
 *.swp
 *.swo
 *~
+
+# Arquivo grande com secrets - nao rastrear
+nova-linguagem-de-programa-o.json
