@@ -1,0 +1,19 @@
+# Arquivos temporários
+tempCodeRunnerFile.fib
+*.fib.tmp
+
+# Build / saída
+out/
+build/
+dist/
+*.o
+
+# IDE
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db

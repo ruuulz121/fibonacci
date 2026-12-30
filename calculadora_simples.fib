@@ -27,7 +27,7 @@ fn dividir(a: i64, b: i64): i64 {
 fn mostrar_titulo() {
     println("");
     println("========================================");
-    println("  CALCULADORA - Fibonacci v1");
+    println("  CALCULADORA FIBONACCI v1");
     println("========================================");
 }
 
@@ -36,6 +36,11 @@ fn mostrar_resultado(operacao: string, resultado: i64) {
     print(operacao);
     print(" = ");
     println(resultado);
+}
+
+fn mostrar_erro(mensagem: string) {
+    print("  Erro: ");
+    println(mensagem);
 }
 
 // ==================== MAIN ====================
@@ -61,9 +66,13 @@ fn main(): Unit {
     } else if texto_op == "3" {
         mostrar_resultado("Multiplicacao", multiplicar(n1, n2));
     } else if texto_op == "4" {
-        mostrar_resultado("Divisao", dividir(n1, n2));
+        if n2 == 0 {
+            mostrar_erro("Divisao por zero nao permitida");
+        } else {
+            mostrar_resultado("Divisao", dividir(n1, n2));
+        }
     } else {
-        println("  Operacao invalida");
+        mostrar_erro("Operacao invalida");
     }
 
     println("");
