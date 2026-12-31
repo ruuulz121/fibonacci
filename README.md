@@ -1,6 +1,6 @@
 # fibonacci
 
-Linguagem de programação fibonacci e seu compilador `fib` (versão **0.8.0**), escritos em Rust usando apenas a biblioteca padrão (`std`).
+Linguagem de programação fibonacci e seu compilador `fib` (versão **0.8.1**), escritos em Rust usando apenas a biblioteca padrão (`std`).
 
 ## Recursos
 
@@ -57,6 +57,7 @@ Consulte `documentacao/01-introducao.md` e `fibonacci-compiler/FERRAMENTAS.md` p
 
 ## Changelog resumido
 
+- **v0.8.1** — Gerenciamento de memória real: diagnóstico honesto (valores não vazam — posse/Rc), correção do vazamento dos registros canais/futuros (mark-and-sweep próprio), `runtime.rs` morto removido, 49 testes.
 - **v0.8.0** — Auditoria completa: `try/handle` captura erros de verdade (handler vincula `e`), `break`/`continue` implementados, `?` consertado, corrotinas `async/await` executando, canais CSP com rendezvous real, concatenação de strings, documentação auditada, 45 testes.
 - **v0.7.6** — `try/handle` com captura de erros em runtime implementada, 29 testes passando.
 - **v0.7.5** — Formatação de floats corrigida, 26 testes passando, match totalmente funcional.
@@ -106,7 +107,7 @@ O que ainda é **parcial ou inexistente** (sem anúncio inflado):
 - ⚠️ Sem `dormir()`/sleep nativo; interleaving de corrotinas só em pontos de bloqueio
 - ⚠️ Captura de erros não traversa frames (função chamada dentro de `try` propaga como erro de execução)
 - ⚠️ Closures/upvalues: opcodes registrados mas "não implementado" na VM
-- ⚠️ GC mark-and-sweep existe mas não é acoplado ao ciclo de vida dos valores
+- ⚠️ GC generacional acoplado aos valores não existe — e não é necessário: posse/`Rc` liberam os valores e os registros canais/futuros têm mark-and-sweep próprio (v0.8.1); `gc.rs` é um heap experimental standalone
 - ⚠️ Traits/generics: parser aceita, verificação limitada. JIT: não existe.
 
 ## Limitações conhecidas da v0.8.0

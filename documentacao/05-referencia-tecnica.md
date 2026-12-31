@@ -274,10 +274,15 @@ Léxico (estático). Blocos criam novo escopo. Variáveis capturadas por closure
 
 ### Memória
 
-Os valores são gerenciados por contagem de referências implícita via `Rc` no
-runtime da VM. Há um GC mark-and-sweep em `gc.rs`, mas ele **não está acoplado**
-ao ciclo de vida dos valores nesta versão. Não há desalocação manual em código
-de usuário.
+Os valores são geridos por posse e `Rc` do Rust na VM: strings em
+`Rc<String>`, arrays/structs por valor (`Vec<Valor>`/`HashMap`) — o último dono
+libera cada valor e ciclos de referência são impossíveis, portanto não há
+vazamento de valores sem GC. Os **registros** da VM (canais e futuros) passam
+por limpeza mark-and-sweep própria (`VM::limpar_registros`, gatilho a cada 512
+entradas): marca a partir das raízes (pilha, locais, globais, buffers) e remove
+entradas inalcançáveis. O heap experimental de `gc.rs` (mark-and-sweep
+generacional) **não está acoplado** à VM; o antigo `runtime.rs` (código morto)
+foi removido na v0.8.1. Não há desalocação manual em código de usuário.
 
 ### Concorrência (status real v0.8.0)
 

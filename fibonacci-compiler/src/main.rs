@@ -7,7 +7,6 @@ mod type_checker;
 mod bytecode;
 mod compiler;
 mod vm;
-mod runtime;
 mod ffi;
 mod package_manager;
 mod gc;

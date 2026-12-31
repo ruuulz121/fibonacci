@@ -52,7 +52,7 @@ O projeto segue versionamento semântico simplificado (`MAJOR.MINOR.PATCH`):
 - **MINOR**: novos recursos retrocompatíveis.
 - **PATCH**: correções de bugs retrocompatíveis.
 
-Versão atual: **0.8.0** (pré-lançamento, API instável).
+Versão atual: **0.8.1** (pré-lançamento, API instável).
 
 ## 12.4 Changelog
 
@@ -94,7 +94,32 @@ Versão atual: **0.8.0** (pré-lançamento, API instável).
 - Programas sem `extern "C"` continuam gerando ELF64 estático e autocontido, sem libc.
 - Correções: tamanho de frame nativo baseado no pico de slots, salto relativo de 16 bits na VM, `print`/`println` e atribuições/atribuições compostas em variáveis locais na VM.
 
-### v0.8.0 (atual) — Auditoria completa: tudo que a documentação anuncia, confirmado
+### v0.8.1 (atual) — Gerenciamento de memória real (sem vazamento)
+
+Denúncia: `runtime.rs` dizia "alocação simples sem GC ativo" e programas longos
+vazariam memória. Auditoria e correção:
+
+- **Diagnóstico honesto**: valores (strings/arrays/structs) **já não vazam** —
+  posse + `Rc` do Rust liberam cada valor e ciclos são impossíveis (containers
+  não guardam referências cruzadas). `runtime.rs` era código morto (ninguém o
+  usava) e seu comentário descrevia uma arquitetura inexistente. **Removido.**
+- **Vazamento real encontrado e corrigido**: os registros `canais`/`futuros` da
+  VM nunca eram limpos — laços longos com `canal_novo()`/`async fn` cresciam
+  sem limite. Implementado `VM::limpar_registros()`: mark-and-sweep com raízes
+  na pilha, locais de todos os frames, globais, buffers e valores de futuros;
+  canais saem só vazios e sem espera bloqueada, futuros só concluídos; gatilho
+  amortizado a cada 512 entradas. Corrigida ainda uma ordem crítica: o valor
+  novo é empilhado (raiz de marcação) **antes** da limpeza.
+- **`gc.rs` (heap generacional experimental)**: segue desacoplado da VM, agora
+  documentado como tal no cabeçalho (não é "GC a ser ligado" — a VM não usa
+  heap indexado).
+- **4 testes novos** (`vm::testes_memoria`): registros de 2000 canais e 2000
+  corrotinas ficam limitados; canal vivo e futuro aguardado sobrevivem às
+  limpezas. **Total: 49 testes passando.**
+- Smoke de memória: 5000 iterações com canal + corrotina concluem com ~1.6 MB
+  de RSS.
+
+### v0.8.0 (entregue) — Auditoria completa: tudo que a documentação anuncia, confirmado
 Auditoria recurso por recurso (ver `13-status-funcionalidades.md`): cada construção
 documentada foi testada com programas executáveis. Tudo que estava incompleto foi
 implementado de verdade; o que continua parcial está declarado na tabela de limitações.

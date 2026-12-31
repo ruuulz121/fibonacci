@@ -146,18 +146,43 @@ fn main(): Unit {
 | `async`/`await` em código nativo | Não gerado; erro claro do compilador |
 | `dormir()`/sleep | Inexistente (a antiga guia promocionava; removido da documentação) |
 | `Chan<T>::new()` e blocos `async {}` | **Não existem** — sintaxe antiga removida da guia (v0.8.0) |
-| Garbage collection | GC mark-and-sweep existe (`gc.rs`), mas não é acoplado ao ciclo de vida dos valores na VM |
+| GC generacional acoplado aos valores | Não existe e não é necessário: posse/`Rc` liberam valores e os registros canais/futuros têm mark-and-sweep próprio (ver "Gerenciamento de memória"). `gc.rs` é heap experimental standalone |
 | Traits/generics | Sintaxe aceita pelo parser; verificação limitada |
 | Closures/upvalues | Opcodes `CriarFechamento`/`FecharUpvalue` existem na VM mas retornam "não implementado" |
 | JIT | Inexistente |
 
+## 🧠 Gerenciamento de memória (auditoria v0.8.1)
+
+Estado real, sem mito de "precisa de GC" e sem vazamento silencioso:
+
+- **Valores (strings, arrays, structs): sem vazamento por design.** A VM guarda
+  texto em `Rc<String>` e containers por posse (`Vec<Valor>`, `HashMap<String,
+  Valor>`). O Rust libera cada valor quando o último dono morre; como os
+  containers não guardam referências cruzadas, **ciclos de referência são
+  impossíveis** — o cenário clássico que exige GC tracing não existe aqui.
+- **Registros da VM (`canais`/`futuros`): limpeza mark-and-sweep desde v0.8.1.**
+  Esses mapas cresceriam sem limite em laços longos (`canal_novo()`/`async fn`
+  em loop). A `VM::limpar_registros()` marca a partir das raízes (pilha, locais
+  de todos os frames, globais, buffers, valores de futuros) e remove entradas
+  inalcançáveis — canais só saem vazios e sem espera bloqueada; futuros só saem
+  concluídos. Gatilho amortizado a cada 512 entradas.
+- **`runtime.rs` foi removido na v0.8.1** (era código morto: nenhum módulo o
+  usava, e o comentário "GC tracing será implementado" descrevia uma
+  arquitetura que a VM não segue).
+- **`gc.rs` (heap mark-and-sweep generacional) segue desacoplado da VM** — é um
+  módulo experimental autocontido com testes próprios, documentado como tal.
+- **Verificado por testes** (`vm::testes_memoria`, 4 testes): laços de 2000
+  canais/2000 corrotinas mantêm os registros limitados; canais/futuros vivos
+  atravessam as limpezas sem serem coletados por engano. Programa-peso de
+  smoke: 5000 iterações com canal + corrotina em ~1.6 MB de RSS.
+
 ## 📊 Resumo de testes (v0.8.0)
 
-**Total: 45 testes automatizados, todos passando** (`cargo test --release`)
+**Total: 49 testes automatizados, todos passando** (`cargo test --release`)
 
 | Arquivo | Testes | Cobertura |
 |---------|--------|-----------|
-| unitários (`src/main.rs`) | 6 | lexer, parser, type checker, compiler |
+| unitários (`src/main.rs`) | 10 | gc (3), formatter (2), package_manager (1), **memória da VM (4)** |
 | `ffi_integracao.rs` | 3 | dlopen/dlsym, rand() |
 | `floats_integracao.rs` | 6 | aritmética, promoção, formatação limpa |
 | `arrays_structs_integracao.rs` | 7 | arrays, structs, acesso a campos |

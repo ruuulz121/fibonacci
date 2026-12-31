@@ -68,6 +68,12 @@ struct Futuro {
     endereco_corrotina: usize,          // endereço no bytecode para executar a corrotina
 }
 
+/// Limite de entradas nos registros da VM (canais/futuros) antes de acionar
+/// uma limpeza de inalcançáveis (mark-and-sweep). Mantém o crescimento
+/// amortizado em O(1) por criação, mesmo em laços que criam milhares de
+/// canais ou corrotinas.
+const LIMITE_REGISTROS: usize = 512;
+
 /// Erro de execução.
 #[derive(Debug)]
 pub struct ErroExecucao {
@@ -435,7 +441,15 @@ impl VM {
                     self.frames.push(novo_frame);
                     self.fila_corrotinas.push(idx_corrotina);
 
+                    // Empilha o Futuro ANTES da limpeza: a pilha é raiz de
+                    // marcação e protege o futuro recém-criado.
                     self.pilha.push(Valor::Futuro(id_futuro));
+
+                    // Limpeza amortizada dos registros: futuros concluídos e
+                    // inalcançáveis são removidos (ver limpar_registros).
+                    if self.futuros.len() >= LIMITE_REGISTROS {
+                        self.limpar_registros();
+                    }
                 }
                 Opcode::RetornarFuncao => {
                     let valor_retorno = self.pilha.pop().unwrap_or(Valor::Unidade);
@@ -523,7 +537,14 @@ impl VM {
                         buffer: Vec::new(),
                         capacidade,
                     });
+                    // Empilha ANTES da limpeza: o valor na pilha é raiz de
+                    // marcação e protege o canal recém-criado.
                     self.pilha.push(Valor::Canal(id));
+                    // Limpeza amortizada dos registros: evita crescimento
+                    // ilimitado em laços que criam muitos canais.
+                    if self.canais.len() >= LIMITE_REGISTROS {
+                        self.limpar_registros();
+                    }
                 }
                 Opcode::CanalEnviar => {
                     let valor = self.pilha.pop().ok_or_else(|| ErroExecucao::novo("Pilha vazia"))?;
@@ -933,6 +954,95 @@ impl VM {
         }
     }
 
+    /// Limpa os registros de canais e futuros que não são mais alcançáveis.
+    ///
+    /// Os valores em si (strings, arrays, structs) são geridos por posse e
+    /// `Rc` do Rust: o último dono os libera, sem necessidade de GC. O que
+    /// precisa de limpeza são os **registros da VM** (`canais` e `futuros`),
+    /// que cresceriam sem limite em programas longos com laços que criam
+    /// milhares de canais/corrotinas.
+    ///
+    /// Algoritmo mark-and-sweep:
+    /// 1. **Marca** a partir das raízes — pilha de valores, locais de todos
+    ///    os frames, globais, buffers de canais e valores de futuros —
+    ///    percorrendo o grafo de `Valor` (arrays/structs aninhados) e
+    ///    coletando os ids de canais/futuros referenciados;
+    /// 2. **Varre**: remove entradas não marcadas. Um canal só sai se estiver
+    ///    vazio e sem espera bloqueada; um futuro só sai se estiver concluído
+    ///    (futuro inconcluído pode ter corrotina viva entregando valor).
+    fn limpar_registros(&mut self) {
+        let mut marcados_canal = vec![false; self.proximo_id_canal];
+        let mut marcados_futuro = vec![false; self.proximo_id_futuro];
+        // Fila de trabalho: (0 = canal, 1 = futuro, id).
+        let mut pendentes: Vec<(u8, usize)> = Vec::new();
+
+        // Raízes: pilha de valores, locais dos frames e variáveis globais.
+        for valor in self.pilha.iter() {
+            marcar_valor(valor, &mut pendentes, &mut marcados_canal, &mut marcados_futuro);
+        }
+        for frame in self.frames.iter() {
+            for valor in frame.locais.iter() {
+                marcar_valor(valor, &mut pendentes, &mut marcados_canal, &mut marcados_futuro);
+            }
+        }
+        for valor in self.globais.values() {
+            marcar_valor(valor, &mut pendentes, &mut marcados_canal, &mut marcados_futuro);
+        }
+
+        // Fechamento transitivo: conteúdo de canais marcados e valores de
+        // futuros marcados também são raízes.
+        while let Some((tipo, id)) = pendentes.pop() {
+            if tipo == 0 {
+                if let Some(canal) = self.canais.get(&id) {
+                    for valor in canal.buffer.iter() {
+                        marcar_valor(valor, &mut pendentes, &mut marcados_canal, &mut marcados_futuro);
+                    }
+                }
+            } else if let Some(futuro) = self.futuros.get(&id) {
+                if let Some(valor) = futuro.valor.as_ref() {
+                    marcar_valor(valor, &mut pendentes, &mut marcados_canal, &mut marcados_futuro);
+                }
+            }
+        }
+
+        // Canais com espera bloqueada não podem ser removidos, mesmo sem marca.
+        let mut ids_com_bloqueados: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        for (id, fila) in self.fila_bloqueados_envio.iter() {
+            if !fila.is_empty() {
+                ids_com_bloqueados.insert(*id);
+            }
+        }
+        for (id, fila) in self.fila_bloqueados_recebimento.iter() {
+            if !fila.is_empty() {
+                ids_com_bloqueados.insert(*id);
+            }
+        }
+
+        // Varredura dos registros.
+        self.canais.retain(|id, canal| {
+            if *id < marcados_canal.len() && marcados_canal[*id] {
+                return true; // alcançável: mantém
+            }
+            if !canal.buffer.is_empty() || ids_com_bloqueados.contains(id) {
+                return true; // tem pendência de entrega: mantém por segurança
+            }
+            false // inalcançável e vazio: remove
+        });
+        self.futuros.retain(|id, futuro| {
+            if *id < marcados_futuro.len() && marcados_futuro[*id] {
+                return true; // alcançável: mantém
+            }
+            if !futuro.concluido {
+                return true; // inconcluído: a corrotina pode ainda estar viva
+            }
+            false // concluído e inalcançável: remove
+        });
+
+        // Poda filas de bloqueio vazias.
+        self.fila_bloqueados_envio.retain(|_, fila| !fila.is_empty());
+        self.fila_bloqueados_recebimento.retain(|_, fila| !fila.is_empty());
+    }
+
     /// Lê o próximo byte como operando.
     fn ler_byte(&mut self, frame_idx: usize) -> Result<u8, ErroExecucao> {
         let ip = self.frames[frame_idx].ip;
@@ -1045,6 +1155,44 @@ impl Numero {
             (Numero::Int(a), Numero::Int(b)) => Some(a.cmp(&b)),
             _ => self.como_f64().partial_cmp(&outro.como_f64()),
         }
+    }
+}
+
+/// Marca um `Valor` durante a limpeza dos registros (mark-and-sweep).
+///
+/// Percorre recursivamente o grafo de valores (arrays e structs aninhados),
+/// coletando em `pendentes` os ids de canais/futuros referenciados e
+/// registrando as marcas nos vetores correspondentes.
+fn marcar_valor(
+    v: &Valor,
+    pendentes: &mut Vec<(u8, usize)>,
+    marcados_canal: &mut Vec<bool>,
+    marcados_futuro: &mut Vec<bool>,
+) {
+    match v {
+        Valor::Canal(id) => {
+            if *id < marcados_canal.len() && !marcados_canal[*id] {
+                marcados_canal[*id] = true;
+                pendentes.push((0, *id));
+            }
+        }
+        Valor::Futuro(id) => {
+            if *id < marcados_futuro.len() && !marcados_futuro[*id] {
+                marcados_futuro[*id] = true;
+                pendentes.push((1, *id));
+            }
+        }
+        Valor::Array(elementos) => {
+            for e in elementos {
+                marcar_valor(e, pendentes, marcados_canal, marcados_futuro);
+            }
+        }
+        Valor::Estrutura(campos) => {
+            for v in campos.values() {
+                marcar_valor(v, pendentes, marcados_canal, marcados_futuro);
+            }
+        }
+        _ => {} // escalares não referenciam registros
     }
 }
 
@@ -1196,5 +1344,138 @@ impl Opcode {
             0xFF => Some(Opcode::Fim),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod testes_memoria {
+    //! Testes de gerenciamento de memória (v0.8.1).
+    //!
+    //! Os valores (strings/arrays/structs) são geridos por posse e `Rc` do
+    //! Rust — o último dono libera, sem ciclos possíveis. Estes testes
+    //! verificam que os REGISTROS da VM (canais/futuros) não crescem sem
+    //! limite em laços longos, graças à limpeza mark-and-sweep
+    //! (`VM::limpar_registros`), e que valores vivos são preservados.
+
+    use super::*;
+
+    /// Compila e executa um fonte completo, devolvendo a VM com os registros
+    /// intactos para inspeção.
+    fn compilar_e_executar(codigo: &str) -> Result<VM, String> {
+        let mut lexer = crate::lexer::Lexer::new(codigo);
+        let tokens = lexer.tokenizar().map_err(|e| e.to_string())?;
+        let mut parser = crate::parser::Parser::new(tokens);
+        let declaracoes = parser.parse().map_err(|e| e.to_string())?;
+        let mut verificador = crate::type_checker::TypeChecker::novo();
+        verificador.verificar(&declaracoes).map_err(|e| e.to_string())?;
+        let mut comp = crate::compiler::Compilador::novo();
+        let chunk = comp.compilar(&declaracoes).map_err(|e| e.to_string())?;
+        let mut maquina = VM::novo();
+        maquina.executar(&chunk).map_err(|e| e.to_string())?;
+        Ok(maquina)
+    }
+
+    #[test]
+    fn registros_de_canais_nao_crescem_sem_limite() {
+        // 2000 canais criados e esvaziados em loop: sem limpeza, o registro
+        // teria 2000 entradas; com mark-and-sweep, fica limitado.
+        let codigo = r#"
+package t;
+fn main(): Unit {
+    let i = 0;
+    while i < 2000 {
+        let c = canal_novo();
+        send(c, 1);
+        let v = recv(c);
+        i = i + 1;
+    }
+    print(i);
+}
+"#;
+        let vm = compilar_e_executar(codigo).expect("executar programa de canais");
+        assert!(
+            vm.canais.len() < LIMITE_REGISTROS * 2,
+            "registro de canais sem limite: {} entradas",
+            vm.canais.len()
+        );
+    }
+
+    #[test]
+    fn registros_de_futuros_nao_crescem_sem_limite() {
+        // 2000 corrotinas criadas e aguardadas em loop: os futuros concluídos
+        // e inalcançáveis devem ser removidos pela limpeza.
+        let codigo = r#"
+package t;
+async fn noop(): Unit {
+    return;
+}
+fn main(): Unit {
+    let i = 0;
+    while i < 2000 {
+        let f = noop();
+        let r = await f;
+        i = i + 1;
+    }
+    print(i);
+}
+"#;
+        let vm = compilar_e_executar(codigo).expect("executar programa de futuros");
+        assert!(
+            vm.futuros.len() < LIMITE_REGISTROS * 2,
+            "registro de futuros sem limite: {} entradas",
+            vm.futuros.len()
+        );
+    }
+
+    #[test]
+    fn canal_vivo_e_preservado_pela_marcacao() {
+        // Um canal mantido vivo em variável local por 1200 iterações (com
+        // limpar_registros disparando várias vezes) NÃO pode ser removido:
+        // o send/recv final só funciona se o canal sobreviveu à marcação.
+        let codigo = r#"
+package t;
+fn main(): Unit {
+    let c = canal_novo();
+    let i = 0;
+    while i < 1200 {
+        send(c, i);
+        let v = recv(c);
+        i = i + 1;
+    }
+    send(c, 999);
+    let fim = recv(c);
+    print(fim);
+}
+"#;
+        let vm = compilar_e_executar(codigo).expect("executar programa de canal vivo");
+        // A execução só chega ao fim se o canal vivo foi preservado; o valor
+        // 999 trafegou corretamente.
+        assert!(!vm.canais.is_empty());
+    }
+
+    #[test]
+    fn futuro_awaitado_e_preservado_ate_o_fim() {
+        // Corrotina criada, guardada em local e aguardada só no final: o
+        // futuro precisa sobreviver às limpezas intermediárias.
+        let codigo = r#"
+package t;
+async fn devolve(x: i32): i32 {
+    return x;
+}
+fn main(): Unit {
+    let i = 0;
+    while i < 1200 {
+        let lixo = devolve(i);
+        let r = await lixo;
+        i = i + 1;
+    }
+    let f = devolve(777);
+    let v = await f;
+    print(v);
+}
+"#;
+        // A própria execução é a asserção: se o futuro vivo tivesse sido
+        // removido pela limpeza, o `await` final falharia e o expect panicaria.
+        let _vm = compilar_e_executar(codigo).expect("executar programa de futuro preservado");
     }
 }

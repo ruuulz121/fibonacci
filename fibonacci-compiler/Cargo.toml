@@ -1,6 +1,6 @@
 [package]
 name = "fibonacci"
-version = "0.8.0"
+version = "0.8.1"
 description = "Linguagem fibonacci: compilador fib em Rust, VM, compilação nativa multi-plataforma (ELF64 Linux, Mach-O macOS, PE32+ Windows), FFI C real, built-in ler_linha(): string, laços while/loop, documentação de SemVer e recursos não implementados"
 edition = "2021"
 

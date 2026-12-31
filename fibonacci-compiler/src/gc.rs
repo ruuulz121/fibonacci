@@ -1,6 +1,15 @@
 //! Garbage Collector mark-and-sweep para fibonacci (v0.4).
 //! Implementação autocontida, sem dependências externas.
 //! Suporta gerações (jovem/velho) e write barrier para GC generacional.
+//!
+//! **Status de integração (v0.8.1):** este módulo é um heap experimental
+//! baseado em índices (`Vec<u8>` + referências por índice) e **não está
+//! acoplado à VM**. A VM gerencia a memória dos valores por posse e
+//! `Rc`/`String` do Rust — sem ciclos possíveis, o último dono libera cada
+//! valor — e limpa os registros de canais/futuros com mark-and-sweep próprio
+//! (`VM::limpar_registros` em `vm.rs`). Este heap permanece como referência
+//! documentada e testável para um futuro coletor acoplado; os testes abaixo
+//! exercitam o algoritmo isoladamente.
 
 use std::collections::HashMap;
 
