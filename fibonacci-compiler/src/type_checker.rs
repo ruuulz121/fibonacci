@@ -32,6 +32,8 @@ struct ContextoTipos {
     structs: std::collections::HashMap<String, Vec<(String, Tipo)>>,
     enums: std::collections::HashMap<String, Vec<VariacaoEnum>>,
     traits: std::collections::HashMap<String, Vec<AssinaturaMetodo>>,
+    /// Tabela de impls: tipo -> método -> (nº de argumentos sem `self`, retorno).
+    impls: std::collections::HashMap<String, std::collections::HashMap<String, (usize, Tipo)>>,
 }
 
 impl ContextoTipos {
@@ -68,6 +70,7 @@ impl ContextoTipos {
             structs: std::collections::HashMap::new(),
             enums: std::collections::HashMap::new(),
             traits: std::collections::HashMap::new(),
+            impls: std::collections::HashMap::new(),
         }
     }
 
@@ -173,6 +176,33 @@ impl TypeChecker {
                 }
                 Ok(())
             }
+            Declaracao::Impl { tipo_alvo, para_tipo, metodos } => {
+                // Registra os métodos para verificação de chamadas
+                // `obj.metodo(args)` (o dispatch em runtime usa a tabela
+                // equivalente no chunk, construída pelo compiler).
+                let entrada = self.contexto.impls.entry(tipo_alvo.clone()).or_default();
+                for m in metodos {
+                    // Aridade sem o parâmetro `self`.
+                    let n_args = m.parametros.iter().filter(|(n, _)| n != "self").count();
+                    let retorno = m.retorno.clone()
+                        .unwrap_or(Tipo::Primitivo(TipoPrimitivo::Unidade));
+                    entrada.insert(m.nome.clone(), (n_args, retorno));
+                }
+                // `impl Trait for Tipo`: todos os métodos da trait devem existir.
+                if let Some(trait_nome) = para_tipo {
+                    if let Some(assinaturas) = self.contexto.traits.get(trait_nome) {
+                        for ass in assinaturas {
+                            if !metodos.iter().any(|m| m.nome == ass.nome) {
+                                return Err(ErroTipo::novo(&format!(
+                                    "impl para '{}': método '{}' da trait '{}' não implementado",
+                                    tipo_alvo, ass.nome, trait_nome
+                                )));
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
@@ -219,9 +249,9 @@ impl TypeChecker {
             Declaracao::Impl { .. } | Declaracao::Importacao { .. } | Declaracao::FuncaoExterna { .. } => {
                 // Estruturas já registradas; corpos de impl são verificados aqui
                 match decl {
-                    Declaracao::Impl { metodos, .. } => {
+                    Declaracao::Impl { tipo_alvo, metodos, .. } => {
                         for m in metodos {
-                            self.verificar_funcao_interna(m)?;
+                            self.verificar_metodo_impl(m, tipo_alvo)?;
                         }
                         Ok(())
                     }
@@ -229,6 +259,25 @@ impl TypeChecker {
                 }
             }
         }
+    }
+
+    /// Verifica o corpo de um método de `impl`, tipando `self` como o tipo
+    /// alvo da implementação (ex.: `impl Desenhavel for Quadrado` → `self: Quadrado`).
+    fn verificar_metodo_impl(&mut self, fn_decl: &DeclFuncao, tipo_alvo: &str) -> Result<(), ErroTipo> {
+        self.contexto.escopo_novo();
+        for (nome_param, tipo_param) in &fn_decl.parametros {
+            if nome_param == "self" {
+                self.contexto.definir_variavel(
+                    nome_param,
+                    Tipo::Nomeado(tipo_alvo.to_string()),
+                );
+            } else {
+                self.contexto.definir_variavel(nome_param, tipo_param.clone());
+            }
+        }
+        self.verificar_bloco(&fn_decl.corpo)?;
+        self.contexto.escopo_sair();
+        Ok(())
     }
 
     fn verificar_funcao_interna(&mut self, fn_decl: &DeclFuncao) -> Result<(), ErroTipo> {
@@ -303,6 +352,43 @@ impl TypeChecker {
                     Ok(Tipo::Funcao(parametros.clone(), Box::new(retorno.clone())))
                 } else {
                     Err(ErroTipo::novo(&format!("Variável ou função '{}' não declarada", nome)))
+                }
+            }
+            Expressao::Metodo { objeto, metodo, argumentos } => {
+                // Chamada de método `obj.metodo(args)`: verificada na tabela
+                // de impls (tipo -> método -> aridade/retorno). O dispatch em
+                // runtime usa a mesma chave "Tipo.metodo" no chunk.
+                let t_obj = self.verificar_expressao(objeto)?;
+                for arg in argumentos {
+                    self.verificar_expressao(arg)?;
+                }
+                match t_obj {
+                    Tipo::Nomeado(tipo) => {
+                        let (n_args, retorno) = self
+                            .contexto
+                            .impls
+                            .get(&tipo)
+                            .and_then(|ms| ms.get(metodo.as_str()))
+                            .cloned()
+                            .ok_or_else(|| ErroTipo::novo(&format!(
+                                "Método '{}' não implementado para '{}'",
+                                metodo, tipo
+                            )))?;
+                        if argumentos.len() != n_args {
+                            return Err(ErroTipo::novo(&format!(
+                                "Método '{}.{}': esperado {} argumento(s), recebido {}",
+                                tipo,
+                                metodo,
+                                n_args,
+                                argumentos.len()
+                            )));
+                        }
+                        Ok(retorno)
+                    }
+                    _ => Err(ErroTipo::novo(&format!(
+                        "Chamada de método '.{}' em valor sem tipo nomeado",
+                        metodo
+                    ))),
                 }
             }
             Expressao::Chamada { funcao, argumentos } => {

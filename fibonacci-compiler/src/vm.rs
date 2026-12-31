@@ -24,7 +24,9 @@ pub enum Valor {
     Unidade,
     Funcao(usize), // índice da função na tabela de símbolos
     Array(Vec<Valor>),
-    Estrutura(HashMap<String, Valor>),
+    /// Estrutura com o NOME do tipo (para dispatch de métodos em runtime):
+    /// `Estrutura("Quadrado", { "lado": Inteiro(2) })`.
+    Estrutura(String, HashMap<String, Valor>),
     Canal(usize), // identificador de canal no runtime
     Futuro(usize), // identificador de futuro no runtime
 }
@@ -450,6 +452,57 @@ impl VM {
                     if self.futuros.len() >= LIMITE_REGISTROS {
                         self.limpar_registros();
                     }
+                }
+                Opcode::ChamarMetodo => {
+                    // Chamada de método `obj.metodo(args)`: dispatch em runtime
+                    // pela tabela de impls do chunk ("Tipo.metodo" -> função).
+                    let idx_nome = self.ler_byte(frame_idx)? as usize;
+                    let num_args = self.ler_byte(frame_idx)? as usize;
+
+                    let nome_metodo = match self.chunk.constantes.get(idx_nome) {
+                        Some(ValorConstante::Texto(s)) => s.to_string(),
+                        _ => return Err(ErroExecucao::novo("Nome de método inválido")),
+                    };
+
+                    // Argumentos já estão na pilha (objeto/self primeiro).
+                    let mut args = Vec::with_capacity(num_args);
+                    for _ in 0..num_args {
+                        if let Some(v) = self.pilha.pop() {
+                            args.push(v);
+                        }
+                    }
+                    args.reverse();
+
+                    let self_valor = args.first().cloned().ok_or_else(|| {
+                        ErroExecucao::novo("Chamada de método sem objeto")
+                    })?;
+                    let tipo = match self_valor {
+                        Valor::Estrutura(ref t, _) => t.clone(),
+                        _ => return Err(ErroExecucao::novo(
+                            "Método chamado em valor que não é estrutura",
+                        )),
+                    };
+
+                    let chave = format!("{}.{}", tipo, nome_metodo);
+                    let indice_simbolo = self.chunk.tabelas_impl.get(&chave).copied()
+                        .ok_or_else(|| ErroExecucao::novo(&format!(
+                            "Método '{}' não implementado para '{}'", nome_metodo, tipo
+                        )))?;
+                    let endereco_funcao = self.chunk.enderecos_funcoes.get(indice_simbolo)
+                        .copied()
+                        .ok_or_else(|| ErroExecucao::novo(
+                            "Função do método não encontrada no chunk",
+                        ))?;
+
+                    // Cria o frame do método: `self` fica no slot 0.
+                    let novo_frame = Frame {
+                        ip: endereco_funcao,
+                        locais: args,
+                        handlers_profundidade: self.handlers_erro.len(),
+                        futuro_associado: None,
+                    };
+                    self.frames.push(novo_frame);
+                    self.frame_atual = Some(self.frames.len() - 1);
                 }
                 Opcode::RetornarFuncao => {
                     let valor_retorno = self.pilha.pop().unwrap_or(Valor::Unidade);
@@ -884,7 +937,13 @@ impl VM {
                         };
                         campos.insert(nome, valor);
                     }
-                    self.pilha.push(Valor::Estrutura(campos));
+                    // O nome do tipo foi empilhado primeiro (pelo compilador)
+                    // e fica por último na pilha: registra para dispatch.
+                    let tipo = match self.pilha.pop().ok_or_else(|| ErroExecucao::novo("Pilha vazia"))? {
+                        Valor::Texto(s) => s.to_string(),
+                        _ => return Err(ErroExecucao::novo("Nome do tipo deve ser string")),
+                    };
+                    self.pilha.push(Valor::Estrutura(tipo, campos));
                 }
                 Opcode::AcessoCampo => {
                     let campo = self.ler_byte(frame_idx)? as usize;
@@ -897,7 +956,7 @@ impl VM {
                     };
                     let objeto = self.pilha.pop().ok_or_else(|| ErroExecucao::novo("Pilha vazia"))?;
                     match objeto {
-                        Valor::Estrutura(campos) => {
+                        Valor::Estrutura(_tipo, campos) => {
                             match campos.get(&nome_campo) {
                                 Some(v) => self.pilha.push(v.clone()),
                                 None => return Err(ErroExecucao::novo(&format!("Campo '{}' não encontrado", nome_campo))),
@@ -917,7 +976,7 @@ impl VM {
                     };
                     let mut objeto = self.pilha.pop().ok_or_else(|| ErroExecucao::novo("Pilha vazia"))?;
                     match objeto {
-                        Valor::Estrutura(ref mut campos) => {
+                        Valor::Estrutura(_tipo, ref mut campos) => {
                             campos.insert(nome_campo, valor);
                             self.pilha.push(Valor::Unidade);
                         }
@@ -1187,7 +1246,7 @@ fn marcar_valor(
                 marcar_valor(e, pendentes, marcados_canal, marcados_futuro);
             }
         }
-        Valor::Estrutura(campos) => {
+        Valor::Estrutura(_tipo, campos) => {
             for v in campos.values() {
                 marcar_valor(v, pendentes, marcados_canal, marcados_futuro);
             }
@@ -1249,7 +1308,7 @@ fn print_nativa(args: Vec<Valor>, nova_linha: bool) -> Valor {
             Valor::Nulo => print!("null"),
             Valor::Unidade => print!("()"),
             Valor::Array(_) => print!("array"),
-            Valor::Estrutura(_) => print!("struct"),
+            Valor::Estrutura(tipo, _) => print!("struct {}", tipo),
             Valor::Funcao(_) => print!("funcao"),
             Valor::Canal(_) => print!("canal"),
             Valor::Futuro(_) => print!("futuro"),
@@ -1335,6 +1394,7 @@ impl Opcode {
             0x61 => Some(Opcode::Suspender),
             0x62 => Some(Opcode::Resumir),
             0x64 => Some(Opcode::ChamarAsync),
+            0x65 => Some(Opcode::ChamarMetodo),
             0x70 => Some(Opcode::Tentar),
             0x71 => Some(Opcode::Tratar),
             0x72 => Some(Opcode::PropagarErro),

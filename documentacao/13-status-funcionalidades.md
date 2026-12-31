@@ -178,7 +178,7 @@ Estado real, sem mito de "precisa de GC" e sem vazamento silencioso:
 
 ## 📊 Resumo de testes (v0.8.0)
 
-**Total: 49 testes automatizados, todos passando** (`cargo test --release`)
+**Total: 53 testes automatizados, todos passando** (`cargo test --release`)
 
 | Arquivo | Testes | Cobertura |
 |---------|--------|-----------|
@@ -189,6 +189,7 @@ Estado real, sem mito de "precisa de GC" e sem vazamento silencioso:
 | `match_try_integracao.rs` | 7 | match (4), try/handle básico (3) |
 | `concorrencia_integracao.rs` | 13 | captura real de erros (5), `?` (1), break/continue (3), async/await (2), canais (2) |
 | `strings_integracao.rs` | 3 | concatenação de strings com `+` (nova na v0.8.0) |
+| `traits_integracao.rs` | 4 | traits + impl + `self` + dispatch em runtime (nova na v0.9.0) |
 
 ## 🔧 Compilação nativa
 

@@ -52,7 +52,7 @@ O projeto segue versionamento semântico simplificado (`MAJOR.MINOR.PATCH`):
 - **MINOR**: novos recursos retrocompatíveis.
 - **PATCH**: correções de bugs retrocompatíveis.
 
-Versão atual: **0.8.1** (pré-lançamento, API instável).
+Versão atual: **0.9.0** (pré-lançamento, API instável).
 
 ## 12.4 Changelog
 
@@ -94,7 +94,29 @@ Versão atual: **0.8.1** (pré-lançamento, API instável).
 - Programas sem `extern "C"` continuam gerando ELF64 estático e autocontido, sem libc.
 - Correções: tamanho de frame nativo baseado no pico de slots, salto relativo de 16 bits na VM, `print`/`println` e atribuições/atribuições compostas em variáveis locais na VM.
 
-### v0.8.1 (atual) — Gerenciamento de memória real (sem vazamento)
+### v0.9.0 (atual) — Traits e `impl` funcionais na VM
+
+**Traits/generics: parser aceita, verificação limitada → implementação de verdade.**
+
+- **`trait Nome { ... }`**: declara contrato de métodos, registrado no contexto
+  de tipos e usado na verificação de chamadas.
+- **`impl Trait for Tipo { ... }`**: implementa o contrato; o type checker
+  verifica que todos os métodos da trait existem (erro claro caso faltem) e
+  aridade correta de `impl <Trait> for <Tipo>`.
+- **`impl Tipo { ... }`**: implementação inerente (sem `for`).
+- **`self` como primeiro parâmetro de método** (sem anotação de tipo, estilo
+  Rust); `self.nome` acessa campos da estrutura; `return` dentro do método
+  funciona.
+- **Dispatch em runtime**: opcode `ChamarMetodo` (0x65) consulta a tabela
+  `tabelas_impl` do chunk ("Tipo.metodo" → função) e cria o frame com `self`
+  no slot 0. `self.lado` etc. resolvem via `AcessoCampo`.
+- **Valores de estrutura carregam o nome do tipo** (`Valor::Estrutura(nome,
+  campos)`) para o dispatch funcionar.
+- **Testes**: `tests/traits_integracao.rs` (4 testes: `self`+`for`, múltiplos
+  impls, método dentro de `async`, impl inerente) + exemplo
+  `exemplos/traits.fib` (retângulo/círculo/ponto). **Total: 53 testes.**
+
+### v0.8.1 (entregue) — Gerenciamento de memória real (sem vazamento)
 
 Denúncia: `runtime.rs` dizia "alocação simples sem GC ativo" e programas longos
 vazariam memória. Auditoria e correção:

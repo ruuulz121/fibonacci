@@ -1,0 +1,63 @@
+// traits.fib — Traits e `impl` na linguagem fibonacci.
+//
+// Executar com:  fib run exemplos/traits.fib
+//
+// Suportado na v0.9.0:
+//   - `trait Nome { ... }` declara um contrato de métodos
+//   - `impl Trait for Tipo { ... }` implementa o contrato (dispatch em runtime
+//     pelo opcode `ChamarMetodo`)
+//   - `impl Tipo { ... }` implementação inerente
+//   - `self` no primeiro parâmetro de método; `self.nome` acessa campos
+// Testado em tests/traits_integracao.rs.
+
+package traits;
+
+// Contrato de área
+trait Area {
+    fn calcular_area(self): f64;
+}
+
+struct Retangulo { largura: f64, altura: f64 };
+struct Circulo { raio: f64 };
+
+impl Area for Retangulo {
+    fn calcular_area(self): f64 {
+        return self.largura * self.altura;
+    }
+}
+
+impl Area for Circulo {
+    fn calcular_area(self): f64 {
+        return 3.14 * self.raio * self.raio;
+    }
+}
+
+// Impl inerente (sem `for`)
+struct Ponto { x: i32, y: i32 };
+impl Ponto {
+    fn deslocar(self, dx: i32, dy: i32): i32 {
+        return self.x + dx + self.y + dy;
+    }
+}
+
+fn main(): Unit {
+    print("=== Traits e impl ===\n");
+
+    let r = Retangulo { largura: 4.0, altura: 5.0 };
+    let c = Circulo { raio: 2.0 };
+
+    print("area retangulo: ");
+    print(r.calcular_area());
+    print("\n");
+
+    print("area circulo: ");
+    print(c.calcular_area());
+    print("\n");
+
+    let p = Ponto { x: 1, y: 2 };
+    print("ponto deslocado: ");
+    print(p.deslocar(3, 4));
+    print("\n");
+
+    print("=== fim ===\n");
+}

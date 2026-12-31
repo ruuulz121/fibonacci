@@ -428,9 +428,14 @@ impl Parser {
             if !self.eh(Token::FechaParentes) {
                 loop {
                     let nome_p = self.espera_identificador()?;
-                    self.espera(Token::DoisPontos)?;
-                    let tipo_p = self.parse_tipo()?;
-                    parametros.push((nome_p, tipo_p));
+                    if nome_p == "self" && !self.eh(Token::DoisPontos) {
+                        // `self` sem anotação em assinatura de trait.
+                        parametros.push((nome_p, Tipo::Generico("Self".to_string())));
+                    } else {
+                        self.espera(Token::DoisPontos)?;
+                        let tipo_p = self.parse_tipo()?;
+                        parametros.push((nome_p, tipo_p));
+                    }
                     if self.eh(Token::Virgula) { self.avancar(); } else { break; }
                 }
             }
@@ -445,22 +450,36 @@ impl Parser {
             metodos.push(AssinaturaMetodo { nome: nome_metodo, parametros, retorno });
         }
         self.espera(Token::FechaChave)?;
-        self.espera(Token::PontoEVirgula)?;
+        // `;` final é opcional (aceita `trait X { ... }` e `trait X { ... };`).
+        if self.eh(Token::PontoEVirgula) {
+            self.avancar();
+        }
         Ok(Declaracao::Trait { publico, nome, metodos })
     }
 
     fn parse_impl(&mut self) -> Result<Declaracao, String> {
         self.avancar(); // 'impl'
-        let tipo_alvo = self.espera_identificador()?;
-        let mut para_tipo = None;
-        // 'for' impl é opcional neste esqueleto
+        let primeiro = self.espera_identificador()?;
+        // Duas formas:
+        //   `impl Trait for Tipo { ... }` — implementação de trait
+        //   `impl Tipo { ... }`          — implementação inerente
+        let (tipo_alvo, para_tipo) = if self.eh(Token::Para) {
+            self.avancar(); // 'for'
+            let alvo = self.espera_identificador()?;
+            (alvo, Some(primeiro))
+        } else {
+            (primeiro, None)
+        };
         self.espera(Token::AbreChave)?;
         let mut metodos = Vec::new();
         while !self.eh(Token::FechaChave) {
             metodos.push(self.parse_decl_funcao()?);
         }
         self.espera(Token::FechaChave)?;
-        self.espera(Token::PontoEVirgula)?;
+        // `;` final é opcional (aceita `impl X { ... }` e `impl X { ... };`).
+        if self.eh(Token::PontoEVirgula) {
+            self.avancar();
+        }
         Ok(Declaracao::Impl { tipo_alvo, para_tipo, metodos })
     }
 
@@ -478,9 +497,15 @@ impl Parser {
         if !self.eh(Token::FechaParentes) {
             loop {
                 let nome_p = self.espera_identificador()?;
-                self.espera(Token::DoisPontos)?;
-                let tipo_p = self.parse_tipo()?;
-                parametros.push((nome_p, tipo_p));
+                if nome_p == "self" && !self.eh(Token::DoisPontos) {
+                    // Parâmetro `self` sem anotação (estilo Rust), usado em
+                    // métodos de `impl`/`trait`.
+                    parametros.push((nome_p, Tipo::Generico("Self".to_string())));
+                } else {
+                    self.espera(Token::DoisPontos)?;
+                    let tipo_p = self.parse_tipo()?;
+                    parametros.push((nome_p, tipo_p));
+                }
                 if self.eh(Token::Virgula) { self.avancar(); } else { break; }
             }
         }

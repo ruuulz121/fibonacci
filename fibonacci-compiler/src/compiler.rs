@@ -108,7 +108,34 @@ impl Compilador {
                         eh_async: false,
                     });
                 }
+                Declaracao::Impl { tipo_alvo, metodos, .. } => {
+                    // Métodos de `impl` são registrados como funções com nome
+                    // manglingado "Tipo.metodo" (dispatch via ChamarMetodo).
+                    for m in metodos {
+                        self.tabela_simbolos.push(SimboloFuncao {
+                            nome: format!("{}.{}", tipo_alvo, m.nome),
+                            endereco: 0,
+                            num_parametros: m.parametros.len(),
+                            eh_externa: false,
+                            indice_externo: None,
+                            eh_async: m.assincrono,
+                        });
+                    }
+                }
                 _ => {}
+            }
+        }
+
+        // Tabela de dispatch de métodos: "Tipo.metodo" -> índice na tabela
+        // de símbolos (consultada pelo opcode ChamarMetodo em runtime).
+        for decl in declaracoes {
+            if let Declaracao::Impl { tipo_alvo, metodos, .. } = decl {
+                for m in metodos {
+                    let chave = format!("{}.{}", tipo_alvo, m.nome);
+                    if let Some(pos) = self.tabela_simbolos.iter().position(|s| s.nome == chave) {
+                        self.chunk.tabelas_impl.insert(chave, pos);
+                    }
+                }
             }
         }
 
@@ -220,10 +247,46 @@ impl Compilador {
                 self.emitir_instrucao(Instrucao::ArmazenarGlobal, 0);
                 Ok(())
             }
+            Declaracao::Impl { tipo_alvo, metodos, .. } => {
+                // Cada método de impl é compilado como função de nível
+                // superior com nome manglingado "Tipo.metodo" — o dispatch
+                // em runtime é feito pelo opcode ChamarMetodo.
+                for m in metodos {
+                    let nome_mang = format!("{}.{}", tipo_alvo, m.nome);
+                    self.funcao_atual = Some(nome_mang.clone());
+                    self.contador_locais = 0;
+                    self.variaveis_locais.clear();
+                    self.pilha_lacos.clear();
+
+                    // Parâmetros são locais do frame: `self` no slot 0,
+                    // demais argumentos depois.
+                    for (i, (nome_param, _)) in m.parametros.iter().enumerate() {
+                        self.variaveis_locais.insert(nome_param.clone(), i);
+                    }
+                    self.contador_locais = m.parametros.len();
+
+                    // Marca o início do método na tabela de símbolos.
+                    if let Some(simbolo) = self.tabela_simbolos.iter_mut().find(|s| s.nome == nome_mang) {
+                        simbolo.endereco = self.chunk.codigo.len();
+                    }
+
+                    // Compila o corpo (parâmetros já estão nos locais do frame)
+                    self.compilar_bloco(&m.corpo)?;
+
+                    // Se o corpo não terminar com Retornar, adiciona RetornarFuncao
+                    let ultimo = self.chunk.codigo.last();
+                    if ultimo != Some(&(Opcode::RetornarFuncao as u8)) {
+                        self.emitir_instrucao(Instrucao::RetornarFuncao, 0);
+                    }
+
+                    self.funcao_atual = None;
+                }
+                Ok(())
+            }
             Declaracao::Estrutura { .. } | Declaracao::Enumeracao { .. } |
             Declaracao::TipoAlias { .. } | Declaracao::Trait { .. } |
-            Declaracao::Impl { .. } | Declaracao::Importacao { .. } => {
-                // Estruturas de tipo não geram bytecode neste esqueleto
+            Declaracao::Importacao { .. } => {
+                // Declarações de tipo não geram bytecode (a VM é dinâmica).
                 Ok(())
             }
             Declaracao::FuncaoExterna { .. } => {
@@ -435,6 +498,20 @@ impl Compilador {
                     }
                     _ => self.emitir_instrucao(Instrucao::Pop, 0),
                 }
+                Ok(())
+            }
+            Expressao::Metodo { objeto, metodo, argumentos } => {
+                // Chamada de método `obj.metodo(args)` — dispatch em runtime
+                // pela tabela de impls do chunk ("Tipo.metodo" -> função).
+                // O objeto (`self`) é empilhado como primeiro argumento.
+                self.compilar_expressao(objeto)?;
+                for arg in argumentos {
+                    self.compilar_expressao(arg)?;
+                }
+                let idx_nome = self.chunk.adicionar_constante(ValorConstante::Texto(metodo.clone()));
+                self.emitir_instrucao(Instrucao::ChamarMetodo, 0);
+                self.emitir_byte(idx_nome as u8, 0);
+                self.emitir_byte((argumentos.len() + 1) as u8, 0);
                 Ok(())
             }
             Expressao::Chamada { funcao, argumentos } => {
@@ -750,7 +827,13 @@ impl Compilador {
                 self.emitir_instrucao(Instrucao::PropagarErro, 0);
                 Ok(())
             }
-            Expressao::ConstrucaoEstrutura { campos, .. } => {
+            Expressao::ConstrucaoEstrutura { nome, campos } => {
+                // O nome do tipo vai para a pilha primeiro: a VM o registra
+                // na estrutura (Valor::Estrutura) para o dispatch de métodos
+                // em runtime (ChamarMetodo).
+                let idx_tipo = self.chunk.adicionar_constante(ValorConstante::Texto(nome.clone()));
+                self.emitir_instrucao(Instrucao::CarregarConstante, 0);
+                self.emitir_byte(idx_tipo as u8, 0);
                 for (nome_campo, valor) in campos {
                     // Empurra o nome do campo como constante de string
                     let indice_nome = self.chunk.adicionar_constante(ValorConstante::Texto(nome_campo.clone()));
@@ -956,6 +1039,7 @@ fn instrucao_para_opcode(instrucao: &Instrucao) -> Opcode {
         Instrucao::Suspender => Opcode::Suspender,
         Instrucao::Resumir => Opcode::Resumir,
         Instrucao::ChamarAsync => Opcode::ChamarAsync,
+        Instrucao::ChamarMetodo => Opcode::ChamarMetodo,
         Instrucao::Tentar => Opcode::Tentar,
         Instrucao::Tratar => Opcode::Tratar,
         Instrucao::PropagarErro => Opcode::PropagarErro,

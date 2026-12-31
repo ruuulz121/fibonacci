@@ -5,6 +5,8 @@
 //!   - CriarFuturo / Suspender / Resumir: corrotinas async/await
 //!   - CanalNovo / CanalEnviar / CanalReceber: canais CSP com buffer
 
+use std::collections::HashMap;
+
 use crate::ast::Tipo;
 
 /// Metadados de uma função externa (FFI) registrada no chunk.
@@ -83,6 +85,7 @@ pub enum Instrucao {
     Suspender,              // suspende corrotina atual (await)
     Resumir,                // retoma corrotina suspensa
     ChamarAsync,            // chama função async: cria corrotina + futuro (índice e nº de args)
+    ChamarMetodo,           // chamada de método obj.m(args): dispatch pela tabela de impls
 
     // Tratamento de erros
     Tentar,                 // marca ponto de tratamento de erro
@@ -106,6 +109,9 @@ pub struct Chunk {
     pub enderecos_funcoes: Vec<usize>, // endereço de cada função no bytecode (v0.2)
     /// Tabela de funções externas (FFI) referenciadas por `ChamadaExterna`.
     pub funcoes_externas: Vec<FuncaoExternaInfo>,
+    /// Tabela de dispatch de métodos: chave `"Tipo.metodo"` -> índice na
+    /// tabela de símbolos (usado pelo opcode `ChamarMetodo`).
+    pub tabelas_impl: HashMap<String, usize>,
 }
 
 impl Chunk {
@@ -116,6 +122,7 @@ impl Chunk {
             linhas: Vec::new(),
             enderecos_funcoes: Vec::new(),
             funcoes_externas: Vec::new(),
+            tabelas_impl: HashMap::new(),
         }
     }
 
@@ -195,6 +202,7 @@ pub enum Opcode {
     Suspender         = 0x61,
     Resumir           = 0x62,
     ChamarAsync       = 0x64,
+    ChamarMetodo      = 0x65,
     // Tratamento de erros
     Tentar            = 0x70,
     Tratar            = 0x71,
