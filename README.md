@@ -93,36 +93,40 @@ O projeto segue [Semantic Versioning](https://semver.org/): `MAJOR.MINOR.PATCH`
 | **MINOR** | `0.5.6` → `0.6.0` | Adiciona recurso novo sem quebrar nada (ex: `while`, `ler_linha`) |
 | **PATCH** | `0.5.6` → `0.5.7` | Apenas correção de bugs ou documentação (ex: consertar divisão por zero) |
 
-## Status real dos recursos (v0.8.0)
+## Status real dos recursos (v0.10.1)
 
 Auditoria completa com testes em [`documentacao/13-status-funcionalidades.md`](documentacao/13-status-funcionalidades.md).
-Resumo do que **funciona de verdade** (45 testes automatizados passando):
+Resumo do que **funciona de verdade** (80 testes automatizados passando):
 
 - ✅ Funções, `print`/`println`, `if/else if/else`, `while`, `loop`, **`break`/`continue`**
-- ✅ **`match`** com literais, curinga `_` e identificadores
-- ✅ **Arrays** (`[...]`, `arr[i]`, `array_tamanho`, `array_empurrar`)
-- ✅ **Structs** (`struct`, criação, acesso a campos)
-- ✅ **`try/handle` com captura real de erros** — `handle e => { ... }` vincula a mensagem
-- ✅ **Operador `?`** — propaga `Null` como erro capturável
+- ✅ **`match`** com literais, curinga `_` e identificadores (na VM)
+- ✅ **Arrays** (`[...]`, `arr[i]`, `array_tamanho`, `array_empurrar`) (na VM)
+- ✅ **Structs** (`struct`, criação, acesso a campos) (na VM)
+- ✅ **`try/handle` com captura real de erros** — `handle e => { ... }` vincula a mensagem (na VM)
+- ✅ **Operador `?`** — propaga `Null` como erro capturável (na VM)
 - ✅ **Corrotinas `async/await`** executando na VM (escalonador cooperativo)
-- ✅ **Canais CSP** (`canal_novo`, `send`, `recv`) com rendezvous real
-- ✅ Concatenação de strings (`"Olá, " + nome`), `ler_linha()`, `string_para_inteiro`, `inteiro_para_string`
+- ✅ **Canais CSP** (`canal_novo`, `send`, `recv`) com rendezvous real (na VM)
+- ✅ **Traits/`impl`** funcionais na VM (dispatch via `ChamarMetodo`)
+- ✅ **Módulos multi-arquivo** (`import`, `from ... import`, alias, `pub`, namespace `::`) e **compilação incremental** (cache de AST e de artefatos)
+- ✅ Concatenação de strings (`"Olá, " + nome`) na VM **e no nativo**, `ler_linha()`, `string_para_inteiro`, `inteiro_para_string`
 - ✅ **FFI C real** (`extern "C"`) na VM (dlopen/dlsym) e no compilador nativo
 - ✅ Compilação nativa x86_64: Linux (ELF64), macOS (Mach-O), Windows (PE32+)
+- ✅ **Conformidade VM × nativo verificada por execução real**: os binários nativo **executam** e a suíte compara stdout **e** código de saída com a VM (funções, controle, aritmética, float, strings, módulos)
 
 O que ainda é **parcial ou inexistente** (sem anúncio inflado):
 
-- ⚠️ `try/handle` e `async/await` **não são gerados em código nativo** (erro claro do compilador)
+- ⚠️ **Nativo ainda não gera**: `match`, arrays, structs, `try/handle`, `?`, canais, `async/await`, dispatch de traits, concatenação texto+número (erro claro do compilador em vez de divergir da VM)
 - ⚠️ Sem `dormir()`/sleep nativo; interleaving de corrotinas só em pontos de bloqueio
 - ⚠️ Captura de erros não traversa frames (função chamada dentro de `try` propaga como erro de execução)
 - ⚠️ Closures/upvalues: opcodes registrados mas "não implementado" na VM
-- ⚠️ GC generacional acoplado aos valores não existe — e não é necessário: posse/`Rc` liberam os valores e os registros canais/futuros têm mark-and-sweep próprio (v0.8.1); `gc.rs` é um heap experimental standalone
-- ⚠️ Traits/generics: parser aceita, verificação limitada. JIT: não existe.
+- ⚠️ GC generacional acoplado aos valores não existe — e não é necessário: posse/`Rc` liberam os valores e os registros canais/futuros têm mark-and-sweep próprio; `gc.rs` é um heap experimental standalone
+- ⚠️ Traits/generics: parser e verificação de `impl Trait for Tipo` existem, mas generics não são verificados. JIT: não existe.
 
-## Limitações conhecidas da v0.8.0
+## Limitações conhecidas da v0.10.1
 
-- Desenvolvido e validado em **macOS x86_64**. Os binários nativos para Linux (ELF) e Windows (PE32+) são gerados no cross-compile, mas a execução só foi verificada no alvo Linux via build; teste no destino antes de produção.
+- Desenvolvido e validado em **macOS x86_64** (o binário nativo macOS agora executa e passa na conformidade estrita). Os binários para Linux (ELF) e Windows (PE32+) são gerados no cross-compile, mas a execução só foi verificada por build; teste no destino antes de produção.
 - Binários nativos gerados em uma plataforma não rodam em outra; execute `fib run` para portabilidade ou compile no alvo desejado.
 - VM: sem mistura de argumentos inteiros/ponteiros e flutuantes na mesma chamada FFI variádica.
-- Nativo: sem argumentos na pilha, sem `argc`/`argv`, sem `struct`/`enum`/arrays/globais.
+- Nativo: sem argumentos na pilha, sem `argc`/`argv`, sem `struct`/`enum`/arrays/globais/`match`/`try`/canais/`async`.
 - Canais: sempre síncronos (`canal_novo()` sem capacidade); `recv` tipado como `Unit`.
+- Módulos: `pub const` com valor literal é inlinado; constantes não literais e globais mutáveis entre módulos não são suportadas no nativo.

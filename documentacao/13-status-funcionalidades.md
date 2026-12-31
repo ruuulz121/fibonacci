@@ -2,7 +2,7 @@
 
 Este documento confirma, **com testes automatizados e programas de exemplo
 executados**, o status de implementação das construções da linguagem fibonacci
-na versão **0.10.0**. Nada aqui é especulação: cada item marcado com ✅ foi
+na versão **0.10.1**. Nada aqui é especulação: cada item marcado com ✅ foi
 verificado nesta versão rodando `cargo test --release` (80 testes) ou
 executando os programas de `exemplos/`.
 
@@ -157,12 +157,16 @@ fn main(): Unit {
 
 | Recurso | Status real |
 |---------|-------------|
-| `try/handle` em código nativo | Não gerado; erro claro do compilador |
+| `try/handle`, `?` em código nativo | Não gerados; erro claro do compilador |
 | `async`/`await` em código nativo | Não gerado; erro claro do compilador |
+| `match`, arrays, structs, canais em código nativo | Não gerados; erro claro do compilador |
+| Dispatch de traits (`impl`) em código nativo | Não gerado; declaração aceita, chamada de método falha |
+| Concatenação texto + valor não-texto no nativo | Erro claro (VM converte o lado não-texto) |
 | `dormir()`/sleep | Inexistente (a antiga guia promocionava; removido da documentação) |
 | `Chan<T>::new()` e blocos `async {}` | **Não existem** — sintaxe antiga removida da guia (v0.8.0) |
-| GC mark-and-sweep | Integrado na v0.9.1: `gc_objetos` registra valores complexos para rastreamento; coleta automática a cada N iterações; valores gerenciados por posse/`Rc` do Rust sem ciclos de referência |
-| Traits/generics | Sintaxe aceita pelo parser; verificação limitada |
+| Captura de erros entre frames | Não traversa frames: função chamada dentro de `try` propaga como erro de execução |
+| GC mark-and-sweep | Integrado na v0.9.1: `gc_objetos` registra valores complexos para rastreamento; coleta automática a cada N iterações; valores gerenciados por posse/`Rc` do Rust sem ciclos de referência. `gc.rs` é heap experimental standalone |
+| Traits/generics | Sintaxe aceita pelo parser; `impl Trait for Tipo` verificado, generics não verificados |
 | Closures/upvalues | Opcodes `CriarFechamento`/`FecharUpvalue` existem na VM mas retornam "não implementado" |
 | JIT | Inexistente |
 
@@ -219,7 +223,7 @@ Estado real, sem mito de "precisa de GC" e sem vazamento silencioso:
   atravessam as limpezas sem serem coletados por engano. Programa-peso de
   smoke: 5000 iterações com canal + corrotina em ~1.6 MB de RSS.
 
-## 📊 Resumo de testes (v0.10.0)
+## 📊 Resumo de testes (v0.10.1)
 
 **Total: 80 testes automatizados, todos passando** (`cargo test --release`)
 
@@ -240,12 +244,16 @@ Estado real, sem mito de "precisa de GC" e sem vazamento silencioso:
 ## 🔧 Compilação nativa
 
 - **Linux x86_64** (ELF64): build verificado no CI local; binário dos releases
-- **macOS x86_64** (Mach-O): build gera o objeto; execução não verificada em
-  macOS real nesta versão
+- **macOS x86_64** (Mach-O): **executa de verdade desde a v0.10.1** — a suíte de
+  conformidade executa o binário e compara stdout **e** código de saída com a VM
+  (funções, controle, aritmética, float, strings, módulos). Enlace dinâmico real
+  com libSystem (`write`/`exit`/`malloc`) via stubs PLT e opcodes de bind do dyld.
 - **Windows x86_64** (PE32+): build via cargo-zigbuild; execução não verificada
   em Windows real nesta versão
 - `break`/`continue` também são gerados em nativo (rótulos de laço)
-- `try/handle` e `async/await` **não** são gerados em nativo (erro claro)
+- Formatação de float e concatenação de strings (texto+texto) idênticas à VM
+- `match`, arrays, structs, `try/handle`, `?`, canais, `async/await` e dispatch
+  de traits **não** são gerados em nativo (erro claro do compilador)
 
 ## 📝 Metodologia da auditoria
 
