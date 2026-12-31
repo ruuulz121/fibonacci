@@ -52,7 +52,7 @@ O projeto segue versionamento semântico simplificado (`MAJOR.MINOR.PATCH`):
 - **MINOR**: novos recursos retrocompatíveis.
 - **PATCH**: correções de bugs retrocompatíveis.
 
-Versão atual: **0.7.5** (pré-lançamento, API instável).
+Versão atual: **0.7.6** (pré-lançamento, API instável).
 
 ## 12.4 Changelog
 
@@ -94,7 +94,13 @@ Versão atual: **0.7.5** (pré-lançamento, API instável).
 - Programas sem `extern "C"` continuam gerando ELF64 estático e autocontido, sem libc.
 - Correções: tamanho de frame nativo baseado no pico de slots, salto relativo de 16 bits na VM, `print`/`println` e atribuições/atribuições compostas em variáveis locais na VM.
 
-### v0.7.5 (atual)
+### v0.7.6 (atual)
+- **`try/handle` com captura de erros em runtime**: handlers são registrados na pilha e erros podem ser capturados
+- **29 testes automatizados** passando (6 unitários + 3 FFI + 6 floats + 7 arrays/structs + 7 match/try)
+- **`match` totalmente funcional**: todos os casos de teste passam
+- **Formatação limpa de floats**: `print(0.1 + 0.2)` imprime `0.3`
+
+### v0.7.5 (entregue)
 - **Formatação limpa de floats**: `print(0.1 + 0.2)` agora imprime `0.3` em vez de `0.30000000000000004`
 - **26 testes automatizados** passando (6 unitários + 3 FFI + 6 floats + 7 arrays/structs + 4 match)
 - **`match` totalmente funcional**: todos os casos de teste passam

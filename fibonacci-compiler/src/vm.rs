@@ -85,6 +85,8 @@ pub struct VM {
     frame_atual: Option<usize>,
     // Resolvedor de símbolos C (dlopen/dlsym) para chamadas extern "C".
     ffi: Ffi,
+    // Pilha de handlers de erro (try/handle): (ip_do_handler, ip_apos_tentar)
+    handlers_erro: Vec<(usize, usize)>,
 }
 
 impl VM {
@@ -103,6 +105,7 @@ impl VM {
             fila_bloqueados_recebimento: HashMap::new(),
             frame_atual: None,
             ffi: Ffi::novo(),
+            handlers_erro: Vec::new(),
         }
     }
 
@@ -452,13 +455,32 @@ impl VM {
                 }
                 // ===== ERROS / FFI =====
                 Opcode::Tentar => {
-                    // Marca ponto de tratamento (esqueleto)
+                    // Empilha o IP do handler para captura de erros.
+                    // O IP do handler é lido do bytecode (2 bytes após Tentar).
+                    let ip_atual = self.frames[frame_idx].ip;
+                    let ip_handler_lo = self.ler_byte(frame_idx)? as usize;
+                    let ip_handler_hi = self.ler_byte(frame_idx)? as usize;
+                    let ip_handler = ip_handler_lo | (ip_handler_hi << 8);
+                    self.handlers_erro.push((ip_handler, ip_atual));
                 }
                 Opcode::Tratar => {
-                    // Handler de erro (esqueleto)
+                    // Início de um handler. Remove o handler da pilha (já foi tratado).
+                    if !self.handlers_erro.is_empty() {
+                        self.handlers_erro.pop();
+                    }
                 }
                 Opcode::PropagarErro => {
-                    self.pilha.push(Valor::Nulo);
+                    // Propaga o erro para o handler mais próximo.
+                    // Se não houver handler, retorna erro da execução.
+                    if let Some((handler_ip, _)) = self.handlers_erro.last().copied() {
+                        // Há um handler: pular para ele
+                        self.frames[frame_idx].ip = handler_ip;
+                        // Empilha o valor do erro (Nulo por enquanto)
+                        self.pilha.push(Valor::Nulo);
+                    } else {
+                        // Não há handler: retorna erro
+                        return Err(ErroExecucao::novo("Erro não tratado"));
+                    }
                 }
                 Opcode::ChamadaNativa => {
                     let id = self.ler_byte(frame_idx)? as usize;
