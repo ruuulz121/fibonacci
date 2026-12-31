@@ -512,7 +512,8 @@ fn montar_macho64(codegen: &NativeCodegen, _entrada: &str) -> Result<Vec<u8>, St
         return Err("gerador nativo não finalizado".to_string());
     }
 
-    let texto = codegen.codigo_bytes();
+    let mut texto = codegen.codigo_bytes().to_vec();
+    let mut plt = codegen.plt_bytes().to_vec();
     let rodata = codegen.rodata_bytes();
     let dados = codegen.dados_bytes();
     let bss_size = codegen.tamanho_bss();
@@ -521,110 +522,202 @@ fn montar_macho64(codegen: &NativeCodegen, _entrada: &str) -> Result<Vec<u8>, St
     const BASE: u64 = 0x1000_0000;
 
     let text_len = texto.len();
+    let plt_len = plt.len();
     let cstring_len = rodata.len();
     let data_len = dados.len();
     let bss_len = bss_size as usize;
+    let n_ext = externas.len();
+    let la_ptr_len = n_ext * 8;
 
-    // Offsets dentro dos segmentos.
+    // Offsets dentro de __TEXT: código, stubs de chamadas dinâmicas, strings.
     let off_text = 0usize;
-    let off_cstring = alinhar(text_len, 16);
+    let off_plt = alinhar(text_len, 16);
+    let off_cstring = alinhar(off_plt + plt_len, 16);
     let text_total = off_cstring + cstring_len;
 
+    // Offsets dentro de __DATA: dados, bss e ponteiros de símbolos externos.
     let off_data = 0usize;
     let off_bss = alinhar(data_len, 16);
-    let data_file_size = off_data + data_len;
-    let data_total = off_bss + bss_len;
+    let off_la_ptr = alinhar(off_bss + bss_len, 16);
+    let data_file_size = off_la_ptr + la_ptr_len;
+    let data_total = data_file_size;
 
-    // Seções __TEXT.
+    // Seções __TEXT e __DATA.
     let nsects_text = if cstring_len > 0 { 2 } else { 1 };
-    // Seções __DATA.
     let mut nsects_data = 0;
     if data_len > 0 { nsects_data += 1; }
     if bss_len > 0 { nsects_data += 1; }
+    if n_ext > 0 { nsects_data += 1; }
 
-    // Load commands sizes.
+    // Load commands.
+    let cmd_pagezero_size = 72u32; // LC_SEGMENT_64 sem seções
     let cmd_text_size = 72 + nsects_text as u32 * 80;
     let cmd_data_size = 72 + nsects_data as u32 * 80;
-    let cmd_ut_size = 16 + 4 + 4 + 25 * 8;
-    let cmd_dylinker_size = alinhar(16 + 15, 8) as u32; // "/usr/lib/dyld\0" = 15 bytes
-    let cmd_dylib_size = alinhar(24 + 25, 8) as u32;   // "/usr/lib/libSystem.B.dylib\0" = 25 bytes
-    let cmd_st_size = 24;
-    let ncmds: u32 = 6;
+    let cmd_linkedit_size = 72u32; // LC_SEGMENT_64 sem seções
+    let cmd_main_size = 24u32;     // LC_MAIN
+    let cmd_dylinker_size = alinhar(16 + 15, 8) as u32; // "/usr/lib/dyld\0"
+    let cmd_dylib_size = alinhar(24 + 25, 8) as u32;    // "/usr/lib/libSystem.B.dylib\0"
+    let cmd_st_size = 24u32;       // LC_SYMTAB
+    let cmd_dyst_size = 80u32;     // LC_DYSYMTAB
+    let cmd_dyld_info_size = 48u32; // LC_DYLD_INFO_ONLY
+    let ncmds: u32 = 10;
 
-    let sizeofcmds = cmd_text_size as usize + cmd_data_size as usize
-        + cmd_ut_size + cmd_dylinker_size as usize + cmd_dylib_size as usize + cmd_st_size;
+    let sizeofcmds = cmd_pagezero_size as usize + cmd_text_size as usize
+        + cmd_data_size as usize + cmd_linkedit_size as usize + cmd_main_size as usize
+        + cmd_dylinker_size as usize + cmd_dylib_size as usize + cmd_st_size as usize
+        + cmd_dyst_size as usize + cmd_dyld_info_size as usize;
 
-    // Layout do arquivo.
+    // Layout do arquivo: __TEXT começa no offset 0 (cabeçalho + load commands
+    // fazem parte da primeira página mapeada), como exige o macOS.
     let hdr_size = 32usize;
     let mut cursor = hdr_size + sizeofcmds;
     let fileoff_text = cursor;
     cursor += text_total;
-    let fileoff_data = cursor;
-    cursor += data_file_size; // bss não ocupa espaço no arquivo
+    let fileoff_data = alinhar(cursor, 4096);
+    cursor = fileoff_data + data_file_size;
 
-    // Símbolos (simplificado: apenas indefinidos para externas + main/global).
+    // Endereços virtuais.
+    let virtext = |off: usize| BASE + fileoff_text as u64 + off as u64;
+    let base_data = alinhar(virtext(text_total) as usize, 4096) as u64;
+    let data_vmsize = alinhar(data_total, 4096);
+    let base_linkedit = base_data + data_vmsize as u64;
+    let linkedit_fileoff = alinhar(cursor, 4096);
+
+    // Aplica os fixups de saltos/chamadas e de ponteiros de string.
+    let plt_off_map = codegen.rotulos_plt();
+    for fixup in codegen.codigo_fixups() {
+        match fixup {
+            crate::native_asm::Fixup::Rel32 { pos, alvo } => {
+                let alvo_off = if let Some(off) = codegen.codigo_rotulos().get(alvo) {
+                    *off as i64
+                } else if let Some(off) = plt_off_map.get(alvo) {
+                    (off_plt + *off) as i64
+                } else {
+                    return Err(format!("referência a rótulo não definido: '{}'", alvo));
+                };
+                let rel = alvo_off - (*pos as i64 + 4);
+                if rel < i32::MIN as i64 || rel > i32::MAX as i64 {
+                    return Err(format!("salto relativo fora do alcance para '{}'", alvo));
+                }
+                if *pos + 4 > texto.len() {
+                    return Err("fixup de salto fora do código".to_string());
+                }
+                texto[*pos..*pos + 4].copy_from_slice(&(rel as i32).to_le_bytes());
+            }
+            crate::native_asm::Fixup::StringImm { pos, offset } => {
+                if *pos + 8 > texto.len() {
+                    return Err("fixup de string fora do código".to_string());
+                }
+                let endereco = virtext(off_cstring) + *offset as u64;
+                texto[*pos..*pos + 8].copy_from_slice(&endereco.to_le_bytes());
+            }
+        }
+    }
+
+    // Corrige os stubs `jmp qword ptr [rip + disp32]` para apontarem às
+    // entradas __la_symbol_ptr correspondentes.
+    for (i, _ext) in externas.iter().enumerate() {
+        let stub_va = virtext(off_plt + i * 16);
+        let ptr_va = base_data + off_la_ptr as u64 + (i * 8) as u64;
+        let disp = ptr_va as i64 - (stub_va as i64 + 6);
+        if disp < i32::MIN as i64 || disp > i32::MAX as i64 {
+            return Err("stub Mach-O fora do alcance de disp32".to_string());
+        }
+        plt[i * 16 + 2..i * 16 + 6].copy_from_slice(&(disp as i32).to_le_bytes());
+    }
+
+    // Tabela de símbolos: indefinidos primeiro (índices 0..n_undef), depois
+    // símbolos definidos.
     let mut strtab = vec![0u8];
     let mut syms = Vec::new();
     let mut n_undef: u32 = 0;
     let mut n_global: u32 = 0;
-
-    // Símbolos indefinidos (externas).
-    for ext in externas {
-        let nome_off = adicionar_nome_strtab(&mut strtab, &ext.nome);
+    // Symbols in Mach-O follow the C convention with an underscore prefix
+    // (`_write`, `_exit`). The bind opcodes below use the same names.
+    for ext in externas.iter() {
+        let nome_macho = format!("_{}", ext.nome);
+        let nome_off = adicionar_nome_strtab(&mut strtab, &nome_macho);
         syms.extend_from_slice(&nome_off.to_le_bytes());
         syms.push(0x01); // N_EXT | N_UNDF
         syms.push(0x00); // NO_SECT
         syms.extend_from_slice(&0u16.to_le_bytes());
         syms.extend_from_slice(&0u64.to_le_bytes());
         n_undef += 1;
-        n_global += 1;
     }
-
-    // Símbolos definidos (__text é seção 1).
     let text_sect_idx = 1u8;
+    let mut definir = |nome: &str, off: usize, strtab: &mut Vec<u8>, syms: &mut Vec<u8>| {
+        let nome_off = adicionar_nome_strtab(strtab, nome);
+        syms.extend_from_slice(&nome_off.to_le_bytes());
+        syms.push(0x0E); // N_SECT | N_EXT
+        syms.push(text_sect_idx);
+        syms.extend_from_slice(&0u16.to_le_bytes());
+        syms.extend_from_slice(&virtext(off).to_le_bytes());
+    };
     for nome in codegen.rotinas_auxiliares() {
         if let Some(off) = codegen.codigo_rotulos().get(nome) {
-            let nome_off = adicionar_nome_strtab(&mut strtab, nome);
-            syms.extend_from_slice(&nome_off.to_le_bytes());
-            syms.push(0x0E); // N_SECT | N_EXT
-            syms.push(text_sect_idx);
-            syms.extend_from_slice(&0u16.to_le_bytes());
-            syms.extend_from_slice(&(BASE + off_text as u64 + *off as u64).to_le_bytes());
+            definir(nome, *off, &mut strtab, &mut syms);
             n_global += 1;
         }
     }
     for nome in codegen.funcoes_definidas() {
         if let Some(off) = codegen.codigo_rotulos().get(nome) {
-            let nome_off = adicionar_nome_strtab(&mut strtab, nome);
-            syms.extend_from_slice(&nome_off.to_le_bytes());
-            syms.push(0x0E);
-            syms.push(text_sect_idx);
-            syms.extend_from_slice(&0u16.to_le_bytes());
-            syms.extend_from_slice(&(BASE + off_text as u64 + *off as u64).to_le_bytes());
+            definir(nome, *off, &mut strtab, &mut syms);
             n_global += 1;
         }
     }
     if let Some(off) = codegen.codigo_rotulos().get("main") {
-        let nome_off = adicionar_nome_strtab(&mut strtab, "main");
-        syms.extend_from_slice(&nome_off.to_le_bytes());
-        syms.push(0x0E);
-        syms.push(text_sect_idx);
-        syms.extend_from_slice(&0u16.to_le_bytes());
-        syms.extend_from_slice(&(BASE + off_text as u64 + *off as u64).to_le_bytes());
+        definir("main", *off, &mut strtab, &mut syms);
         n_global += 1;
     }
 
-    let symoff = cursor as u32;
-    cursor += syms.len();
-    let stroff = cursor as u32;
-    cursor += strtab.len();
-    let total = cursor;
+    // Tabela de símbolos indiretos (um índice por slot de __la_symbol_ptr).
+    let mut indirect = Vec::with_capacity(n_ext * 4);
+    for i in 0..n_undef {
+        indirect.extend_from_slice(&i.to_le_bytes());
+    }
+
+    // Opcodes de bind do dyld (vinculação não-lazy a /usr/lib/libSystem.B.dylib,
+    // ordinal 1): para cada símbolo externo, preenche o slot __la_symbol_ptr.
+    fn uleb128(mut v: u64, out: &mut Vec<u8>) {
+        loop {
+            let mut b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 { b |= 0x80; }
+            out.push(b);
+            if v == 0 { break; }
+        }
+    }
+    let mut bind = Vec::new();
+    for (i, ext) in externas.iter().enumerate() {
+        // O dyld espera o nome com underscore, como na convenção C (_write).
+        let nome_macho = format!("_{}", ext.nome);
+        // SET_TYPE_IMM (POINTER = 1) | 0x50
+        bind.push(0x50 | 1);
+        // SET_DYLIB_ORDINAL_IMM (ordinal 1 = libSystem) | 0x10
+        bind.push(0x10 | 1);
+        // SET_SYMBOL_TRAILING_FLAGS_IMM = 0x40: string C seguida de flags.
+        bind.push(0x40);
+        bind.extend_from_slice(nome_macho.as_bytes());
+        bind.push(0); // flags = 0
+        // SET_SEGMENT_AND_OFFSET_ULEB (segmento 2 = __DATA) | 0x70
+        bind.push(0x70 | 2);
+        uleb128((off_la_ptr + i * 8) as u64, &mut bind);
+        // DO_BIND
+        bind.push(0x90);
+    }
+    bind.push(0x00); // BIND_OPCODE_DONE
+
+    let symoff = linkedit_fileoff as u32;
+    let stroff = symoff + syms.len() as u32;
+    let indirectsymoff = stroff + strtab.len() as u32;
+    let dyld_bind_off = indirectsymoff + indirect.len() as u32;
+    let linkedit_size = (dyld_bind_off as usize + bind.len()) - linkedit_fileoff;
 
     // ---------- Cabeçalho ----------
-    let mut saida = Vec::with_capacity(total);
+    let mut saida = Vec::with_capacity(linkedit_fileoff + linkedit_size);
     saida.extend_from_slice(&0xfeedfacfu32.to_le_bytes()); // MH_MAGIC_64
     saida.extend_from_slice(&0x01000007u32.to_le_bytes()); // CPU_TYPE_X86_64
-    saida.extend_from_slice(&0u32.to_le_bytes()); // CPU_SUBTYPE_X86_64_ALL
+    saida.extend_from_slice(&3u32.to_le_bytes()); // CPU_SUBTYPE_X86_64_ALL
     saida.extend_from_slice(&2u32.to_le_bytes()); // MH_EXECUTE
     saida.extend_from_slice(&ncmds.to_le_bytes());
     saida.extend_from_slice(&(sizeofcmds as u32).to_le_bytes());
@@ -632,132 +725,145 @@ fn montar_macho64(codegen: &NativeCodegen, _entrada: &str) -> Result<Vec<u8>, St
     saida.extend_from_slice(&0u32.to_le_bytes()); // reserved
 
     // ---------- Load commands ----------
-    // LC_SEGMENT_64 __TEXT.
+    // __PAGEZERO (obrigatório em executáveis de 64 bits no macOS).
+    {
+        let mut b = Vec::with_capacity(cmd_pagezero_size as usize);
+        b.extend_from_slice(&0x19u32.to_le_bytes()); // LC_SEGMENT_64
+        b.extend_from_slice(&cmd_pagezero_size.to_le_bytes());
+        let mut segname = [0u8; 16]; segname[..10].copy_from_slice(b"__PAGEZERO");
+        b.extend_from_slice(&segname);
+        b.extend_from_slice(&0u64.to_le_bytes());
+        b.extend_from_slice(&BASE.to_le_bytes());
+        b.extend_from_slice(&0u64.to_le_bytes());
+        b.extend_from_slice(&0u64.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(b.len(), cmd_pagezero_size as usize);
+        saida.extend_from_slice(&b);
+    }
+
+    // __TEXT.
     {
         let mut b = Vec::with_capacity(cmd_text_size as usize);
-        b.extend_from_slice(&0x19u32.to_le_bytes()); // LC_SEGMENT_64
+        b.extend_from_slice(&0x19u32.to_le_bytes());
         b.extend_from_slice(&cmd_text_size.to_le_bytes());
-        let mut segname = [0u8; 16];
-        segname[..6].copy_from_slice(b"__TEXT");
+        let mut segname = [0u8; 16]; segname[..6].copy_from_slice(b"__TEXT");
         b.extend_from_slice(&segname);
-        b.extend_from_slice(&BASE.to_le_bytes());       // vmaddr
-        b.extend_from_slice(&(text_total as u64).to_le_bytes()); // vmsize
-        b.extend_from_slice(&(fileoff_text as u64).to_le_bytes()); // fileoff
-        b.extend_from_slice(&(text_total as u64).to_le_bytes()); // filesize
-        b.extend_from_slice(&7u32.to_le_bytes());       // maxprot rwx
-        b.extend_from_slice(&7u32.to_le_bytes());       // initprot rwx
+        b.extend_from_slice(&BASE.to_le_bytes());
+        b.extend_from_slice(&(alinhar(fileoff_text + text_total, 4096) as u64).to_le_bytes());
+        b.extend_from_slice(&0u64.to_le_bytes());
+        b.extend_from_slice(&((fileoff_text + text_total) as u64).to_le_bytes());
+        b.extend_from_slice(&7u32.to_le_bytes());
+        b.extend_from_slice(&5u32.to_le_bytes()); // r-x
         b.extend_from_slice(&(nsects_text as u32).to_le_bytes());
-        b.extend_from_slice(&0u32.to_le_bytes());       // flags
-
-        // Seção __text.
-        let mut sn = [0u8; 16]; sn[..6].copy_from_slice(b"__text");
-        let mut sg = [0u8; 16]; sg[..6].copy_from_slice(b"__TEXT");
-        b.extend_from_slice(&sn);
-        b.extend_from_slice(&sg);
-        b.extend_from_slice(&(BASE + off_text as u64).to_le_bytes());
-        b.extend_from_slice(&(text_len as u64).to_le_bytes());
-        b.extend_from_slice(&(fileoff_text as u32).to_le_bytes()); // offset (u32)
-        b.extend_from_slice(&16u32.to_le_bytes()); // align
-        b.extend_from_slice(&0u32.to_le_bytes()); // reloff (u32)
-        b.extend_from_slice(&0u32.to_le_bytes()); // nreloc
-        b.extend_from_slice(&0x80000000u32.to_le_bytes()); // flags (pure instructions)
-        b.extend_from_slice(&0u32.to_le_bytes());
-        b.extend_from_slice(&0u32.to_le_bytes());
         b.extend_from_slice(&0u32.to_le_bytes());
 
-        // Seção __cstring (se houver).
-        if cstring_len > 0 {
-            let mut sn = [0u8; 16]; sn[..9].copy_from_slice(b"__cstring");
+        let mut sec = |nome: &[u8], addr: u64, size: u64, offset: u32, align: u32, flags: u32| {
+            let mut sn = [0u8; 16]; sn[..nome.len()].copy_from_slice(nome);
             let mut sg = [0u8; 16]; sg[..6].copy_from_slice(b"__TEXT");
             b.extend_from_slice(&sn);
             b.extend_from_slice(&sg);
-            b.extend_from_slice(&(BASE + off_cstring as u64).to_le_bytes());
-            b.extend_from_slice(&(cstring_len as u64).to_le_bytes());
-            b.extend_from_slice(&((fileoff_text + off_cstring) as u32).to_le_bytes()); // offset (u32)
-            b.extend_from_slice(&1u32.to_le_bytes()); // align
-            b.extend_from_slice(&0u32.to_le_bytes()); // reloff (u32)
+            b.extend_from_slice(&addr.to_le_bytes());
+            b.extend_from_slice(&size.to_le_bytes());
+            b.extend_from_slice(&offset.to_le_bytes());
+            b.extend_from_slice(&align.to_le_bytes());
+            b.extend_from_slice(&0u32.to_le_bytes()); // reloff
             b.extend_from_slice(&0u32.to_le_bytes()); // nreloc
-            b.extend_from_slice(&0u32.to_le_bytes()); // flags
-            b.extend_from_slice(&0u32.to_le_bytes());
-            b.extend_from_slice(&0u32.to_le_bytes());
-            b.extend_from_slice(&0u32.to_le_bytes());
+            b.extend_from_slice(&flags.to_le_bytes());
+            b.extend_from_slice(&0u32.to_le_bytes()); // reserved1
+            b.extend_from_slice(&0u32.to_le_bytes()); // reserved2
+            b.extend_from_slice(&0u32.to_le_bytes()); // reserved3
+        };
+        sec(b"__text", virtext(off_text), text_len as u64, fileoff_text as u32, 0, 0x80000400); // S_ATTR_PURE_INSTRUCTIONS|S_ATTR_SOME_INSTRUCTIONS
+        if cstring_len > 0 {
+            sec(b"__cstring", virtext(off_cstring), cstring_len as u64,
+                (fileoff_text + off_cstring) as u32, 1, 0);
         }
         assert_eq!(b.len(), cmd_text_size as usize);
         saida.extend_from_slice(&b);
     }
 
-    // LC_SEGMENT_64 __DATA.
+    // __DATA.
     {
         let mut b = Vec::with_capacity(cmd_data_size as usize);
         b.extend_from_slice(&0x19u32.to_le_bytes());
         b.extend_from_slice(&cmd_data_size.to_le_bytes());
-        let mut segname = [0u8; 16];
-        segname[..6].copy_from_slice(b"__DATA");
+        let mut segname = [0u8; 16]; segname[..6].copy_from_slice(b"__DATA");
         b.extend_from_slice(&segname);
-        b.extend_from_slice(&(BASE + text_total as u64).to_le_bytes()); // vmaddr
-        b.extend_from_slice(&(data_total as u64).to_le_bytes());        // vmsize
-        b.extend_from_slice(&(fileoff_data as u64).to_le_bytes());      // fileoff
-        b.extend_from_slice(&(data_file_size as u64).to_le_bytes());    // filesize (sem bss)
-        b.extend_from_slice(&7u32.to_le_bytes());                       // maxprot rwx
-        b.extend_from_slice(&3u32.to_le_bytes());                       // initprot rw
+        b.extend_from_slice(&base_data.to_le_bytes());
+        b.extend_from_slice(&(data_vmsize as u64).to_le_bytes());
+        b.extend_from_slice(&(fileoff_data as u64).to_le_bytes());
+        b.extend_from_slice(&(data_file_size as u64).to_le_bytes());
+        b.extend_from_slice(&7u32.to_le_bytes());
+        b.extend_from_slice(&3u32.to_le_bytes()); // rw-
         b.extend_from_slice(&(nsects_data as u32).to_le_bytes());
         b.extend_from_slice(&0u32.to_le_bytes());
 
-        if data_len > 0 {
-            let mut sn = [0u8; 16]; sn[..6].copy_from_slice(b"__data");
+        let mut sec = |nome: &[u8], addr: u64, size: u64, offset: u32, flags: u32, reserved1: u32| {
+            let mut sn = [0u8; 16]; sn[..nome.len()].copy_from_slice(nome);
             let mut sg = [0u8; 16]; sg[..6].copy_from_slice(b"__DATA");
             b.extend_from_slice(&sn);
             b.extend_from_slice(&sg);
-            b.extend_from_slice(&(BASE + text_total as u64 + off_data as u64).to_le_bytes());
-            b.extend_from_slice(&(data_len as u64).to_le_bytes());
-            b.extend_from_slice(&((fileoff_data + off_data) as u32).to_le_bytes()); // offset (u32)
-            b.extend_from_slice(&16u32.to_le_bytes()); // align
-            b.extend_from_slice(&0u32.to_le_bytes()); // reloff (u32)
+            b.extend_from_slice(&addr.to_le_bytes());
+            b.extend_from_slice(&size.to_le_bytes());
+            b.extend_from_slice(&offset.to_le_bytes());
+            b.extend_from_slice(&0u32.to_le_bytes()); // align
+            b.extend_from_slice(&0u32.to_le_bytes()); // reloff
             b.extend_from_slice(&0u32.to_le_bytes()); // nreloc
-            b.extend_from_slice(&0u32.to_le_bytes()); // flags
+            b.extend_from_slice(&flags.to_le_bytes());
+            b.extend_from_slice(&reserved1.to_le_bytes());
             b.extend_from_slice(&0u32.to_le_bytes());
             b.extend_from_slice(&0u32.to_le_bytes());
-            b.extend_from_slice(&0u32.to_le_bytes());
+        };
+        if data_len > 0 {
+            sec(b"__data", base_data + off_data as u64, data_len as u64,
+                (fileoff_data + off_data) as u32, 0, 0);
         }
         if bss_len > 0 {
-            let mut sn = [0u8; 16]; sn[..5].copy_from_slice(b"__bss");
-            let mut sg = [0u8; 16]; sg[..6].copy_from_slice(b"__DATA");
-            b.extend_from_slice(&sn);
-            b.extend_from_slice(&sg);
-            b.extend_from_slice(&(BASE + text_total as u64 + off_bss as u64).to_le_bytes());
-            b.extend_from_slice(&(bss_len as u64).to_le_bytes());
-            b.extend_from_slice(&((fileoff_data + off_bss) as u32).to_le_bytes()); // offset (u32)
-            b.extend_from_slice(&16u32.to_le_bytes()); // align
-            b.extend_from_slice(&0u32.to_le_bytes()); // reloff (u32)
-            b.extend_from_slice(&0u32.to_le_bytes()); // nreloc
-            b.extend_from_slice(&0x00000001u32.to_le_bytes()); // S_ZEROFILL
-            b.extend_from_slice(&0u32.to_le_bytes());
-            b.extend_from_slice(&0u32.to_le_bytes());
-            b.extend_from_slice(&0u32.to_le_bytes());
+            sec(b"__bss", base_data + off_bss as u64, bss_len as u64,
+                (fileoff_data + off_bss) as u32, 0x1, 0); // S_ZEROFILL
+        }
+        if n_ext > 0 {
+            // S_NON_LAZY_SYMBOL_POINTERS = 0x6; reserved1 = índice na tabela indireta.
+            sec(b"__la_symbol_ptr", base_data + off_la_ptr as u64, la_ptr_len as u64,
+                (fileoff_data + off_la_ptr) as u32, 0x6, 0);
         }
         assert_eq!(b.len(), cmd_data_size as usize);
         saida.extend_from_slice(&b);
     }
 
-    // LC_UNIXTHREAD (entry point: rip = main).
+    // __LINKEDIT (tabela de símbolos, indireta e opcodes de bind).
+    {
+        let mut b = Vec::with_capacity(cmd_linkedit_size as usize);
+        b.extend_from_slice(&0x19u32.to_le_bytes());
+        b.extend_from_slice(&cmd_linkedit_size.to_le_bytes());
+        let mut segname = [0u8; 16]; segname[..10].copy_from_slice(b"__LINKEDIT");
+        b.extend_from_slice(&segname);
+        b.extend_from_slice(&base_linkedit.to_le_bytes());
+        b.extend_from_slice(&(alinhar(linkedit_size, 4096) as u64).to_le_bytes());
+        b.extend_from_slice(&(linkedit_fileoff as u64).to_le_bytes());
+        b.extend_from_slice(&(linkedit_size as u64).to_le_bytes());
+        b.extend_from_slice(&1u32.to_le_bytes()); // maxprot r--
+        b.extend_from_slice(&1u32.to_le_bytes()); // initprot r--
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(b.len(), cmd_linkedit_size as usize);
+        saida.extend_from_slice(&b);
+    }
+
+    // LC_MAIN: dyld inicializa libSystem e chama main.
     let off_main = codegen.codigo_rotulos().get("main")
         .copied()
         .ok_or_else(|| "rótulo 'main' não encontrado".to_string())?;
-    let rip = BASE + off_text as u64 + off_main as u64;
+    let entryoff = (fileoff_text + off_main) as u64;
     {
-        let cmdsize = cmd_ut_size as u32;
-        let mut b = Vec::with_capacity(cmdsize as usize);
-        b.extend_from_slice(&0x05u32.to_le_bytes()); // LC_UNIXTHREAD
-        b.extend_from_slice(&cmdsize.to_le_bytes());
-        b.extend_from_slice(&7i32.to_le_bytes()); // flavor x86_THREAD_STATE64
-        b.extend_from_slice(&25u32.to_le_bytes()); // count
-        for _ in 0..25 { b.extend_from_slice(&0u64.to_le_bytes()); }
-        // Ajustar rip (posição 16 + 4 + 4 + 16*8 = 152 a partir do início do bloco).
-        let rip_pos = 16 + 16 * 8; // dentro do b, depois de cmd(4)+cmdsize(4)+flavor(4)+count(4)+16 regs*8
-        // rax(0) rbx(8) rcx(16) rdx(24) rdi(32) rsi(40) rbp(48) rsp(56) r8(64) r9(72) r10(80) r11(88) r12(96) r13(104) r14(112) r15(120) rip(128)
-        b[128..136].copy_from_slice(&rip.to_le_bytes());
-        b[136..144].copy_from_slice(&0x202u64.to_le_bytes()); // rflags
-        b[144..152].copy_from_slice(&0x2bu64.to_le_bytes()); // cs
+        let mut b = Vec::with_capacity(cmd_main_size as usize);
+        b.extend_from_slice(&0x8000_0028u32.to_le_bytes()); // LC_MAIN
+        b.extend_from_slice(&cmd_main_size.to_le_bytes());
+        b.extend_from_slice(&entryoff.to_le_bytes());
+        b.extend_from_slice(&0u64.to_le_bytes());
         saida.extend_from_slice(&b);
     }
 
@@ -766,13 +872,11 @@ fn montar_macho64(codegen: &NativeCodegen, _entrada: &str) -> Result<Vec<u8>, St
         let nome = b"/usr/lib/dyld\0";
         let cmdsize = alinhar(12 + nome.len(), 8) as u32;
         let mut b = Vec::with_capacity(cmdsize as usize);
-        b.extend_from_slice(&0x0fu32.to_le_bytes()); // LC_LOAD_DYLINKER
+        b.extend_from_slice(&0x0eu32.to_le_bytes());
         b.extend_from_slice(&cmdsize.to_le_bytes());
-        b.extend_from_slice(&12u32.to_le_bytes()); // name offset
+        b.extend_from_slice(&12u32.to_le_bytes());
         b.extend_from_slice(nome);
-        let pad = cmdsize as usize - 12 - nome.len();
-        b.extend_from_slice(&vec![0u8; pad]);
-        assert_eq!(b.len(), cmdsize as usize);
+        b.resize(cmdsize as usize, 0);
         saida.extend_from_slice(&b);
     }
 
@@ -781,39 +885,82 @@ fn montar_macho64(codegen: &NativeCodegen, _entrada: &str) -> Result<Vec<u8>, St
         let nome = b"/usr/lib/libSystem.B.dylib\0";
         let cmdsize = alinhar(24 + nome.len(), 8) as u32;
         let mut b = Vec::with_capacity(cmdsize as usize);
-        b.extend_from_slice(&0x0cu32.to_le_bytes()); // LC_LOAD_DYLIB
+        b.extend_from_slice(&0x0cu32.to_le_bytes());
         b.extend_from_slice(&cmdsize.to_le_bytes());
-        b.extend_from_slice(&24u32.to_le_bytes()); // name offset
-        b.extend_from_slice(&0u32.to_le_bytes()); // timestamp
-        b.extend_from_slice(&0u32.to_le_bytes()); // current_version
-        b.extend_from_slice(&0u32.to_le_bytes()); // compatibility_version
+        b.extend_from_slice(&24u32.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
         b.extend_from_slice(nome);
-        let pad = cmdsize as usize - 24 - nome.len();
-        b.extend_from_slice(&vec![0u8; pad]);
-        assert_eq!(b.len(), cmdsize as usize);
+        b.resize(cmdsize as usize, 0);
         saida.extend_from_slice(&b);
     }
 
     // LC_SYMTAB.
     {
-        let mut b = Vec::with_capacity(24);
+        let mut b = Vec::with_capacity(cmd_st_size as usize);
         b.extend_from_slice(&0x02u32.to_le_bytes());
-        b.extend_from_slice(&24u32.to_le_bytes());
+        b.extend_from_slice(&cmd_st_size.to_le_bytes());
         b.extend_from_slice(&symoff.to_le_bytes());
-        b.extend_from_slice(&((n_undef + n_global) as u32).to_le_bytes());
+        b.extend_from_slice(&(n_undef + n_global).to_le_bytes());
         b.extend_from_slice(&stroff.to_le_bytes());
         b.extend_from_slice(&(strtab.len() as u32).to_le_bytes());
         saida.extend_from_slice(&b);
     }
 
-    // ---------- Conteúdo ----------
-    saida.extend_from_slice(texto);
-    if cstring_len > 0 {
-        saida.extend_from_slice(rodata);
+    // LC_DYSYMTAB.
+    {
+        let mut b = Vec::with_capacity(cmd_dyst_size as usize);
+        b.extend_from_slice(&0x0bu32.to_le_bytes());
+        b.extend_from_slice(&cmd_dyst_size.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());        // ilocalsym
+        b.extend_from_slice(&0u32.to_le_bytes());        // nlocalsym
+        b.extend_from_slice(&n_undef.to_le_bytes());     // iextdefsym
+        b.extend_from_slice(&n_global.to_le_bytes());    // nextdefsym
+        b.extend_from_slice(&0u32.to_le_bytes());        // iundefsym
+        b.extend_from_slice(&n_undef.to_le_bytes());     // nundefsym
+        for _ in 0..6 { b.extend_from_slice(&0u32.to_le_bytes()); } // toc..extrefsyms
+        b.extend_from_slice(&indirectsymoff.to_le_bytes());
+        b.extend_from_slice(&(n_undef as u32).to_le_bytes()); // nindirectsyms
+        b.extend_from_slice(&0u32.to_le_bytes()); // extreloff
+        b.extend_from_slice(&0u32.to_le_bytes()); // nextrel
+        b.extend_from_slice(&0u32.to_le_bytes()); // locreloff
+        b.extend_from_slice(&0u32.to_le_bytes()); // nlocrel
+        assert_eq!(b.len(), cmd_dyst_size as usize);
+        saida.extend_from_slice(&b);
     }
+
+    // LC_DYLD_INFO_ONLY (opcodes de bind para os símbolos externos).
+    {
+        let mut b = Vec::with_capacity(cmd_dyld_info_size as usize);
+        b.extend_from_slice(&0x8000_0022u32.to_le_bytes());
+        b.extend_from_slice(&cmd_dyld_info_size.to_le_bytes());
+        // rebase_off/rebase_size, bind_off/bind_size, weak_bind_off/weak_bind_size,
+        // lazy_bind_off/lazy_bind_size, export_off/export_size.
+        b.extend_from_slice(&0u32.to_le_bytes()); // rebase_off
+        b.extend_from_slice(&0u32.to_le_bytes()); // rebase_size
+        b.extend_from_slice(&dyld_bind_off.to_le_bytes()); // bind_off
+        b.extend_from_slice(&(bind.len() as u32).to_le_bytes()); // bind_size
+        for _ in 0..6 { b.extend_from_slice(&0u32.to_le_bytes()); } // weak/lazy/export
+        assert_eq!(b.len(), cmd_dyld_info_size as usize);
+        saida.extend_from_slice(&b);
+    }
+
+    // ---------- Conteúdo ----------
+    saida.extend_from_slice(&texto);
+    while saida.len() < fileoff_text + off_plt { saida.push(0); }
+    saida.extend_from_slice(&plt);
+    while saida.len() < fileoff_text + off_cstring { saida.push(0); }
+    if cstring_len > 0 { saida.extend_from_slice(rodata); }
+    while saida.len() < fileoff_data { saida.push(0); }
     saida.extend_from_slice(dados);
+    while saida.len() < fileoff_data + off_la_ptr { saida.push(0); }
+    saida.resize(fileoff_data + data_file_size, 0); // __la_symbol_ptr iniciado em zero
+    while saida.len() < linkedit_fileoff { saida.push(0); }
     saida.extend_from_slice(&syms);
     saida.extend_from_slice(&strtab);
+    saida.extend_from_slice(&indirect);
+    saida.extend_from_slice(&bind);
 
     Ok(saida)
 }

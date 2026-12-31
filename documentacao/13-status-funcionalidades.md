@@ -1,4 +1,4 @@
-# 13. Status das Funcionalidades (auditoria v0.10.0)
+# 13. Status das Funcionalidades (auditoria v0.10.1)
 
 Este documento confirma, **com testes automatizados e programas de exemplo
 executados**, o status de implementação das construções da linguagem fibonacci
@@ -165,6 +165,34 @@ fn main(): Unit {
 | Traits/generics | Sintaxe aceita pelo parser; verificação limitada |
 | Closures/upvalues | Opcodes `CriarFechamento`/`FecharUpvalue` existem na VM mas retornam "não implementado" |
 | JIT | Inexistente |
+
+### Conformidade VM × Nativo verificada por execução real (v0.10.1)
+
+A suíte `tests/conformidade_integracao.rs` agora **executa o binário nativo**
+e compara stdout **e** código de saída com a VM — antes bastava compilar.
+Isso expôs e corrigiu defeitos reais do backend macOS:
+
+- Mach-O inválido (`__PAGEZERO` ausente, `LC_UNIXTHREAD` mal formado,
+  `LC_ID_DYLINKER` no lugar de `LC_LOAD_DYLINKER`, `cpusubtype` errado,
+  `__TEXT` sem o cabeçalho no offset 0) → binários eram mortos pelo kernel.
+- Sem enlace dinâmico: `syscall` direta é bloqueada (SIGSYS) fora de binário
+  assinado; as rotinas de impressão agora chamam `write`/`exit` do libSystem
+  via stubs PLT e opcodes de bind do dyld.
+- Fixups de chamada/string não eram aplicados no Mach-O (deslocamento zero).
+- `SYS_write` no macOS é `4`, não `1`.
+- `_print_float` reimpresso para casar com a formatação limpa da VM
+  (`0.1+0.2` → `0.3`, `2.0` → `2`).
+- Concatenação de strings implementada no nativo (`_str_concat` + `malloc`).
+
+**Limitações conhecidas do nativo (mantidas honestamente):**
+
+- Concatenação texto + valor não-texto (ex `"n=" + 5`) ainda não é gerada no
+  nativo; o compilador reporta erro claro em vez de divergir da VM.
+- Recursos ainda não gerados no nativo: `match`, arrays, structs,
+  `try/handle`, `?`, canais, `async/await`, dispatch de traits.
+- Execução do binário nativo não é possível em sandbox que bloqueie `exec`
+  de Mach-O recém-gerado; nesses ambientes a suíte falha de forma explícita
+  (em vez de passar em falso).
 
 ## 🧠 Gerenciamento de memória (auditoria v0.8.1)
 

@@ -1,24 +1,21 @@
-//! Testes de conformidade Fase 1: VM vs Backend Nativo.
+//! Testes de conformidade: VM vs Backend Nativo.
 //!
 //! Cada teste executa o mesmo programa-fonte:
 //! 1. Na VM (`fib run`)
-//! 2. No backend nativo (`fib build-native` + execução do binário)
-//! e compara stdout, stderr e código de saída.
+//! 2. No backend nativo (`fib build-native` + execução do binário compilado)
+//! e compara **stdout e código de saída** — não basta compilar.
 //!
-//! Objetivo: garantir que VM e nativo sejam a mesma linguagem sob a mesma sintaxe.
-//!
-//! Nota: em ambientes onde não é possível executar binários Mach-O
-//! (ex: sandbox sem permissão de execução), o teste valida apenas que
-//! a compilação nativa produz um binário com cabeçalho válido.
+//! Objetivo: garantir que VM e nativo sejam a mesma linguagem sob a mesma
+//! sintaxe, com comportamento observável idêntico.
 //!
 //! Recursos compartilhados (suportados pelos dois backends):
 //!   - Funções, parâmetros, retorno
-//!   - Variáveis locais e globais
+//!   - Variáveis locais
 //!   - If / else if / else
 //!   - While, loop, break, continue
 //!   - Operadores aritméticos, comparação, lógica
 //!   - Concatenação de strings
-//!   - Chamadas a funções nativas (print, println, inteiro_para_string, etc.)
+//!   - Módulos multi-arquivo (`import`, `from ... import`, constantes `pub`)
 
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
@@ -100,47 +97,48 @@ fn executar_fonte(codigo: &str) -> ConformidadeResultado {
         .output()
         .expect("executar fib build-native");
 
-    let nativo_ok = compile.status.success() && cabecalho_macho_valido(&saida_native);
+    let compilacao_stderr = String::from_utf8_lossy(&compile.stderr).to_string();
 
-    let nativo = if compile.status.success() {
-        // Garante permissão de execução no binário nativo
+    // 3) Executa o binário nativo de verdade e captura stdout/stderr/código.
+    let nativo_exec = if compile.status.success() {
         let _ = std::fs::set_permissions(&saida_native, std::fs::Permissions::from_mode(0o755));
         match Command::new(&saida_native).output() {
-            Ok(out) => out,
-            Err(_) => {
-                // Não foi possível executar (ambiente restrito): reporta compilação bem-sucedida
-                // mas stdout vazio para comparação parcial.
-                std::process::Output {
-                    status: Command::new("true")
-                        .status()
-                        .expect("comando true não encontrado"),
-                    stdout: Vec::new(),
-                    stderr: b"n\xC3\xA3o foi poss\xC3\xADvel executar (ambiente restrito)\n".to_vec(),
-                }
+            Ok(out) => Some(out),
+            Err(e) => {
+                eprintln!("Não foi possível executar o binário nativo: {}", e);
+                None
             }
         }
     } else {
-        // Compilação nativa falha: usa um comando que sempre retorna código 1
-        Command::new("false")
-            .output()
-            .expect("comando false não encontrado")
+        None
     };
 
-    let compilacao_stderr = String::from_utf8_lossy(&compile.stderr).to_string();
+    let (nativo_stdout, nativo_stderr, nativo_code, nativo_executou) = match &nativo_exec {
+        Some(out) => (
+            String::from_utf8_lossy(&out.stdout).to_string(),
+            String::from_utf8_lossy(&out.stderr).to_string(),
+            out.status.code(),
+            true,
+        ),
+        None => (String::new(), String::new(), None, false),
+    };
+    let cabecalho_valido = cabecalho_macho_valido(&saida_native);
+
     let _ = std::fs::remove_file(&arquivo);
     let _ = std::fs::remove_file(&saida_native);
     let _ = std::fs::remove_file(saida_native.with_extension("fibcache"));
 
     ConformidadeResultado {
         vm_ok: vm.status.success(),
-        nativo_ok,
+        nativo_ok: cabecalho_valido,
+        nativo_executou,
         vm_stdout: String::from_utf8_lossy(&vm.stdout).to_string(),
-        nativo_stdout: String::from_utf8_lossy(&nativo.stdout).to_string(),
+        nativo_stdout,
         vm_stderr: String::from_utf8_lossy(&vm.stderr).to_string(),
-        nativo_stderr: String::from_utf8_lossy(&nativo.stderr).to_string(),
+        nativo_stderr,
         compilacao_stderr,
         vm_code: vm.status.code(),
-        nativo_code: nativo.status.code(),
+        nativo_code,
         nativo_compilou: compile.status.success(),
     }
 }
@@ -148,6 +146,7 @@ fn executar_fonte(codigo: &str) -> ConformidadeResultado {
 struct ConformidadeResultado {
     vm_ok: bool,
     nativo_ok: bool,
+    nativo_executou: bool,
     vm_stdout: String,
     nativo_stdout: String,
     vm_stderr: String,
@@ -180,31 +179,35 @@ stderr: {}",
             );
             assert!(
                 r.nativo_ok,
-                "Binário nativo não tem cabeçalho Mach-O válido."
+                "Binário nativo não tem cabeçalho válido."
             );
-            // Se o nativo realmente executou (não foi bloqueado por ambiente),
-            // comparar saídas. Em ambientes de sandbox (ex: OpenCode), o binário
-            // nativo não pode ser executado mesmo com cabeçalho válido, então
-            // apenas validamos que a compilação ocorreu.
-            if r.nativo_stdout.trim().is_empty() && r.vm_stdout.trim().is_empty() {
-                // Ambos vazios: OK (ambiente restrito ou programa não imprime)
-            } else if r.nativo_stdout.trim().is_empty() {
-                // Nativo não produziu output (ambiente restrito): apenas logar
-                eprintln!(
-                    "AVISO: nativo não executou (ambiente restrito). VM stdout: {:?}",
-                    r.vm_stdout
-                );
-            } else {
-                // Ambos produziram output: comparar
-                assert_eq!(
-                    r.vm_stdout.trim(),
-                    r.nativo_stdout.trim(),
-                    "Divergência de stdout entre VM e nativo.\
+            // O binário nativo deve EXECUTAR de verdade: sem isso a
+            // conformidade é cega a divergências de runtime.
+            assert!(
+                r.nativo_executou,
+                "Binário nativo compilou mas não executou.\
+stderr: {}",
+                r.nativo_stderr
+            );
+            // Comparação estrita de stdout e código de saída.
+            assert_eq!(
+                r.vm_stdout,
+                r.nativo_stdout,
+                "Divergência de stdout entre VM e nativo.\
+VM: {:?}\
+Nativo: {:?}\
+VM stderr: {:?}\
+Nativo stderr: {:?}",
+                r.vm_stdout, r.nativo_stdout, r.vm_stderr, r.nativo_stderr
+            );
+            assert_eq!(
+                r.vm_code,
+                r.nativo_code,
+                "Divergência de código de saída entre VM e nativo.\
 VM: {:?}\
 Nativo: {:?}",
-                    r.vm_stdout, r.nativo_stdout
-                );
-            }
+                r.vm_code, r.nativo_code
+            );
         }
     };
 }

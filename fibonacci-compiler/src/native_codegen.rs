@@ -1086,6 +1086,26 @@ impl NativeCodegen {
         let cat_d = self.compilar_expressao(direita)?;
         let resultado;
 
+        // Concatenação de strings (`+` com texto). A VM converte ambos os
+        // lados para texto; no nativo suportamos texto+texto — os demais casos
+        // produzem erro claro em vez de divergir silenciosamente da VM.
+        if matches!(operador, OperadorBinario::Mais)
+            && (cat_e == Categoria::Texto || cat_d == Categoria::Texto)
+        {
+            if cat_e != Categoria::Texto || cat_d != Categoria::Texto {
+                return Err(format!(
+                    "concatenação de texto com valor não-texto ainda não é suportada em código nativo"
+                ));
+            }
+            self.garantir_externo("malloc");
+            // rax = direita; esquerda em [rbp + slot].
+            self.emissor.mov_reg_reg(Reg::Rsi, Reg::Rax);
+            self.emissor.mov_reg_mem(Reg::Rdi, Reg::Rbp, desloc_slot(slot));
+            self.emissor.call_alvo("_str_concat");
+            self.slot_atual = marca;
+            return Ok(Categoria::Texto);
+        }
+
         if cat_e.eh_float() || cat_d.eh_float() {
             if !(cat_e.eh_float() && cat_d.eh_float()) {
                 return Err(format!(
@@ -1253,6 +1273,108 @@ impl NativeCodegen {
         self.rotinas_auxiliares.push(nome.to_string());
     }
 
+    /// Registra um símbolo externo (ex: `malloc`) para gerar stub PLT /
+    /// `__la_symbol_ptr` quando o programa o utiliza.
+    fn garantir_externo(&mut self, nome: &str) {
+        if self.externas_indice.contains_key(nome) {
+            return;
+        }
+        let idx = self.externas.len();
+        self.externas.push(ExternoNativo { nome: nome.to_string() });
+        self.externas_indice.insert(nome.to_string(), idx);
+    }
+
+    /// `_str_concat(rdi=a, rsi=b) -> rax`: concatena duas strings C
+    /// (NUL-terminadas) alocando o resultado com `malloc`. Usado pelo operador
+    /// `+` em texto no código nativo.
+    fn emitir_rotina_str_concat(&mut self) {
+        self.rotulo_auxiliar("_str_concat");
+        self.emissor.push(Reg::Rbp);
+        self.emissor.mov_reg_reg(Reg::Rbp, Reg::Rsp);
+        self.emissor.bytes(&[0x48, 0x83, 0xEC, 0x30]); // sub rsp, 48
+        // Slots: [rbp-8]=a, [rbp-16]=b, [rbp-24]=len_a, [rbp-32]=total, [rbp-40]=buf
+        self.emissor.mov_mem_reg(Reg::Rbp, -8, Reg::Rdi);
+        self.emissor.mov_mem_reg(Reg::Rbp, -16, Reg::Rsi);
+
+        let rot_la = self.emissor.rotulo_unico("sc_la");
+        let rot_la_fim = self.emissor.rotulo_unico("sc_la_fim");
+        let rot_lb = self.emissor.rotulo_unico("sc_lb");
+        let rot_lb_fim = self.emissor.rotulo_unico("sc_lb_fim");
+        let rot_cp = self.emissor.rotulo_unico("sc_cp");
+        let rot_cp_fim = self.emissor.rotulo_unico("sc_cp_fim");
+        let rot_cb = self.emissor.rotulo_unico("sc_cb");
+        let rot_cb_fim = self.emissor.rotulo_unico("sc_cb_fim");
+
+        // len_a: conta bytes até o NUL.
+        self.emissor.mov_reg_mem(Reg::Rdi, Reg::Rbp, -8);
+        self.emissor.xor_reg_reg(Reg::Rcx, Reg::Rcx);
+        self.emissor.rotulo(&rot_la);
+        self.emissor.movzx8_reg_mem(Reg::Rax, Reg::Rdi, 0);
+        self.emissor.test_reg_reg(Reg::Rax, Reg::Rax);
+        self.emissor.jcc_alvo(Cond::E, &rot_la_fim);
+        self.emissor.inc_reg(Reg::Rdi);
+        self.emissor.inc_reg(Reg::Rcx);
+        self.emissor.jmp_alvo(&rot_la);
+        self.emissor.rotulo(&rot_la_fim);
+        self.emissor.mov_mem_reg(Reg::Rbp, -24, Reg::Rcx);
+
+        // len_b.
+        self.emissor.mov_reg_mem(Reg::Rdi, Reg::Rbp, -16);
+        self.emissor.xor_reg_reg(Reg::Rcx, Reg::Rcx);
+        self.emissor.rotulo(&rot_lb);
+        self.emissor.movzx8_reg_mem(Reg::Rax, Reg::Rdi, 0);
+        self.emissor.test_reg_reg(Reg::Rax, Reg::Rax);
+        self.emissor.jcc_alvo(Cond::E, &rot_lb_fim);
+        self.emissor.inc_reg(Reg::Rdi);
+        self.emissor.inc_reg(Reg::Rcx);
+        self.emissor.jmp_alvo(&rot_lb);
+        self.emissor.rotulo(&rot_lb_fim);
+
+        // total = len_a + len_b + 1.
+        self.emissor.mov_reg_mem(Reg::Rdx, Reg::Rbp, -24);
+        self.emissor.add_reg_reg(Reg::Rcx, Reg::Rdx);
+        self.emissor.inc_reg(Reg::Rcx);
+        self.emissor.mov_mem_reg(Reg::Rbp, -32, Reg::Rcx);
+
+        // buf = malloc(total), com pilha alinhada a 16 bytes.
+        self.emissor.mov_reg_reg(Reg::Rdi, Reg::Rcx);
+        self.emissor.and_reg_imm32(Reg::Rsp, -16i32);
+        self.emissor.call_alvo("__plt_malloc");
+        self.emissor.mov_mem_reg(Reg::Rbp, -40, Reg::Rax);
+
+        // Copia `a` para `buf`.
+        self.emissor.mov_reg_mem(Reg::Rdi, Reg::Rbp, -40);
+        self.emissor.mov_reg_mem(Reg::Rsi, Reg::Rbp, -8);
+        self.emissor.rotulo(&rot_cp);
+        self.emissor.movzx8_reg_mem(Reg::Rdx, Reg::Rsi, 0);
+        self.emissor.mov_mem8_reg(Reg::Rdi, 0, Reg::Rdx);
+        self.emissor.test_reg_reg(Reg::Rdx, Reg::Rdx);
+        self.emissor.jcc_alvo(Cond::E, &rot_cp_fim);
+        self.emissor.inc_reg(Reg::Rdi);
+        self.emissor.inc_reg(Reg::Rsi);
+        self.emissor.jmp_alvo(&rot_cp);
+        self.emissor.rotulo(&rot_cp_fim);
+
+        // Anexa `b` em `buf + len_a`.
+        self.emissor.mov_reg_mem(Reg::Rdi, Reg::Rbp, -40);
+        self.emissor.mov_reg_mem(Reg::Rdx, Reg::Rbp, -24);
+        self.emissor.add_reg_reg(Reg::Rdi, Reg::Rdx);
+        self.emissor.mov_reg_mem(Reg::Rsi, Reg::Rbp, -16);
+        self.emissor.rotulo(&rot_cb);
+        self.emissor.movzx8_reg_mem(Reg::Rdx, Reg::Rsi, 0);
+        self.emissor.mov_mem8_reg(Reg::Rdi, 0, Reg::Rdx);
+        self.emissor.test_reg_reg(Reg::Rdx, Reg::Rdx);
+        self.emissor.jcc_alvo(Cond::E, &rot_cb_fim);
+        self.emissor.inc_reg(Reg::Rdi);
+        self.emissor.inc_reg(Reg::Rsi);
+        self.emissor.jmp_alvo(&rot_cb);
+        self.emissor.rotulo(&rot_cb_fim);
+
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::Rbp, -40);
+        self.emissor.leave();
+        self.emissor.ret();
+    }
+
     fn emitir_rotinas_auxiliares(&mut self) {
         self.emitir_rotina_print_int();
         self.emitir_rotina_print_string();
@@ -1260,6 +1382,10 @@ impl NativeCodegen {
         self.emitir_rotina_print_newline();
         self.emitir_rotina_print_bool();
         self.emitir_rotina_print_float();
+        // `_str_concat` só existe se o programa usou concatenação (precisa de malloc).
+        if self.externas_indice.contains_key("malloc") {
+            self.emitir_rotina_str_concat();
+        }
         self.emitir_rotina_sys_write();
         self.emitir_rotina_sys_read();
         self.emitir_rotina_sys_exit();
@@ -1278,6 +1404,10 @@ impl NativeCodegen {
         self.emitir_rotina_print_newline_macos();
         self.emitir_rotina_print_bool_macos();
         self.emitir_rotina_print_float_macos();
+        // `_str_concat` só existe se o programa usou concatenação (precisa de malloc).
+        if self.externas_indice.contains_key("malloc") {
+            self.emitir_rotina_str_concat();
+        }
         self.emitir_rotina_sys_write_macos();
         self.emitir_rotina_sys_exit_macos();
     }
@@ -1322,7 +1452,7 @@ impl NativeCodegen {
 
         self.emissor.mov_reg_reg(Reg::Rdx, Reg::Rcx);
         if self.formato == FormatoObjeto::Macho64 {
-            self.emissor.mov_reg_imm64(Reg::Rax, Self::SYSCALL_BASE_MACOS + 1);
+            self.emissor.mov_reg_imm64(Reg::Rax, Self::SYSCALL_BASE_MACOS + 4); // SYS_write
             self.emissor.mov_reg_reg(Reg::R10, Reg::Rdx);
             self.emissor.mov_reg_imm32(Reg::Rdi, 1);
             self.emissor.mov_reg_reg(Reg::Rsi, Reg::Rsi);
@@ -1349,7 +1479,7 @@ impl NativeCodegen {
         self.emissor.jmp_alvo(&rot_loop);
         self.emissor.rotulo(&rot_fim);
         if self.formato == FormatoObjeto::Macho64 {
-            self.emissor.mov_reg_imm64(Reg::Rax, Self::SYSCALL_BASE_MACOS + 1);
+            self.emissor.mov_reg_imm64(Reg::Rax, Self::SYSCALL_BASE_MACOS + 4); // SYS_write
             self.emissor.mov_reg_reg(Reg::R10, Reg::Rdx);
             self.emissor.mov_reg_imm32(Reg::Rdi, 1);
             self.emissor.mov_reg_reg(Reg::Rsi, Reg::Rsi);
@@ -1369,7 +1499,7 @@ impl NativeCodegen {
         self.emissor.mov_mem8_reg(Reg::Rsp, 0, Reg::Rax);
         self.emissor.mov_reg_reg(Reg::Rsi, Reg::Rsp);
         if self.formato == FormatoObjeto::Macho64 {
-            self.emissor.mov_reg_imm64(Reg::Rax, Self::SYSCALL_BASE_MACOS + 1);
+            self.emissor.mov_reg_imm64(Reg::Rax, Self::SYSCALL_BASE_MACOS + 4); // SYS_write
             self.emissor.mov_reg_reg(Reg::R10, Reg::Rdx);
             self.emissor.mov_reg_imm32(Reg::Rdi, 1);
         } else {
@@ -1389,7 +1519,7 @@ impl NativeCodegen {
         self.emissor.mov_mem8_imm(Reg::Rsp, 0, b'\n');
         self.emissor.mov_reg_reg(Reg::Rsi, Reg::Rsp);
         if self.formato == FormatoObjeto::Macho64 {
-            self.emissor.mov_reg_imm64(Reg::Rax, Self::SYSCALL_BASE_MACOS + 1);
+            self.emissor.mov_reg_imm64(Reg::Rax, Self::SYSCALL_BASE_MACOS + 4); // SYS_write
             self.emissor.mov_reg_reg(Reg::R10, Reg::Rdx);
             self.emissor.mov_reg_imm32(Reg::Rdi, 1);
         } else {
@@ -1421,12 +1551,20 @@ impl NativeCodegen {
     /// SSE2 e syscalls (sem libc). Valores especiais viram nan/inf/-inf.
     fn emitir_rotina_print_float(&mut self) {
         self.rotulo_auxiliar("_print_float");
+        self.emitir_corpo_print_float();
+    }
+
+    /// Corpo compartilhado de `_print_float`: replica a formatação limpa da VM
+    /// (`formatar_float` em vm.rs) — arredonda para 10 casas decimais e remove
+    /// zeros à direita. Ex.: 0.1+0.2 -> "0.3", 2.0 -> "2", -2.5 -> "-2.5".
+    fn emitir_corpo_print_float(&mut self) {
         self.emissor.push(Reg::Rbp);
         self.emissor.mov_reg_reg(Reg::Rbp, Reg::Rsp);
         self.emissor.bytes(&[0x48, 0x83, 0xEC, 0x30]); // sub rsp, 48
-        // Layout: [rbp-8]=abs(x), [rbp-16]=parte inteira, [rbp-24]=fração,
-        // [rbp-38..-33]=buffer de 6 dígitos.
+        // Layout: [rbp-8]=|x|, [rbp-16]=parte inteira, [rbp-24]=fração escalada,
+        // [rbp-43..-34]=10 dígitos da fração (MSB em rbp-43, LSB em rbp-34).
 
+        // NaN / infinito: expoente todo 1.
         self.emissor.movq_reg_xmm(Reg::Rax, 0);
         self.emissor.mov_reg_reg(Reg::Rcx, Reg::Rax);
         self.emissor.shr_reg_imm8(Reg::Rcx, 52);
@@ -1440,10 +1578,13 @@ impl NativeCodegen {
         let rot_sem_sinal = self.emissor.rotulo_unico("flt_sem_sinal");
         let rot_sem_carry = self.emissor.rotulo_unico("flt_sem_carry");
         let rot_frac_loop = self.emissor.rotulo_unico("flt_frac_loop");
+        let rot_trim = self.emissor.rotulo_unico("flt_trim");
+        let rot_trim_fim = self.emissor.rotulo_unico("flt_trim_fim");
+        let rot_fim = self.emissor.rotulo_unico("flt_fim");
 
         self.emissor.jcc_alvo(Cond::Ne, &rot_normal);
 
-        // Valores especiais (expoente todo 1).
+        // Valores especiais: NaN, +inf, -inf (mesma grafia da VM/Rust).
         self.emissor.mov_reg_reg(Reg::Rcx, Reg::Rax);
         self.emissor.shl_reg_imm8(Reg::Rcx, 12);
         self.emissor.test_reg_reg(Reg::Rcx, Reg::Rcx);
@@ -1456,7 +1597,7 @@ impl NativeCodegen {
         self.emitir_string_ptr(Reg::Rax, "inf");
         self.emissor.jmp_alvo(&rot_imprimir_str);
         self.emissor.rotulo(&rot_nan);
-        self.emitir_string_ptr(Reg::Rax, "nan");
+        self.emitir_string_ptr(Reg::Rax, "NaN");
         self.emissor.rotulo(&rot_imprimir_str);
         self.emissor.mov_reg_reg(Reg::Rdi, Reg::Rax);
         self.emissor.call_alvo("_print_string");
@@ -1483,15 +1624,17 @@ impl NativeCodegen {
         self.emissor.cvtsi2sd(1, Reg::Rax);
         self.emissor.subsd(0, 1);
 
-        // Fração arredondada para 6 casas: floor(frac*1e6 + 0.5).
-        self.emissor.mov_reg_imm64(Reg::Rax, 1_000_000.0f64.to_bits());
+        // Fração arredondada para 10 casas: floor(frac*1e10 + 0.5).
+        self.emissor.mov_reg_imm64(Reg::Rax, 1e10f64.to_bits());
         self.emissor.movq_xmm_reg(1, Reg::Rax);
         self.emissor.mulsd(0, 1);
         self.emissor.mov_reg_imm64(Reg::Rax, 0.5f64.to_bits());
         self.emissor.movq_xmm_reg(1, Reg::Rax);
         self.emissor.addsd(0, 1);
         self.emissor.cvttsd2si(Reg::Rcx, 0);
-        self.emissor.cmp_reg_imm32(Reg::Rcx, 1_000_000);
+        // Carry: a fração arredondou para 1.0 -> incrementa a parte inteira.
+        self.emissor.mov_reg_imm64(Reg::R11, 10_000_000_000);
+        self.emissor.cmp_reg_reg(Reg::Rcx, Reg::R11);
         self.emissor.jcc_alvo(Cond::Ne, &rot_sem_carry);
         self.emissor.mov_reg_mem(Reg::Rax, Reg::Rbp, -16);
         self.emissor.inc_reg(Reg::Rax);
@@ -1500,16 +1643,20 @@ impl NativeCodegen {
         self.emissor.rotulo(&rot_sem_carry);
         self.emissor.mov_mem_reg(Reg::Rbp, -24, Reg::Rcx);
 
-        // Imprime parte inteira, ponto e 6 dígitos da fração.
+        // Sem fração: imprime apenas a parte inteira (ex.: 2.0 -> "2").
+        self.emissor.test_reg_reg(Reg::Rcx, Reg::Rcx);
+        self.emissor.jcc_alvo(Cond::E, &rot_fim);
+
         self.emissor.mov_reg_mem(Reg::Rdi, Reg::Rbp, -16);
         self.emissor.call_alvo("_print_int");
         self.emissor.mov_reg_imm32(Reg::Rdi, b'.' as u32);
         self.emissor.call_alvo("_print_char");
 
+        // Constrói os 10 dígitos da fração (LSB primeiro, como _print_int).
         self.emissor.mov_reg_mem(Reg::Rax, Reg::Rbp, -24);
         self.emissor.mov_reg_imm32(Reg::R10, 10);
-        self.emissor.lea(Reg::Rsi, Reg::Rbp, -32);
-        self.emissor.mov_reg_imm32(Reg::Rcx, 6);
+        self.emissor.lea(Reg::Rsi, Reg::Rbp, -33);
+        self.emissor.mov_reg_imm32(Reg::Rcx, 10);
         self.emissor.rotulo(&rot_frac_loop);
         self.emissor.xor_reg_reg(Reg::Rdx, Reg::Rdx);
         self.emissor.div_reg(Reg::R10);
@@ -1518,21 +1665,45 @@ impl NativeCodegen {
         self.emissor.mov_mem8_reg(Reg::Rsi, 0, Reg::Rdx);
         self.emissor.dec_reg(Reg::Rcx);
         self.emissor.jcc_alvo(Cond::Ne, &rot_frac_loop);
+        // rsi aponta para o dígito mais significativo; rcx foi zerado pelo laço.
 
-        if self.formato == FormatoObjeto::Macho64 {
-            self.emissor.mov_reg_imm64(Reg::Rax, Self::SYSCALL_BASE_MACOS + 1);
-            self.emissor.mov_reg_reg(Reg::R10, Reg::Rdx);
-            self.emissor.mov_reg_imm32(Reg::Rdi, 1);
-            self.emissor.mov_reg_reg(Reg::Rsi, Reg::Rsi);
-        } else {
-            self.emissor.mov_reg_imm32(Reg::Rdx, 6);
-            self.emissor.mov_reg_imm32(Reg::Rax, 1);
-            self.emissor.mov_reg_imm32(Reg::Rdi, 1);
-        }
-        self.emissor.syscall();
+        // Remove zeros à direita (mesma regra da VM).
+        self.emissor.mov_reg_imm32(Reg::Rcx, 10);
+        self.emissor.rotulo(&rot_trim);
+        self.emissor.test_reg_reg(Reg::Rcx, Reg::Rcx);
+        self.emissor.jcc_alvo(Cond::E, &rot_trim_fim);
+        self.emissor.dec_reg(Reg::Rcx);
+        self.emissor.cmp_mem8_sib_imm8(Reg::Rsi, Reg::Rcx, b'0');
+        self.emissor.jcc_alvo(Cond::E, &rot_trim);
+        self.emissor.inc_reg(Reg::Rcx);
+        self.emissor.rotulo(&rot_trim_fim);
+        // rcx = dígitos a imprimir, rsi = início do buffer.
+
+        self.emissor.mov_reg_reg(Reg::Rdx, Reg::Rcx);
+        self.emitir_escrever_stdout();
+        self.emissor.leave();
+        self.emissor.ret();
+
+        // Caminho sem fração: só a parte inteira.
+        self.emissor.rotulo(&rot_fim);
+        self.emissor.mov_reg_mem(Reg::Rdi, Reg::Rbp, -16);
+        self.emissor.call_alvo("_print_int");
         self.emissor.leave();
         self.emissor.ret();
     }
+
+    /// Escreve `rsi..rdx` em stdout: syscall Linux ou libSystem no macOS.
+    fn emitir_escrever_stdout(&mut self) {
+        if self.formato == FormatoObjeto::Macho64 {
+            self.emissor.mov_reg_imm32(Reg::Rdi, 1); // fd = stdout
+            self.emissor.call_alvo("__plt_write");
+        } else {
+            self.emissor.mov_reg_imm32(Reg::Rax, 1); // SYS_write
+            self.emissor.mov_reg_imm32(Reg::Rdi, 1); // fd = stdout
+            self.emissor.syscall();
+        }
+    }
+
 
     // --------- Rotinas auxiliares macOS (sintaxe de impressão) ---------
 
@@ -1573,11 +1744,10 @@ impl NativeCodegen {
         self.emissor.rotulo(&rot_sem_sinal);
 
         self.emissor.mov_reg_reg(Reg::Rdx, Reg::Rcx);
-        self.emissor.mov_reg_imm64(Reg::Rax, Self::SYSCALL_BASE_MACOS + 1);
+        // write(1, buf, len) do libSystem (stub PLT), em vez de syscall direta
+        // (o sandbox do macOS mata syscall direta fora de binário assinado).
         self.emissor.mov_reg_imm32(Reg::Rdi, 1);
-        self.emissor.mov_reg_reg(Reg::R10, Reg::Rdx);
-        self.emissor.mov_reg_reg(Reg::Rsi, Reg::Rsi);
-        self.emissor.syscall();
+        self.emissor.call_alvo("__plt_write");
         self.emissor.leave();
         self.emissor.ret();
     }
@@ -1594,11 +1764,9 @@ impl NativeCodegen {
         self.emissor.inc_reg(Reg::Rdx);
         self.emissor.jmp_alvo(&rot_loop);
         self.emissor.rotulo(&rot_fim);
-        self.emissor.mov_reg_imm64(Reg::Rax, Self::SYSCALL_BASE_MACOS + 1);
+        // write(1, buf, len) do libSystem (stub PLT).
         self.emissor.mov_reg_imm32(Reg::Rdi, 1);
-        self.emissor.mov_reg_reg(Reg::R10, Reg::Rdx);
-        self.emissor.mov_reg_reg(Reg::Rsi, Reg::Rsi);
-        self.emissor.syscall();
+        self.emissor.call_alvo("__plt_write");
         self.emissor.ret();
     }
 
@@ -1608,11 +1776,10 @@ impl NativeCodegen {
         self.emissor.bytes(&[0x48, 0x83, 0xEC, 0x10]); // sub rsp, 16
         self.emissor.mov_mem8_reg(Reg::Rsp, 0, Reg::Rax);
         self.emissor.mov_reg_reg(Reg::Rsi, Reg::Rsp);
-        self.emissor.mov_reg_imm64(Reg::Rax, Self::SYSCALL_BASE_MACOS + 1);
+        // write(1, buf, 1) do libSystem (stub PLT).
         self.emissor.mov_reg_imm32(Reg::Rdi, 1);
         self.emissor.mov_reg_imm32(Reg::Rdx, 1);
-        self.emissor.mov_reg_reg(Reg::R10, Reg::Rdx);
-        self.emissor.syscall();
+        self.emissor.call_alvo("__plt_write");
         self.emissor.bytes(&[0x48, 0x83, 0xC4, 0x10]); // add rsp, 16
         self.emissor.ret();
     }
@@ -1622,11 +1789,10 @@ impl NativeCodegen {
         self.emissor.bytes(&[0x48, 0x83, 0xEC, 0x10]); // sub rsp, 16
         self.emissor.mov_mem8_imm(Reg::Rsp, 0, b'\n');
         self.emissor.mov_reg_reg(Reg::Rsi, Reg::Rsp);
-        self.emissor.mov_reg_imm64(Reg::Rax, Self::SYSCALL_BASE_MACOS + 1);
+        // write(1, "\n", 1) do libSystem (stub PLT).
         self.emissor.mov_reg_imm32(Reg::Rdi, 1);
         self.emissor.mov_reg_imm32(Reg::Rdx, 1);
-        self.emissor.mov_reg_reg(Reg::R10, Reg::Rdx);
-        self.emissor.syscall();
+        self.emissor.call_alvo("__plt_write");
         self.emissor.bytes(&[0x48, 0x83, 0xC4, 0x10]); // add rsp, 16
         self.emissor.ret();
     }
@@ -1647,112 +1813,9 @@ impl NativeCodegen {
 
     fn emitir_rotina_print_float_macos(&mut self) {
         self.rotulo_auxiliar("_print_float");
-        self.emissor.push(Reg::Rbp);
-        self.emissor.mov_reg_reg(Reg::Rbp, Reg::Rsp);
-        self.emissor.bytes(&[0x48, 0x83, 0xEC, 0x30]); // sub rsp, 48
-        // Layout: [rbp-8]=abs(x), [rbp-16]=parte inteira, [rbp-24]=fração,
-        // [rbp-38..-33]=buffer de 6 dígitos.
-
-        self.emissor.movq_reg_xmm(Reg::Rax, 0);
-        self.emissor.mov_reg_reg(Reg::Rcx, Reg::Rax);
-        self.emissor.shr_reg_imm8(Reg::Rcx, 52);
-        self.emissor.and_reg_imm32(Reg::Rcx, 0x7FF);
-        self.emissor.cmp_reg_imm32(Reg::Rcx, 0x7FF);
-
-        let rot_normal = self.emissor.rotulo_unico("flt_normal");
-        let rot_nan = self.emissor.rotulo_unico("flt_nan");
-        let rot_inf_pos = self.emissor.rotulo_unico("flt_inf_pos");
-        let rot_imprimir_str = self.emissor.rotulo_unico("flt_imprimir_str");
-        let rot_sem_sinal = self.emissor.rotulo_unico("flt_sem_sinal");
-        let rot_sem_carry = self.emissor.rotulo_unico("flt_sem_carry");
-        let rot_frac_loop = self.emissor.rotulo_unico("flt_frac_loop");
-
-        self.emissor.jcc_alvo(Cond::Ne, &rot_normal);
-
-        // Valores especiais (expoente todo 1).
-        self.emissor.mov_reg_reg(Reg::Rcx, Reg::Rax);
-        self.emissor.shl_reg_imm8(Reg::Rcx, 12);
-        self.emissor.test_reg_reg(Reg::Rcx, Reg::Rcx);
-        self.emissor.jcc_alvo(Cond::Ne, &rot_nan);
-        self.emissor.test_reg_reg(Reg::Rax, Reg::Rax);
-        self.emissor.jcc_alvo(Cond::Ns, &rot_inf_pos);
-        self.emitir_string_ptr(Reg::Rax, "-inf");
-        self.emissor.jmp_alvo(&rot_imprimir_str);
-        self.emissor.rotulo(&rot_inf_pos);
-        self.emitir_string_ptr(Reg::Rax, "inf");
-        self.emissor.jmp_alvo(&rot_imprimir_str);
-        self.emissor.rotulo(&rot_nan);
-        self.emitir_string_ptr(Reg::Rax, "nan");
-        self.emissor.rotulo(&rot_imprimir_str);
-        self.emissor.mov_reg_reg(Reg::Rdi, Reg::Rax);
-        self.emissor.call_alvo("_print_string");
-        self.emissor.leave();
-        self.emissor.ret();
-
-        // Número finito.
-        self.emissor.rotulo(&rot_normal);
-        self.emissor.test_reg_reg(Reg::Rax, Reg::Rax);
-        self.emissor.jcc_alvo(Cond::Ns, &rot_sem_sinal);
-        self.emissor.mov_reg_imm32(Reg::Rdi, b'-' as u32);
-        self.emissor.call_alvo("_print_char");
-        self.emissor.mov_reg_imm64(Reg::Rcx, 0x7FFF_FFFF_FFFF_FFFF);
-        self.emissor.movq_reg_xmm(Reg::Rax, 0);
-        self.emissor.and_reg_reg(Reg::Rax, Reg::Rcx);
-        self.emissor.movq_xmm_reg(0, Reg::Rax);
-        self.emissor.rotulo(&rot_sem_sinal);
-        self.emissor.movsd_mem_xmm(Reg::Rbp, -8, 0);
-
-        // Parte inteira (truncada).
-        self.emissor.cvttsd2si(Reg::Rax, 0);
-        self.emissor.mov_mem_reg(Reg::Rbp, -16, Reg::Rax);
-        self.emissor.movsd_xmm_mem(0, Reg::Rbp, -8);
-        self.emissor.cvtsi2sd(1, Reg::Rax);
-        self.emissor.subsd(0, 1);
-
-        // Fração arredondada para 6 casas: floor(frac*1e6 + 0.5).
-        self.emissor.mov_reg_imm64(Reg::Rax, 1_000_000.0f64.to_bits());
-        self.emissor.movq_xmm_reg(1, Reg::Rax);
-        self.emissor.mulsd(0, 1);
-        self.emissor.mov_reg_imm64(Reg::Rax, 0.5f64.to_bits());
-        self.emissor.movq_xmm_reg(1, Reg::Rax);
-        self.emissor.addsd(0, 1);
-        self.emissor.cvttsd2si(Reg::Rcx, 0);
-        self.emissor.cmp_reg_imm32(Reg::Rcx, 1_000_000);
-        self.emissor.jcc_alvo(Cond::Ne, &rot_sem_carry);
-        self.emissor.mov_reg_mem(Reg::Rax, Reg::Rbp, -16);
-        self.emissor.inc_reg(Reg::Rax);
-        self.emissor.mov_mem_reg(Reg::Rbp, -16, Reg::Rax);
-        self.emissor.xor_reg_reg(Reg::Rcx, Reg::Rcx);
-        self.emissor.rotulo(&rot_sem_carry);
-        self.emissor.mov_mem_reg(Reg::Rbp, -24, Reg::Rcx);
-
-        // Imprime parte inteira, ponto e 6 dígitos da fração.
-        self.emissor.mov_reg_mem(Reg::Rdi, Reg::Rbp, -16);
-        self.emissor.call_alvo("_print_int");
-        self.emissor.mov_reg_imm32(Reg::Rdi, b'.' as u32);
-        self.emissor.call_alvo("_print_char");
-
-        self.emissor.mov_reg_mem(Reg::Rax, Reg::Rbp, -24);
-        self.emissor.mov_reg_imm32(Reg::R10, 10);
-        self.emissor.lea(Reg::Rsi, Reg::Rbp, -32);
-        self.emissor.mov_reg_imm32(Reg::Rcx, 6);
-        self.emissor.rotulo(&rot_frac_loop);
-        self.emissor.xor_reg_reg(Reg::Rdx, Reg::Rdx);
-        self.emissor.div_reg(Reg::R10);
-        self.emissor.add_reg8_imm8(Reg::Rdx, b'0');
-        self.emissor.dec_reg(Reg::Rsi);
-        self.emissor.mov_mem8_reg(Reg::Rsi, 0, Reg::Rdx);
-        self.emissor.dec_reg(Reg::Rcx);
-        self.emissor.jcc_alvo(Cond::Ne, &rot_frac_loop);
-
-        self.emissor.mov_reg_imm64(Reg::Rax, Self::SYSCALL_BASE_MACOS + 1);
-        self.emissor.mov_reg_imm32(Reg::Rdi, 1);
-        self.emissor.mov_reg_reg(Reg::R10, Reg::Rdx);
-        self.emissor.mov_reg_reg(Reg::Rsi, Reg::Rsi);
-        self.emissor.syscall();
-        self.emissor.leave();
-        self.emissor.ret();
+        self.emitir_corpo_print_float();
     }
+
 
     fn emitir_wrapper_syscall(&mut self, nome: &str, numero: u32) {
         self.rotulo_auxiliar(nome);
@@ -1814,19 +1877,15 @@ impl NativeCodegen {
     // --------- Rotinas auxiliares macOS (syscalls do macOS) ---------
 
     /// macOS x86_64 usa números de syscall diferentes do Linux:
-    ///   sys_write = 0x2000001
+    ///   sys_write = 0x2000004
     ///   sys_exit  = 0x2000001
     /// Convenção: rax=número, rdi=arg1, rsi=arg2, rdx=arg3, r10=arg4
     const SYSCALL_BASE_MACOS: u64 = 0x2000_0000;
 
     fn emitir_rotina_sys_write_macos(&mut self) {
         self.rotulo_auxiliar("_sys_write");
-        self.emissor.mov_reg_imm64(Reg::Rax, Self::SYSCALL_BASE_MACOS + 1);
-        self.emissor.mov_reg_imm32(Reg::Rdi, 1); // stdout
-        self.emissor.mov_reg_reg(Reg::Rsi, Reg::Rdi); // placeholder, ajustado pelo chamador
-        self.emissor.mov_reg_imm32(Reg::Rdx, 0);
-        self.emissor.mov_reg_reg(Reg::R10, Reg::Rdx);
-        self.emissor.syscall();
+        // Wrapper para write(fd, buf, len) do libSystem (stub PLT).
+        self.emissor.call_alvo("__plt_write");
         self.emissor.ret();
     }
 
@@ -1843,9 +1902,8 @@ impl NativeCodegen {
 
     fn emitir_rotina_sys_exit_macos(&mut self) {
         self.rotulo_auxiliar("_sys_exit");
-        self.emissor.mov_reg_imm64(Reg::Rax, Self::SYSCALL_BASE_MACOS + 1);
-        self.emissor.mov_reg_reg(Reg::Rdi, Reg::Rdi);
-        self.emissor.syscall();
+        // Wrapper para exit(rdi) do libSystem (stub PLT).
+        self.emissor.call_alvo("__plt_exit");
         self.emissor.ret();
     }
 

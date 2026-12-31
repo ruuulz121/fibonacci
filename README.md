@@ -1,6 +1,6 @@
 # fibonacci
 
-Linguagem de programação fibonacci e seu compilador `fib` (versão **0.10.0**), escritos em Rust usando apenas a biblioteca padrão (`std`).
+Linguagem de programação fibonacci e seu compilador `fib` (versão **0.10.1**), escritos em Rust usando apenas a biblioteca padrão (`std`).
 
 ## Recursos
 
@@ -62,6 +62,7 @@ Consulte `documentacao/01-introducao.md` e `fibonacci-compiler/FERRAMENTAS.md` p
 
 ## Changelog resumido
 
+- **v0.10.1** — Conformidade VM/nativo verificada por execução real: Mach-O macOS executável (enlace dinâmico libSystem, `LC_MAIN`, fixups), float e concatenação de strings idênticos à VM, suíte de conformidade estrita, 80 testes.
 - **v0.10.0** — Módulos multi-arquivo de verdade (`import`, `from ... import`, alias, `pub`, namespace `::`, mangling, ciclos) e compilação incremental (cache de AST e de artefatos), 80 testes.
 - **v0.9.1** — Gerenciamento de memória integrado: `gc_objetos` para rastreamento, coleta mark-and-sweep automática, 57 testes.
 - **v0.9.0** — Traits e `impl` funcionais na VM (`trait`/`impl for`, `self`, dispatch via `ChamarMetodo`, 53 testes).

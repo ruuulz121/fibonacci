@@ -305,14 +305,18 @@ fn main(): Unit {
         assert_eq!(&dados[0..4], &[0xcf, 0xfa, 0xed, 0xfe], "cabeçalho Mach-O inválido");
     }
     let _ = fs::set_permissions(&saida, std::os::unix::fs::PermissionsExt::from_mode(0o755));
-    if let Ok(exec) = Command::new(&saida).output() {
-        if !exec.stdout.is_empty() {
-            assert_eq!(
-                String::from_utf8_lossy(&exec.stdout).trim(),
-                stdout(&vm).trim(),
-                "divergência VM vs nativo"
-            );
-        }
-    }
+    // Conformidade estrita: o binário nativo deve EXECUTAR e produzir o mesmo
+    // stdout e código de saída da VM (imports, alias, from-import e constantes).
+    let exec = Command::new(&saida).output().expect("executar binário nativo multi-arquivo");
+    assert_eq!(
+        exec.status.code(),
+        vm.status.code(),
+        "código de saída divergente entre VM e nativo"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&exec.stdout),
+        stdout(&vm),
+        "stdout divergente entre VM e nativo"
+    );
     let _ = fs::remove_dir_all(&dir);
 }

@@ -52,11 +52,42 @@ O projeto segue versionamento semântico simplificado (`MAJOR.MINOR.PATCH`):
 - **MINOR**: novos recursos retrocompatíveis.
 - **PATCH**: correções de bugs retrocompatíveis.
 
-Versão atual: **0.10.0** (pré-lançamento, API instável).
+Versão atual: **0.10.1** (pré-lançamento, API instável).
 
 ## 12.4 Changelog
 
-### v0.10.0 (atual) — Múltiplos arquivos/módulos e compilação incremental
+### v0.10.1 (atual) — Conformidade VM/nativo verificada por execução real
+
+Correções no backend nativo macOS (Mach-O) expostas ao tornar a suíte de
+conformidade estrita (o binário nativo agora precisa **executar** e bater com
+a VM em stdout e código de saída):
+
+- **Mach-O executável**: `__PAGEZERO` adicionado (obrigatório em executáveis
+  de 64 bits), `__TEXT` passando a incluir o cabeçalho no offset 0,
+  `LC_UNIXTHREAD` substituído por `LC_MAIN`, `cpusubtype` corrigido para
+  `CPU_SUBTYPE_X86_64_ALL`, `LC_LOAD_DYLINKER` (0x0e) no lugar de
+  `LC_ID_DYLINKER`, alinhamento de seções e `stroff` da `LC_SYMTAB` corrigidos.
+- **Enlace dinâmico real no macOS**: `__la_symbol_ptr`, `LC_DYSYMTAB`,
+  `LC_DYLD_INFO_ONLY` e opcodes de bind do dyld (`_write`, `_exit`, `_malloc`),
+  com stubs PLT corrigidos. As rotinas de impressão passaram a chamar
+  `write`/`exit` do libSystem em vez de `syscall` direta (que o macOS mata com
+  SIGSYS fora de binário assinado).
+- **Fixups aplicados no Mach-O**: chamadas e ponteiros de string estavam com
+  deslocamento zero.
+- **Números de syscall do macOS corrigidos**: `SYS_write = 4` (estava `1`).
+- **Formatação de float idêntica à VM**: `_print_float` reescrito para
+  arredondar em 10 casas e remover zeros à direita (`0.1+0.2` → `0.3`,
+  `2.0` → `2`), com sufixo correto e sem lixo no buffer.
+- **Concatenação de strings no nativo**: `_str_concat` + `malloc` via PLT;
+  texto+texto funciona nos dois backends. Texto com valor não-texto ainda dá
+  erro claro no nativo (limitação documentada).
+- **Suíte de conformidade estrita**: 7 testes comparam stdout **e** código de
+  saída entre VM e binário nativo executado de verdade; os 7 de recursos ainda
+  não nativos exigem execução real na VM e diagnóstico limpo no compilador.
+- **Teste de módulos tornado estrito**: `build_nativo_multi_arquivo_e_conformidade_com_vm`
+  agora executa o binário e compara stdout/código de saída.
+
+### v0.10.0 (entregue) — Múltiplos arquivos/módulos e compilação incremental
 
 Substitui o esqueleto de `import` (ignorado pelos três estágios do compilador)
 por um carregador de módulos real, compartilhado pela VM e pelo backend nativo:
