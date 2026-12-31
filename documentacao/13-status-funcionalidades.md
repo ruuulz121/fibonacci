@@ -1,9 +1,9 @@
-# 13. Status das Funcionalidades (auditoria v0.8.0)
+# 13. Status das Funcionalidades (auditoria v0.10.0)
 
 Este documento confirma, **com testes automatizados e programas de exemplo
 executados**, o status de implementação das construções da linguagem fibonacci
-na versão **0.8.0**. Nada aqui é especulação: cada item marcado com ✅ foi
-verificado nesta versão rodando `cargo test --release` (45 testes) ou
+na versão **0.10.0**. Nada aqui é especulação: cada item marcado com ✅ foi
+verificado nesta versão rodando `cargo test --release` (80 testes) ou
 executando os programas de `exemplos/`.
 
 ## ✅ Funcionalidades completas e testadas
@@ -138,6 +138,21 @@ fn main(): Unit {
 - Exemplo de GUI com raylib: `exemplos/raylib_janela.fib` — programa FFI real,
   compilado com `fib build-native`; requer libraylib no sistema alvo
 
+### Múltiplos arquivos / módulos e compilação incremental (v0.10.0)
+- **Resolução real de arquivos**: `import util;`, `import utils.matematica;`,
+  `import util as u;`, `from util import { soma as s };`, caminhos entre aspas.
+- **Visibilidade `pub`**, namespace qualificado (`modulo::funcao(...)`),
+  mangling determinístico por caminho relativo, conflitos e ciclos reportados.
+- **Constantes literais `pub const`** inlinadas no importador (VM e nativo).
+- **Cache incremental**: AST resolvida serializada em `.fib_cache/v1` + cache
+  de artefatos por fingerprint do grafo; `--no-cache` força build limpo.
+- **Arquitetura**: o carregador produz uma única AST achatada para o type
+  checker, o compilador de bytecode e o gerador nativo — garantindo que VM e
+  nativo compiluem exatamente o mesmo programa.
+- **Exemplo executável**: `exemplos/modulos/main.fib`.
+- **9 testes**: `tests/modulos_integracao.rs` (imports, alias, constantes,
+  aninhamento, ciclos, visibilidade, conflitos, cache e conformidade VM/nativo).
+
 ## ⚠️ Parcial / não implementado (sem enrolação)
 
 | Recurso | Status real |
@@ -176,13 +191,14 @@ Estado real, sem mito de "precisa de GC" e sem vazamento silencioso:
   atravessam as limpezas sem serem coletados por engano. Programa-peso de
   smoke: 5000 iterações com canal + corrotina em ~1.6 MB de RSS.
 
-## 📊 Resumo de testes (v0.8.0)
+## 📊 Resumo de testes (v0.10.0)
 
-**Total: 57 testes automatizados, todos passando** (`cargo test --release`)
+**Total: 80 testes automatizados, todos passando** (`cargo test --release`)
 
 | Arquivo | Testes | Cobertura |
 |---------|--------|-----------|
-| unitários (`src/main.rs`) | 10 | gc (3), formatter (2), package_manager (1), **memória da VM (4)** |
+| unitários (`src/main.rs`) | 10 | gc (3), formatter (2), package_manager (1), memória da VM (4) |
+| `conformidade_integracao.rs` | 14 | 7 conformidade estrita VM/nativo + 7 VM real com erro nativo limpo |
 | `ffi_integracao.rs` | 3 | dlopen/dlsym, rand() |
 | `floats_integracao.rs` | 6 | aritmética, promoção, formatação limpa |
 | `arrays_structs_integracao.rs` | 7 | arrays, structs, acesso a campos |
@@ -190,7 +206,8 @@ Estado real, sem mito de "precisa de GC" e sem vazamento silencioso:
 | `concorrencia_integracao.rs` | 13 | captura real de erros (5), `?` (1), break/continue (3), async/await (2), canais (2) |
 | `strings_integracao.rs` | 3 | concatenação de strings com `+` (nova na v0.8.0) |
 | `traits_integracao.rs` | 4 | traits + impl + `self` + dispatch em runtime (nova na v0.9.0) |
-| `testes_memoria` (vm) | 4 | pressão de memória do GC: arrays/structs em laço longo (nova na v0.9.1) |
+| `testes_memoria` (vm) | 4 | pressão de memória do GC: arrays/structs em laço longo (v0.9.1) |
+| `modulos_integracao.rs` | 9 | imports, alias, visibilidade, ciclos, constantes, cache incremental, conformidade VM/nativo (v0.10.0) |
 
 ## 🔧 Compilação nativa
 

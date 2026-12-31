@@ -53,8 +53,13 @@ pub enum Declaracao {
         metodos: Vec<DeclFuncao>, // reutiliza estrutura de função
     },
     Importacao {
+        /// Caminho do módulo (`util`, `utils.matematica` ou `"caminho/arquivo.fib"`).
         modulo: String,
-        simbolos: Vec<String>,
+        /// Pares (símbolo de origem, nome local) usados por `from ... import { ... }`.
+        /// Vazio em `import modulo;` e `import modulo as apelido;`.
+        simbolos: Vec<(String, String)>,
+        /// Apelido de namespace em `import modulo as apelido;`.
+        alias: Option<String>,
     },
     FuncaoExterna {
         nome: String,
@@ -194,6 +199,8 @@ pub enum Expressao {
     Esperar(Box<Expressao>),      // await expr
     EnviarCanal(Box<Expressao>),  // send expr
     ReceberCanal(Box<Expressao>), // recv expr
+    /// Caminho qualificado `modulo::simbolo` (resolvido pelo carregador de módulos).
+    CaminhoModulo { modulo: String, simbolo: String },
     Retorno { valor: Option<Box<Expressao>> }, // return expr;
 }
 

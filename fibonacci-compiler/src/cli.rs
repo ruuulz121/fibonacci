@@ -6,16 +6,16 @@ use std::fs;
 use std::path::Path;
 use std::process;
 
-use crate::ast::{Declaracao, Tipo};
 use crate::formatter;
+use crate::modulos::{self, OpcoesCache};
 use crate::native_backend::FormatoObjeto;
 use crate::package_manager;
 
 /// Comando disponível na CLI.
 pub enum Comando {
-    Executar { arquivo: String },
-    Compilar { arquivo: String, saida: Option<String> },
-    CompilarNativo { arquivo: String, saida: Option<String>, alvo: String },
+    Executar { arquivo: String, usar_cache: bool },
+    Compilar { arquivo: String, saida: Option<String>, usar_cache: bool },
+    CompilarNativo { arquivo: String, saida: Option<String>, alvo: String, usar_cache: bool },
     Testar { caminho: Option<String> },
     Formatar { arquivos: Vec<String>, verificar: bool },
     NovoProjeto { nome: String, diretorio: Option<String> },
@@ -39,14 +39,16 @@ impl Cli {
             "run" => {
                 if args.len() < 3 {
                     eprintln!("Erro: informe o arquivo-fonte para executar.");
-                    eprintln!("Uso: fib run <arquivo.fib>");
+                    eprintln!("Uso: fib run <arquivo.fib> [--no-cache]");
                     process::exit(1);
                 }
-                Comando::Executar { arquivo: args[2].clone() }
+                let usar_cache = !args.iter().skip(3).any(|a| a == "--no-cache");
+                Comando::Executar { arquivo: args[2].clone(), usar_cache }
             }
             "build" => {
                 let mut arquivo = None;
                 let mut saida = None;
+                let mut usar_cache = true;
                 let mut i = 2;
                 while i < args.len() {
                     match args[i].as_str() {
@@ -54,6 +56,7 @@ impl Cli {
                             i += 1;
                             saida = Some(args[i].clone());
                         }
+                        "--no-cache" => usar_cache = false,
                         _ if args[i].starts_with("--") => {
                             eprintln!("Erro: flag desconhecida {}", args[i]);
                             process::exit(1);
@@ -63,12 +66,13 @@ impl Cli {
                     i += 1;
                 }
                 let arquivo = arquivo.expect("Informe o arquivo-fonte para compilar.");
-                Comando::Compilar { arquivo, saida }
+                Comando::Compilar { arquivo, saida, usar_cache }
             }
             "build-native" => {
                 let mut arquivo = None;
                 let mut saida = None;
                 let mut alvo = "x86_64-linux".to_string();
+                let mut usar_cache = true;
                 let mut i = 2;
                 while i < args.len() {
                     match args[i].as_str() {
@@ -80,6 +84,7 @@ impl Cli {
                             i += 1;
                             alvo = args[i].clone();
                         }
+                        "--no-cache" => usar_cache = false,
                         _ if args[i].starts_with("--") => {
                             eprintln!("Erro: flag desconhecida {}", args[i]);
                             process::exit(1);
@@ -89,7 +94,7 @@ impl Cli {
                     i += 1;
                 }
                 let arquivo = arquivo.expect("Informe o arquivo-fonte para compilar nativo.");
-                Comando::CompilarNativo { arquivo, saida, alvo }
+                Comando::CompilarNativo { arquivo, saida, alvo, usar_cache }
             }
             "test" => {
                 let caminho = args.get(2).cloned();
@@ -146,20 +151,20 @@ impl Cli {
     /// Executa o comando resolvido.
     pub fn executar(comando: Comando) {
         match comando {
-            Comando::Executar { arquivo } => {
-                if let Err(e) = Self::cmd_executar(&arquivo) {
+            Comando::Executar { arquivo, usar_cache } => {
+                if let Err(e) = Self::cmd_executar(&arquivo, usar_cache) {
                     eprintln!("Erro: {}", e);
                     process::exit(1);
                 }
             }
-            Comando::Compilar { arquivo, saida } => {
-                if let Err(e) = Self::cmd_compilar(&arquivo, saida) {
+            Comando::Compilar { arquivo, saida, usar_cache } => {
+                if let Err(e) = Self::cmd_compilar(&arquivo, saida, usar_cache) {
                     eprintln!("Erro: {}", e);
                     process::exit(1);
                 }
             }
-            Comando::CompilarNativo { arquivo, saida, alvo } => {
-                if let Err(e) = Self::cmd_compilar_nativo(&arquivo, saida.as_deref(), &alvo) {
+            Comando::CompilarNativo { arquivo, saida, alvo, usar_cache } => {
+                if let Err(e) = Self::cmd_compilar_nativo(&arquivo, saida.as_deref(), &alvo, usar_cache) {
                     eprintln!("Erro: {}", e);
                     process::exit(1);
                 }
@@ -203,9 +208,10 @@ impl Cli {
         println!("Uso: fib <comando> [argumentos]");
         println!();
         println!("Comandos:");
-        println!("  run <arquivo.fib>           Executa um programa-fonte");
-        println!("  build <arquivo.fib> [-o <saida>]  Compila para bytecode");
-        println!("  build-native <arquivo.fib> [-o <saida>] [-t <alvo>]  Compila nativo (x86_64-linux, x86_64-macos, x86_64-windows)");
+        println!("  run <arquivo.fib> [--no-cache]           Executa um programa-fonte (com módulos)");
+        println!("  build <arquivo.fib> [-o <saida>] [--no-cache]  Compila para bytecode");
+        println!("  build-native <arquivo.fib> [-o <saida>] [-t <alvo>] [--no-cache]");
+        println!("                                            Compila nativo (x86_64-linux, x86_64-macos, x86_64-windows)");
         println!("  test [caminho]              Executa testes do pacote");
         println!("  fmt [arquivos...] [--check] Formata código-fonte");
         println!("  new <nome> [diretorio]      Cria um novo projeto");
@@ -215,21 +221,18 @@ impl Cli {
 
     // --------- Implementação dos comandos ---------
 
-    fn cmd_executar(arquivo: &str) -> Result<(), String> {
-        let codigo = fs::read_to_string(arquivo)
-            .map_err(|e| format!("Não foi possível ler '{}': {}", arquivo, e))?;
-
-        let mut lexer = crate::lexer::Lexer::new(&codigo);
-        let tokens = lexer.tokenizar().map_err(|e| format!("Erro léxico: {}", e))?;
-
-        let mut parser = crate::parser::Parser::new(tokens);
-        let declaracoes = parser.parse().map_err(|e| format!("Erro de sintaxe: {}", e))?;
+    fn cmd_executar(arquivo: &str, usar_cache: bool) -> Result<(), String> {
+        let programa = modulos::carregar_programa(
+            Path::new(arquivo),
+            &OpcoesCache { usar_cache },
+        )?;
+        let declaracoes = &programa.declaracoes;
 
         let mut verificador = crate::type_checker::TypeChecker::novo();
-        verificador.verificar(&declaracoes).map_err(|e| format!("Erro de tipo: {}", e))?;
+        verificador.verificar(declaracoes).map_err(|e| format!("Erro de tipo: {}", e))?;
 
         let mut comp = crate::compiler::Compilador::novo();
-        let chunk = comp.compilar(&declaracoes).map_err(|e| format!("Erro de compilação: {}", e))?;
+        let chunk = comp.compilar(declaracoes).map_err(|e| format!("Erro de compilação: {}", e))?;
 
         let mut maquina = crate::vm::VM::novo();
         maquina.executar(&chunk).map_err(|e| format!("Erro em tempo de execução: {}", e))?;
@@ -237,21 +240,12 @@ impl Cli {
         Ok(())
     }
 
-    fn cmd_compilar(arquivo: &str, saida: Option<String>) -> Result<(), String> {
-        let codigo = fs::read_to_string(arquivo)
-            .map_err(|e| format!("Não foi possível ler '{}': {}", arquivo, e))?;
-
-        let mut lexer = crate::lexer::Lexer::new(&codigo);
-        let tokens = lexer.tokenizar().map_err(|e| format!("Erro léxico: {}", e))?;
-
-        let mut parser = crate::parser::Parser::new(tokens);
-        let declaracoes = parser.parse().map_err(|e| format!("Erro de sintaxe: {}", e))?;
-
-        let mut verificador = crate::type_checker::TypeChecker::novo();
-        verificador.verificar(&declaracoes).map_err(|e| format!("Erro de tipo: {}", e))?;
-
-        let mut comp = crate::compiler::Compilador::novo();
-        let chunk = comp.compilar(&declaracoes).map_err(|e| format!("Erro de compilação: {}", e))?;
+    fn cmd_compilar(arquivo: &str, saida: Option<String>, usar_cache: bool) -> Result<(), String> {
+        let programa = modulos::carregar_programa(
+            Path::new(arquivo),
+            &OpcoesCache { usar_cache },
+        )?;
+        let declaracoes = &programa.declaracoes;
 
         let saida_nome = saida.unwrap_or_else(|| {
             let base = Path::new(arquivo)
@@ -261,6 +255,23 @@ impl Cli {
             format!("{}.fibc", base)
         });
 
+        let caminho_saida = Path::new(&saida_nome);
+        let reutilizado = usar_cache
+            && modulos::artefato_valido(caminho_saida, programa.fingerprint, "bytecode");
+        if reutilizado {
+            println!(
+                "Compilação incremental: artefato reutilizado ({} módulo(s) em cache)",
+                programa.modulos.len()
+            );
+            return Ok(());
+        }
+
+        let mut verificador = crate::type_checker::TypeChecker::novo();
+        verificador.verificar(declaracoes).map_err(|e| format!("Erro de tipo: {}", e))?;
+
+        let mut comp = crate::compiler::Compilador::novo();
+        let chunk = comp.compilar(declaracoes).map_err(|e| format!("Erro de compilação: {}", e))?;
+
         let mut saida_bytes = Vec::new();
         saida_bytes.extend_from_slice(b"FIB1"); // magic
         for byte in &chunk.codigo {
@@ -269,12 +280,17 @@ impl Cli {
 
         fs::write(&saida_nome, &saida_bytes)
             .map_err(|e| format!("Não foi possível gravar '{}': {}", saida_nome, e))?;
+        modulos::marcar_artefato(caminho_saida, programa.fingerprint, "bytecode");
 
-        println!("Compilado com sucesso: {} ({} bytes)", saida_nome, saida_bytes.len());
+        println!(
+            "Compilado com sucesso: {} ({} bytes) — {} módulo(s): {} recompilado(s), {} em cache",
+            saida_nome, saida_bytes.len(), programa.modulos.len(),
+            programa.recompilados, programa.em_cache
+        );
         Ok(())
     }
 
-    fn cmd_compilar_nativo(arquivo: &str, saida: Option<&str>, alvo: &str) -> Result<(), String> {
+    fn cmd_compilar_nativo(arquivo: &str, saida: Option<&str>, alvo: &str, usar_cache: bool) -> Result<(), String> {
         // Validar alvo suportado e mapear para o formato de objeto.
         let formato = match alvo {
             "x86_64-linux" => FormatoObjeto::Elf64,
@@ -288,25 +304,11 @@ impl Cli {
             }
         };
 
-        // Ler o arquivo-fonte.
-        let codigo = fs::read_to_string(arquivo)
-            .map_err(|e| format!("Não foi possível ler '{}': {}", arquivo, e))?;
-
-        // Pipeline: léxico → sintaxe → tipos.
-        let mut lexer = crate::lexer::Lexer::new(&codigo);
-        let tokens = lexer.tokenizar().map_err(|e| format!("Erro léxico: {}", e))?;
-
-        let mut parser = crate::parser::Parser::new(tokens);
-        let declaracoes = parser.parse().map_err(|e| format!("Erro de sintaxe: {}", e))?;
-
-        let mut verificador = crate::type_checker::TypeChecker::novo();
-        verificador.verificar(&declaracoes).map_err(|e| format!("Erro de tipo: {}", e))?;
-
-        // Gerar código nativo: compila todas as funções internas e
-        // externas numa passagem única (layout dos segmentos, fixups e
-        // formato de objeto são resolvidos dentro do próprio gerador).
-        let mut codegen = crate::native_codegen::NativeCodegen::com_formato(formato);
-        codegen.compilar_programa(formato, &declaracoes)?;
+        // Carrega o arquivo de entrada e todos os módulos importados.
+        let programa = modulos::carregar_programa(
+            Path::new(arquivo),
+            &OpcoesCache { usar_cache },
+        )?;
 
         // Determinar nome do arquivo de saída.
         let saida_nome = saida.unwrap_or_else(|| {
@@ -315,12 +317,38 @@ impl Cli {
                 .and_then(|s| s.to_str())
                 .unwrap_or("programa")
         });
+        let caminho_saida = Path::new(&saida_nome);
+        let reutilizado = usar_cache
+            && modulos::artefato_valido(caminho_saida, programa.fingerprint, alvo);
+        if reutilizado {
+            println!(
+                "Compilação incremental: artefato nativo reutilizado ({} módulo(s) em cache)",
+                programa.modulos.len()
+            );
+            return Ok(());
+        }
+
+        // Pipeline: tipos → gerador nativo (mesma AST achatada da VM).
+        let declaracoes = &programa.declaracoes;
+        let mut verificador = crate::type_checker::TypeChecker::novo();
+        verificador.verificar(declaracoes).map_err(|e| format!("Erro de tipo: {}", e))?;
+
+        // Gerar código nativo: compila todas as funções internas e
+        // externas numa passagem única (layout dos segmentos, fixups e
+        // formato de objeto são resolvidos dentro do próprio gerador).
+        let mut codegen = crate::native_codegen::NativeCodegen::com_formato(formato);
+        codegen.compilar_programa(formato, declaracoes)?;
 
         // Emitir binário nativo no formato do alvo.
         codegen.gravar_nativo(formato, &saida_nome, "main")?;
+        modulos::marcar_artefato(caminho_saida, programa.fingerprint, alvo);
 
         let tamanho = std::fs::metadata(&saida_nome).map(|m| m.len()).unwrap_or(0);
-        println!("Compilado nativo para {}: {} ({} bytes)", alvo, saida_nome, tamanho);
+        println!(
+            "Compilado nativo para {}: {} ({} bytes) — {} módulo(s): {} recompilado(s), {} em cache",
+            alvo, saida_nome, tamanho, programa.modulos.len(),
+            programa.recompilados, programa.em_cache
+        );
         Ok(())
     }
 
@@ -336,13 +364,13 @@ impl Cli {
                     let path = entry.path();
                     if path.extension().and_then(|s| s.to_str()) == Some("fib") {
                         println!("  Executando {}...", path.display());
-                        Self::cmd_executar(&path.to_string_lossy())?;
+                        Self::cmd_executar(&path.to_string_lossy(), true)?;
                     }
                 }
             }
             Ok(())
         } else {
-            Self::cmd_executar(caminho)
+            Self::cmd_executar(caminho, true)
         }
     }
 

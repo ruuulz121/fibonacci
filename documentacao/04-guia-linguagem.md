@@ -406,28 +406,49 @@ import utilitario;
 fn main(): Unit {
     print(utilitario::duplicar(21));
     print("\n");
+    print(duplicar(10)); // `import utilitario;` também importa os símbolos públicos
+    print("\n");
 }
 ```
 
 ### Visibilidade
 
-- Sem `pub`: privado ao módulo.
-- Com `pub`: visível para outros módulos do mesmo pacote e para quem importar o pacote.
+- Sem `pub`: privado ao módulo (não pode ser importado).
+- Com `pub`: visível para qualquer módulo que importe o arquivo.
+- Constantes literais `pub const` são inlinadas no importador e funcionam na
+  VM e no backend nativo.
 
 ### Importação
 
 ```fibonacci
-import modulo;                              // importa tudo visível
-from modulo import { funcao, tipo };        // importa símbolos específicos
-import modulo as apelido;                   // importa com apelido
+import modulo;                              // namespace + todos os símbolos públicos
+import modulo as apelido;                   // apenas o namespace `apelido`
+from modulo import { funcao, tipo };        // símbolos específicos (não qualificados)
+from modulo import { funcao as f };         // com renomeação local
+import "src/subpasta/arquivo.fib";          // caminho literal relativo
+import utils.matematica;                    // ponto → diretório (utils/matematica.fib)
 ```
+
+O acesso qualificado usa `::` (`modulo::funcao(...)`, `apelido::funcao(...)`)
+ou `.` (`modulo.funcao(...)`). Os caminhos são resolvidos em relação ao
+arquivo que contém o `import` e, em seguida, à raiz do projeto (diretório de
+`lume.toml` ou do arquivo de entrada).
+
+### Compilação incremental
+
+`fib run`, `fib build` e `fib build-native` mantêm cache persistente em
+`.fib_cache/v1`: ao alterar um módulo, apenas ele e os módulos que dependem
+dele são reprocessados; se nenhum arquivo do grafo mudou, o artefato compilado
+é reutilizado diretamente. Use `--no-cache` para forçar uma compilação limpa.
 
 ### Erros comuns
 
 | Erro | Causa | Solução |
 |------|-------|---------|
-| `módulo não encontrado` | `import inexistente` | Verifique o nome do arquivo e o `package` |
+| `módulo não encontrado` | `import inexistente` | Verifique o nome do arquivo e o diretório |
 | `símbolo não é público` | Usar função sem `pub` de outro módulo | Adicione `pub` à declaração |
+| `ciclo de importação detectado` | `a.fib` importa `b.fib` e vice-versa | Remova a dependência circular |
+| `conflito de símbolo` | Dois `import` expõem o mesmo nome | Use `import ... as ...` ou `from ... import` |
 
 ---
 

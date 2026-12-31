@@ -1,9 +1,14 @@
 # fibonacci
 
-Linguagem de programação fibonacci e seu compilador `fib` (versão **0.9.1**), escritos em Rust usando apenas a biblioteca padrão (`std`).
+Linguagem de programação fibonacci e seu compilador `fib` (versão **0.10.0**), escritos em Rust usando apenas a biblioteca padrão (`std`).
 
 ## Recursos
 
+- **Múltiplos arquivos / módulos e compilação incremental** (v0.10.0):
+  `import util;`, `import util as u;`, `from util import { soma as s };`,
+  `util::soma(...)`, visibilidade `pub`, ciclos detectados e cache persistente
+  em `.fib_cache/v1` (recompila apenas os módulos afetados; `--no-cache` força
+  build limpo). Exemplo: `fib run exemplos/modulos/main.fib`.
 - **VM de bytecode**: `fib run arquivo.fib` — executa em qualquer plataforma com Rust.
 - **Compilação nativa AOT**: `fib build-native arquivo.fib -o programa [-t <alvo>]`
   - `x86_64-linux` — ELF64 (estático sem FFI; dinâmico com `libc.so.6` se houver `extern "C"`)
@@ -57,6 +62,7 @@ Consulte `documentacao/01-introducao.md` e `fibonacci-compiler/FERRAMENTAS.md` p
 
 ## Changelog resumido
 
+- **v0.10.0** — Módulos multi-arquivo de verdade (`import`, `from ... import`, alias, `pub`, namespace `::`, mangling, ciclos) e compilação incremental (cache de AST e de artefatos), 80 testes.
 - **v0.9.1** — Gerenciamento de memória integrado: `gc_objetos` para rastreamento, coleta mark-and-sweep automática, 57 testes.
 - **v0.9.0** — Traits e `impl` funcionais na VM (`trait`/`impl for`, `self`, dispatch via `ChamarMetodo`, 53 testes).
 - **v0.8.1** — Gerenciamento de memória real: diagnóstico honesto (valores não vazam — posse/Rc), correção do vazamento dos registros canais/futuros (mark-and-sweep próprio), `runtime.rs` morto removido, 49 testes.

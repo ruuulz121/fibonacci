@@ -1,0 +1,5 @@
+[package]
+nome = "exemplo_modulos"
+versao = "1.0.0"
+
+[dependencias]

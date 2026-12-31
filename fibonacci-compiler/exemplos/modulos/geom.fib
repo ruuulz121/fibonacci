@@ -1,0 +1,8 @@
+// geom.fib — módulo que importa outro módulo (imports aninhados).
+package exemplo_modulos;
+
+import util;
+
+pub fn area(lado: i32): i32 {
+    return util::soma(lado, lado);
+}

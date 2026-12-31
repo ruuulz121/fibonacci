@@ -13,6 +13,8 @@ mod gc;
 mod native_asm;
 mod native_codegen;
 mod native_backend;
+mod serializacao_ast;
+mod modulos;
 
 use std::process;
 

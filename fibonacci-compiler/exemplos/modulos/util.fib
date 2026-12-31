@@ -1,0 +1,12 @@
+// util.fib — funções e constantes públicas reutilizadas por outros módulos.
+package exemplo_modulos;
+
+pub const LIMITE: i32 = 5;
+
+pub fn soma(a: i32, b: i32): i32 {
+    return a + b;
+}
+
+fn privado(): i32 {
+    return 100;
+}

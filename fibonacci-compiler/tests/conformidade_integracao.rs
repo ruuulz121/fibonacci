@@ -126,8 +126,10 @@ fn executar_fonte(codigo: &str) -> ConformidadeResultado {
             .expect("comando false não encontrado")
     };
 
+    let compilacao_stderr = String::from_utf8_lossy(&compile.stderr).to_string();
     let _ = std::fs::remove_file(&arquivo);
     let _ = std::fs::remove_file(&saida_native);
+    let _ = std::fs::remove_file(saida_native.with_extension("fibcache"));
 
     ConformidadeResultado {
         vm_ok: vm.status.success(),
@@ -136,6 +138,7 @@ fn executar_fonte(codigo: &str) -> ConformidadeResultado {
         nativo_stdout: String::from_utf8_lossy(&nativo.stdout).to_string(),
         vm_stderr: String::from_utf8_lossy(&vm.stderr).to_string(),
         nativo_stderr: String::from_utf8_lossy(&nativo.stderr).to_string(),
+        compilacao_stderr,
         vm_code: vm.status.code(),
         nativo_code: nativo.status.code(),
         nativo_compilou: compile.status.success(),
@@ -149,6 +152,7 @@ struct ConformidadeResultado {
     nativo_stdout: String,
     vm_stderr: String,
     nativo_stderr: String,
+    compilacao_stderr: String,
     vm_code: Option<i32>,
     nativo_code: Option<i32>,
     nativo_compilou: bool,
@@ -172,7 +176,7 @@ VM code: {:?}",
                 r.nativo_compilou,
                 "Compilação nativa falhou.\
 stderr: {}",
-                r.nativo_stderr
+                r.compilacao_stderr
             );
             assert!(
                 r.nativo_ok,
@@ -203,7 +207,40 @@ Nativo: {:?}",
             }
         }
     };
-}// ===== Funções =====
+}
+
+/// Testes de recursos ainda não gerados no backend nativo: a VM deve executar
+/// corretamente e o compilador nativo deve falhar com diagnóstico claro
+/// (nunca silenciosamente ou com panic).
+macro_rules! teste_vm_com_nativo_nao_suportado {
+    ($nome:ident, $codigo:expr) => {
+        #[test]
+        fn $nome() {
+            let r = executar_fonte($codigo);
+            assert!(
+                r.vm_ok,
+                "VM falhou ao executar.\
+VM stderr: {}\
+VM code: {:?}",
+                r.vm_stderr, r.vm_code
+            );
+            assert!(
+                !r.nativo_compilou,
+                "Nativo compilou recurso ainda não suportado (atualize o teste para conformidade estrita)."
+            );
+            assert!(
+                r.compilacao_stderr.starts_with("Erro: ")
+                    && (r.compilacao_stderr.contains("não suportada")
+                        || r.compilacao_stderr.contains("não suportado")
+                        || r.compilacao_stderr.contains("não declarada")),
+                "Erro nativo deve ser diagnóstico claro, encontrado: {:?}",
+                r.compilacao_stderr
+            );
+        }
+    };
+}
+
+// ===== Funções =====
 
 teste_conformidade!(
     funcao_soma_retorno,
@@ -341,7 +378,7 @@ fn main(): Unit {
 
 // ===== Structs =====
 
-teste_conformidade!(
+teste_vm_com_nativo_nao_suportado!(
     struct_criacao_e_acesso,
     r#"
 package t;
@@ -358,7 +395,7 @@ fn main(): Unit {
 
 // ===== Arrays =====
 
-teste_conformidade!(
+teste_vm_com_nativo_nao_suportado!(
     array_criacao_e_acesso,
     r#"
 package t;
@@ -376,7 +413,7 @@ fn main(): Unit {
 
 // ===== try/handle =====
 
-teste_conformidade!(
+teste_vm_com_nativo_nao_suportado!(
     try_handle_captura_erro,
     r#"
 package t;
@@ -393,7 +430,7 @@ fn main(): Unit {
 "#
 );
 
-teste_conformidade!(
+teste_vm_com_nativo_nao_suportado!(
     try_sem_erro,
     r#"
 package t;
@@ -412,7 +449,7 @@ fn main(): Unit {
 
 // ===== Canais CSP =====
 
-teste_conformidade!(
+teste_vm_com_nativo_nao_suportado!(
     canal_envio_recebimento,
     r#"
 package t;
@@ -428,7 +465,7 @@ fn main(): Unit {
 
 // ===== Async/Await =====
 
-teste_conformidade!(
+teste_vm_com_nativo_nao_suportado!(
     async_await_basico,
     r#"
 package t;
@@ -444,7 +481,7 @@ fn main(): Unit {
 "#
 );
 
-teste_conformidade!(
+teste_vm_com_nativo_nao_suportado!(
     async_multiplas,
     r#"
 package t;

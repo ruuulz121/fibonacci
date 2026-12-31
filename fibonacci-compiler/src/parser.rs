@@ -49,31 +49,29 @@ impl Parser {
         if self.eh(Token::Importar) {
             self.avancar(); // 'import'
             let modulo = self.ler_caminho_modulo()?;
-            let simbolos = if self.eh(Token::Como) {
+            let alias = if self.eh(Token::Como) {
                 self.avancar(); // 'as'
-                let alias = self.espera_identificador()?;
-                self.espera(Token::PontoEVirgula)?;
-                vec![alias]
+                Some(self.espera_identificador()?)
             } else {
-                self.espera(Token::PontoEVirgula)?;
-                vec![]
+                None
             };
-            Ok(Declaracao::Importacao { modulo, simbolos })
+            self.espera(Token::PontoEVirgula)?;
+            Ok(Declaracao::Importacao { modulo, simbolos: vec![], alias })
         } else {
             self.avancar(); // 'from'
             let modulo = self.ler_caminho_modulo()?;
-            self.espera(Token::De)?; // 'import'
+            self.espera(Token::Importar)?; // 'import'
             self.espera(Token::AbreChave)?; // '{'
             let mut simbolos = Vec::new();
             loop {
                 let simbolo = self.espera_identificador()?;
-                let alias = if self.eh(Token::Como) {
+                let local = if self.eh(Token::Como) {
                     self.avancar(); // 'as'
-                    Some(self.espera_identificador()?)
+                    self.espera_identificador()?
                 } else {
-                    None
+                    simbolo.clone()
                 };
-                simbolos.push(alias.unwrap_or_else(|| simbolo.clone()));
+                simbolos.push((simbolo, local));
                 if self.eh(Token::Virgula) {
                     self.avancar();
                     continue;
@@ -82,11 +80,19 @@ impl Parser {
             }
             self.espera(Token::FechaChave)?; // '}'
             self.espera(Token::PontoEVirgula)?;
-            Ok(Declaracao::Importacao { modulo, simbolos })
+            Ok(Declaracao::Importacao { modulo, simbolos, alias: None })
         }
     }
 
     fn ler_caminho_modulo(&mut self) -> Result<String, String> {
+        if let Token::String(caminho) = &self.token_atual().token {
+            let caminho = caminho.clone();
+            self.avancar();
+            if caminho.trim().is_empty() {
+                return Err("Caminho de módulo não pode estar vazio".to_string());
+            }
+            return Ok(caminho);
+        }
         let primeiro = self.espera_identificador()?;
         let mut caminho = primeiro;
         while self.eh(Token::Ponto) {
@@ -740,22 +746,12 @@ impl Parser {
             }
             Token::Identificador(_) => {
                 let nome = self.espera_identificador()?;
-                if self.eh(Token::DoisPontos) {
-                    // enum::Variacao
+                if self.eh(Token::DuploDoisPontos) {
+                    // modulo::simbolo — resolvido pelo carregador de módulos
+                    // (pode ser namespace de módulo ou variação de enum).
                     self.avancar();
-                    let variacao = self.espera_identificador()?;
-                    let mut argumentos = Vec::new();
-                    if self.eh(Token::AbreParentes) {
-                        self.avancar();
-                        if !self.eh(Token::FechaParentes) {
-                            loop {
-                                argumentos.push(self.parse_expressao()?);
-                                if self.eh(Token::Virgula) { self.avancar(); } else { break; }
-                            }
-                        }
-                        self.espera(Token::FechaParentes)?;
-                    }
-                    Ok(Expressao::ConstrucaoEnum { enum_nome: nome, variacao, argumentos })
+                    let simbolo = self.espera_identificador()?;
+                    Ok(Expressao::CaminhoModulo { modulo: nome, simbolo })
                 } else if self.eh(Token::AbreChave) && self.parece_construcao_estrutura() {
                     // Struct { campo: valor, ... }
                     self.avancar();

@@ -1,0 +1,22 @@
+// main.fib — ponto de entrada com import, alias e from ... import.
+// Executar com: fib run exemplos/modulos/main.fib
+package exemplo_modulos;
+
+from util import { soma as somar, LIMITE };
+import util as u;
+import geom;
+
+fn main(): Unit {
+    print("soma: ");
+    print(somar(2, 3));
+    print("\n");
+    print("alias: ");
+    print(u::soma(10, 20));
+    print("\n");
+    print("area (import aninhado): ");
+    print(geom::area(7));
+    print("\n");
+    print("constante inlinada: ");
+    print(LIMITE);
+    print("\n");
+}

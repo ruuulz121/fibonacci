@@ -52,9 +52,45 @@ O projeto segue versionamento semântico simplificado (`MAJOR.MINOR.PATCH`):
 - **MINOR**: novos recursos retrocompatíveis.
 - **PATCH**: correções de bugs retrocompatíveis.
 
-Versão atual: **0.9.1** (pré-lançamento, API instável).
+Versão atual: **0.10.0** (pré-lançamento, API instável).
 
 ## 12.4 Changelog
+
+### v0.10.0 (atual) — Múltiplos arquivos/módulos e compilação incremental
+
+Substitui o esqueleto de `import` (ignorado pelos três estágios do compilador)
+por um carregador de módulos real, compartilhado pela VM e pelo backend nativo:
+
+- **Resolução de arquivos**: `import util;`, `import utils.matematica;`,
+  `import util as u;`, `from util import { soma, LIMITE as L };` e caminhos
+  entre aspas (`import "lib/helpers.fib";`), relativos ao arquivo atual ou à
+  raiz do projeto (`lume.toml`).
+- **Acesso qualificado**: `modulo::funcao(...)`, `apelido::funcao(...)` e
+  `modulo.funcao(...)` (além de chamadas não qualificadas para `import modulo;`
+  e `from ... import`).
+- **Visibilidade real**: somente declarações `pub` são exportadas; símbolos
+  privados produzem erro explícito. Conflitos entre imports são reportados.
+- **Isolamento de namespaces**: mangling determinístico por caminho relativo
+  (`@m<hash>.simbolo`), evitando colisões entre módulos. `main` do arquivo de
+  entrada permanece como ponto de entrada.
+- **Ciclos**: detecção com trilha completa (`a.fib -> b.fib -> a.fib`).
+- **Constantes literais `pub const`**: inlinadas no importador, funcionando
+  tanto na VM quanto no backend nativo.
+- **Compilação incremental**:
+  - cache persistente de AST resolvida em `.fib_cache/v1` (serialização binária
+    própria, sem dependências externas); módulos cujo código e cujas
+    dependências diretas não mudaram são reaproveitados sem lexar/parsear;
+  - cache de artefatos para `fib build` e `fib build-native` (fingerprint do
+    grafo de módulos + versão + alvo), reutilizando o binário quando nada
+    mudou;
+  - flag `--no-cache` para builds limpos em `run`, `build` e `build-native`.
+- **Paridade VM/nativo**: os dois backends recebem a mesma AST achatada e
+  mangulada; 7 testes de conformidade exigem compilação nativa + saída igual,
+  e 7 testes de recursos ainda não gerados em nativo (arrays, structs,
+  `try/handle`, canais, `async/await`) exigem execução real na VM e erro
+  diagnóstico limpo no nativo.
+- **Exemplo multi-arquivo**: `fibonacci-compiler/exemplos/modulos/`.
+- **80 testes automatizados** (`cargo test --release`), todos passando.
 
 ### v0.1.0
 - Compilador inicial em Rust: léxico, sintaxe, verificador de tipos, compilador para bytecode.
@@ -94,7 +130,7 @@ Versão atual: **0.9.1** (pré-lançamento, API instável).
 - Programas sem `extern "C"` continuam gerando ELF64 estático e autocontido, sem libc.
 - Correções: tamanho de frame nativo baseado no pico de slots, salto relativo de 16 bits na VM, `print`/`println` e atribuições/atribuições compostas em variáveis locais na VM.
 
-### v0.9.1 (atual) — Gerenciamento de memória integrado (GC mark-and-sweep)
+### v0.9.1 (entregue) — Gerenciamento de memória integrado (GC mark-and-sweep)
 
 Integração do `gc.rs` ao ciclo de vida dos valores da VM:
 

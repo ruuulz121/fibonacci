@@ -54,6 +54,7 @@ pub enum Token {
     // Pontuação e operadores
     PontoEVirgula,
     DoisPontos,
+    DuploDoisPontos, // '::' (acesso qualificado de módulo)
     Virgula,
     Ponto,
     AbreParentes,
@@ -162,7 +163,15 @@ impl Lexer {
             '\'' => Ok(Token::Caractere(self.ler_caractere()?)),
 
             ';' => { self.avancar(); Ok(Token::PontoEVirgula) }
-            ':' => { self.avancar(); Ok(Token::DoisPontos) }
+            ':' => {
+                self.avancar();
+                if self.caractere_atual == Some(':') {
+                    self.avancar();
+                    Ok(Token::DuploDoisPontos)
+                } else {
+                    Ok(Token::DoisPontos)
+                }
+            }
             ',' => { self.avancar(); Ok(Token::Virgula) }
             '.' => { self.avancar(); Ok(Token::Ponto) }
             '(' => { self.avancar(); Ok(Token::AbreParentes) }

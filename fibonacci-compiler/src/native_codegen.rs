@@ -301,8 +301,17 @@ impl NativeCodegen {
                         },
                     );
                 }
-                Declaracao::VariavelGlobal { nome, .. }
-                | Declaracao::Constante { nome, .. } => {
+                Declaracao::Constante { nome, valor, .. } => {
+                    // Constantes com valor literal são inlinadas pelo carregador
+                    // de módulos; não ocupam slot de memória no backend nativo.
+                    if !matches!(valor, Expressao::Literal(_)) {
+                        return Err(format!(
+                            "constante '{}' com valor não literal não é suportada em código nativo",
+                            nome
+                        ));
+                    }
+                }
+                Declaracao::VariavelGlobal { nome, .. } => {
                     return Err(format!(
                         "declaração global '{}' não é suportada em código nativo (v0.5.3)",
                         nome

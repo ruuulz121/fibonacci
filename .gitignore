@@ -1,6 +1,8 @@
 # Build
 /fibonacci-compiler/target/
 *.fibc
+.fib_cache/
+*.fibcache
 
 # Arquivos temporários
 tempCodeRunnerFile.fib
