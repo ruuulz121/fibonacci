@@ -111,7 +111,7 @@ impl Heap {
     }
 
     /// Fase de varredura (sweep): remove objetos não marcados.
-    fn varrer(&mut self) {
+    pub fn varrer(&mut self) {
         let mut novos_espacos_livres = Vec::new();
         self.bytes_alocados = 0;
 
@@ -151,6 +151,11 @@ impl Heap {
         self.colecoes_executadas += 1;
     }
 
+    /// Incrementa o contador de coleções executadas (chamado pela VM após varrer).
+    pub fn registrar_coleta(&mut self) {
+        self.colecoes_executadas += 1;
+    }
+
     /// Força uma coleta de lixo marcando todos os objetos existentes como raízes.
     /// Útil para debug ou quando não se conhece as raízes exatas.
     pub fn coletar_lixo_completo(&mut self) {
@@ -183,6 +188,38 @@ impl Heap {
     /// Retorna o tamanho dos dados de um objeto.
     pub fn tamanho_objeto(&self, indice: usize) -> Option<usize> {
         self.objetos.get(indice).and_then(|o| o.as_ref().map(|o| o.dados.len()))
+    }
+
+    /// Retorna as referências de um objeto (para marcação transitiva).
+    pub fn referencias_objeto(&self, indice: usize) -> Option<&Vec<usize>> {
+        self.objetos.get(indice).and_then(|o| o.as_ref().map(|o| &o.referencias))
+    }
+
+    /// Define as referências de um objeto.
+    pub fn definir_referencias(&mut self, indice: usize, referencias: Vec<usize>) {
+        if let Some(ref mut obj) = self.objetos[indice] {
+            obj.referencias = referencias;
+        }
+    }
+
+    /// Retorna o número total de slots no heap.
+    pub fn num_objetos(&self) -> usize {
+        self.objetos.len()
+    }
+
+    /// Define a marca de um objeto.
+    pub fn definir_marca(&mut self, indice: usize, marca: bool) {
+        if let Some(ref mut obj) = self.objetos[indice] {
+            obj.marca = marca;
+        }
+    }
+
+    /// Verifica se um objeto está marcado.
+    pub fn esta_marcado(&self, indice: usize) -> bool {
+        self.objetos
+            .get(indice)
+            .and_then(|o| o.as_ref())
+            .map_or(false, |obj| obj.marca)
     }
 }
 

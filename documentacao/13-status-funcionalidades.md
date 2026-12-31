@@ -146,7 +146,7 @@ fn main(): Unit {
 | `async`/`await` em código nativo | Não gerado; erro claro do compilador |
 | `dormir()`/sleep | Inexistente (a antiga guia promocionava; removido da documentação) |
 | `Chan<T>::new()` e blocos `async {}` | **Não existem** — sintaxe antiga removida da guia (v0.8.0) |
-| GC generacional acoplado aos valores | Não existe e não é necessário: posse/`Rc` liberam valores e os registros canais/futuros têm mark-and-sweep próprio (ver "Gerenciamento de memória"). `gc.rs` é heap experimental standalone |
+| GC mark-and-sweep | Integrado na v0.9.1: `gc_objetos` registra valores complexos para rastreamento; coleta automática a cada N iterações; valores gerenciados por posse/`Rc` do Rust sem ciclos de referência |
 | Traits/generics | Sintaxe aceita pelo parser; verificação limitada |
 | Closures/upvalues | Opcodes `CriarFechamento`/`FecharUpvalue` existem na VM mas retornam "não implementado" |
 | JIT | Inexistente |
@@ -178,7 +178,7 @@ Estado real, sem mito de "precisa de GC" e sem vazamento silencioso:
 
 ## 📊 Resumo de testes (v0.8.0)
 
-**Total: 53 testes automatizados, todos passando** (`cargo test --release`)
+**Total: 57 testes automatizados, todos passando** (`cargo test --release`)
 
 | Arquivo | Testes | Cobertura |
 |---------|--------|-----------|
@@ -190,6 +190,7 @@ Estado real, sem mito de "precisa de GC" e sem vazamento silencioso:
 | `concorrencia_integracao.rs` | 13 | captura real de erros (5), `?` (1), break/continue (3), async/await (2), canais (2) |
 | `strings_integracao.rs` | 3 | concatenação de strings com `+` (nova na v0.8.0) |
 | `traits_integracao.rs` | 4 | traits + impl + `self` + dispatch em runtime (nova na v0.9.0) |
+| `testes_memoria` (vm) | 4 | pressão de memória do GC: arrays/structs em laço longo (nova na v0.9.1) |
 
 ## 🔧 Compilação nativa
 

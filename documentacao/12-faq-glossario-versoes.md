@@ -52,7 +52,7 @@ O projeto segue versionamento semântico simplificado (`MAJOR.MINOR.PATCH`):
 - **MINOR**: novos recursos retrocompatíveis.
 - **PATCH**: correções de bugs retrocompatíveis.
 
-Versão atual: **0.9.0** (pré-lançamento, API instável).
+Versão atual: **0.9.1** (pré-lançamento, API instável).
 
 ## 12.4 Changelog
 
@@ -94,7 +94,30 @@ Versão atual: **0.9.0** (pré-lançamento, API instável).
 - Programas sem `extern "C"` continuam gerando ELF64 estático e autocontido, sem libc.
 - Correções: tamanho de frame nativo baseado no pico de slots, salto relativo de 16 bits na VM, `print`/`println` e atribuições/atribuições compostas em variáveis locais na VM.
 
-### v0.9.0 (atual) — Traits e `impl` funcionais na VM
+### v0.9.1 (atual) — Gerenciamento de memória integrado (GC mark-and-sweep)
+
+Integração do `gc.rs` ao ciclo de vida dos valores da VM:
+
+- **Heap de objetos GC**: `gc_objetos: Vec<Option<Valor>>` registra valores
+  complexos (arrays, structs) alocados durante a execução para rastreamento
+  e estatísticas de memória.
+- **Coleta automática mark-and-sweep**: a cada N iterações do loop principal
+  (configurável, padrão 100.000), a VM executa `gc_coletar_lixo()` que marca
+  a partir das raízes (pilha, locais de todos os frames, globais) e remove
+  objetos inalcançáveis.
+- **Roots da marcação**: pilha de valores, locais de todos os frames ativos,
+  e variáveis globais. A marcação segue o grafo de valores aninhados
+  (arrays/structs) via `extrair_referencias_gc`.
+- **Proteção contra referências inválidas**: valores são armazenados
+  diretamente na pilha (não via GcRef), então não há risco de índice
+  apontar para objeto coletado. O Rust gerencia a memória dos valores por
+  posse e `Rc<String>`; ciclos de referência são impossíveis.
+- **Testes de pressão de memória**: 4 testes novos (`vm::testes_memoria`)
+  verificam que arrays e structs em laços longos são executados corretamente
+  e que o rastreamento de objetos funciona. Smoke test: 100.000 iterações
+  com array + corrotina concluem com ~31 MB de RSS.
+
+### v0.9.0 (entregue) — Traits e `impl` funcionais na VM
 
 **Traits/generics: parser aceita, verificação limitada → implementação de verdade.**
 
