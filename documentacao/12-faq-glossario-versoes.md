@@ -52,7 +52,7 @@ O projeto segue versionamento semântico simplificado (`MAJOR.MINOR.PATCH`):
 - **MINOR**: novos recursos retrocompatíveis.
 - **PATCH**: correções de bugs retrocompatíveis.
 
-Versão atual: **0.7.6** (pré-lançamento, API instável).
+Versão atual: **0.8.0** (pré-lançamento, API instável).
 
 ## 12.4 Changelog
 
@@ -94,7 +94,45 @@ Versão atual: **0.7.6** (pré-lançamento, API instável).
 - Programas sem `extern "C"` continuam gerando ELF64 estático e autocontido, sem libc.
 - Correções: tamanho de frame nativo baseado no pico de slots, salto relativo de 16 bits na VM, `print`/`println` e atribuições/atribuições compostas em variáveis locais na VM.
 
-### v0.7.6 (atual)
+### v0.8.0 (atual) — Auditoria completa: tudo que a documentação anuncia, confirmado
+Auditoria recurso por recurso (ver `13-status-funcionalidades.md`): cada construção
+documentada foi testada com programas executáveis. Tudo que estava incompleto foi
+implementado de verdade; o que continua parcial está declarado na tabela de limitações.
+
+- **`try/handle` com captura REAL de erros**: a VM registra o handler (`Tentar` guarda
+  IP + marca da pilha), faz unwind em erro, salta para o handler e empilha a mensagem.
+  `handle e => { ... }` vincula `e` (string) a uma variável local; `handle _ =>` descarta.
+  Corrigido o deslocamento de +3 bytes do Pulo inicial que corrompia o IP do handler.
+  Antes: erro dentro de `try` derrubava o programa.
+- **`break` e `continue` implementados**: existiam só na documentação (o exemplo do guia
+  falhava no parse). Agora são comandos reais na AST/parser/compiler, com saltos de 16
+  bits na VM **e** rótulos no compilador nativo.
+- **Operador `?` consertado**: o parser descartava o operando (`f(x)?` estourava a pilha).
+  `?` sobre `Null` levanta erro capturável por `try/handle`; sobre valor não-nulo, passa.
+- **Corrotinas `async/await` executando de verdade**: `async fn` nem parseava (erro de
+  sintaxe por consumo duplo de `fn`). Criado o opcode `ChamarAsync` (frame de corrotina +
+  Futuro + fila do escalonador); `await` suspende e retoma com o valor; corrotinas
+  pendentes rodam antes do fim (fire-and-forget). `await` na VM deixou de ser skeleton.
+- **Canais CSP consertados**: `send` como instruct estourava a pilha (não empilhava o
+  resultado); emissor bloqueado por buffer cheio **descartava o valor**; receptor
+  bloqueado não recebia valor na retomada. Agora há rendezvous real (send entrega a
+  receptor bloqueado), valor pendente preservado e exemplo produtor–consumidor testado.
+- **Type checker**: `canal_novo()` tipado como `Canal(Unidade)` dinâmico (compatível com
+  `Chan<T>`); `await expr` tipado com o tipo interno; `e` de handler tipado como string.
+- **Concatenação de strings com `+` implementada**: `"Olá, " + nome` falhava no
+  type checker ("exige tipos numéricos") apesar de aparecer na documentação; agora
+  `string + qualquer` concatena (números/booleanos/chars convertidos no runtime).
+- **16 testes novos**: `tests/concorrencia_integracao.rs` (13: captura de erros 5,
+  `?` 1, break/continue 3, async/await 2, canais 2) e `tests/strings_integracao.rs`
+  (3). **Total: 45 testes passando.**
+- **Exemplos reais adicionados**: `exemplos/async_basico.fib` e
+  `exemplos/produtor_consumidor.fib`, ambos executados e verificados.
+- **Documentação auditada**: guia 4.8/4.9 reescritos (removida a sintaxe fantasma
+  `Chan<T>::new()`, blocos `async {}`, `dormir()`, `Result` em runtime), biblioteca
+  padrão (06) com banner de status real, referência técnica (05) e receitas (11)
+  corrigidas, README com a lista de recursos reais.
+
+### v0.7.6 (entregue)
 - **`try/handle` com captura de erros em runtime**: handlers são registrados na pilha e erros podem ser capturados
 - **29 testes automatizados** passando (6 unitários + 3 FFI + 6 floats + 7 arrays/structs + 7 match/try)
 - **`match` totalmente funcional**: todos os casos de teste passam

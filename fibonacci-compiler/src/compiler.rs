@@ -37,6 +37,8 @@ pub struct SimboloFuncao {
     pub eh_externa: bool,  // true se é função FFI (extern "C")
     /// Índice em `Chunk::funcoes_externas` quando `eh_externa` é true.
     pub indice_externo: Option<usize>,
+    /// true se a função é `async fn`: chamadas geram corrotina + futuro.
+    pub eh_async: bool,
 }
 
 pub struct Compilador {
@@ -48,6 +50,13 @@ pub struct Compilador {
     funcoes_externas: Vec<FuncaoExternaInfo>,
     /// Saltos pendentes para correção posterior (posição, rótulo)
     pendentes_salto: Vec<(usize, String)>,
+    /// Pilha de contextos de laço para `break`/`continue`:
+    /// cada entrada guarda as posições dos saltos `break` pendentes
+    /// (corrigidos no fim do laço) e o destino do `continue` (início do laço).
+    pilha_lacos: Vec<(Vec<usize>, usize)>,
+    /// Posições (no chunk pré-deslocamento) dos operandos de IP dos `Tentar`.
+    /// São corrigidas em +3 após a inserção do Pulo inicial no início do `compilar`.
+    posicoes_tentar: Vec<usize>,
 }
 
 impl Compilador {
@@ -60,6 +69,8 @@ impl Compilador {
             funcao_atual: None,
             funcoes_externas: Vec::new(),
             pendentes_salto: Vec::new(),
+            pilha_lacos: Vec::new(),
+            posicoes_tentar: Vec::new(),
         }
     }
 
@@ -69,13 +80,14 @@ impl Compilador {
         // referenciar funções declaradas mais tarde no arquivo.
         for decl in declaracoes {
             match decl {
-                Declaracao::Funcao { nome, parametros, .. } => {
+                Declaracao::Funcao { nome, parametros, assincrono, .. } => {
                     self.tabela_simbolos.push(SimboloFuncao {
                         nome: nome.clone(),
                         endereco: 0, // será preenchido na segunda passagem
                         num_parametros: parametros.len(),
                         eh_externa: false,
                         indice_externo: None,
+                        eh_async: *assincrono,
                     });
                 }
                 Declaracao::FuncaoExterna { nome, biblioteca, parametros, retorno, variadica } => {
@@ -93,6 +105,7 @@ impl Compilador {
                         num_parametros: parametros.len(),
                         eh_externa: true,
                         indice_externo: Some(indice),
+                        eh_async: false,
                     });
                 }
                 _ => {}
@@ -139,6 +152,21 @@ impl Compilador {
             for endereco in self.chunk.enderecos_funcoes.iter_mut() {
                 *endereco += 3;
             }
+
+            // Ajustar os IPs de handler embutidos nos operandos de `Tentar`
+            // (endereços absolutos gravados antes do deslocamento do Pulo).
+            for pos in &self.posicoes_tentar {
+                let idx = pos + 3;
+                if idx + 1 < self.chunk.codigo.len() {
+                    let valor = u16::from_le_bytes([
+                        self.chunk.codigo[idx],
+                        self.chunk.codigo[idx + 1],
+                    ]);
+                    let bytes = valor.wrapping_add(3).to_le_bytes();
+                    self.chunk.codigo[idx] = bytes[0];
+                    self.chunk.codigo[idx + 1] = bytes[1];
+                }
+            }
         }
 
         // Marca fim do programa
@@ -157,6 +185,7 @@ impl Compilador {
                 self.funcao_atual = Some(nome.clone());
                 self.contador_locais = 0;
                 self.variaveis_locais.clear();
+                self.pilha_lacos.clear();
 
                 // Registra parâmetros como variáveis locais (índices 0, 1, 2, ...)
                 for (i, (nome_param, _)) in parametros.iter().enumerate() {
@@ -245,7 +274,11 @@ impl Compilador {
                 self.compilar_expressao(condicao)?;
                 // Se a condição for falsa, sai do loop.
                 let pos_sair = self.emitir_salto(Instrucao::PuloSeFalso);
+                // Registra o contexto do laço: `continue` salta para a condição
+                // e os saltos `break` são corrigidos no fim do laço.
+                self.pilha_lacos.push((Vec::new(), pos_inicio_loop));
                 self.compilar_bloco(corpo)?;
+                let (saltos_quebra, _) = self.pilha_lacos.pop().expect("contexto de laço balanceado");
                 // Salta de volta para o início do loop.
                 let pos_volta = self.emitir_salto(Instrucao::Pulo);
                 // Deslocamento relativo: do byte após o operando do Pulo até o início do loop.
@@ -260,12 +293,19 @@ impl Compilador {
                 self.chunk.codigo[pos_volta + 1] = bytes[1];
                 // Corrigir o salto de saída (PuloSeFalso) para apontar para depois do Pulo.
                 self.corrigir_salto(pos_sair);
+                // Corrigir todos os saltos `break` para apontarem para depois do laço.
+                for pos in saltos_quebra {
+                    self.corrigir_salto(pos);
+                }
                 Ok(())
             }
             Comando::Loop { corpo } => {
                 // Marca o início do loop infinito.
                 let pos_inicio_loop = self.chunk.codigo.len();
+                // Registra o contexto do laço para `break`/`continue`.
+                self.pilha_lacos.push((Vec::new(), pos_inicio_loop));
                 self.compilar_bloco(corpo)?;
+                let (saltos_quebra, _) = self.pilha_lacos.pop().expect("contexto de laço balanceado");
                 // Salta de volta para o início (loop infinito).
                 let pos_volta = self.emitir_salto(Instrucao::Pulo);
                 // Deslocamento relativo: do byte após o operando do Pulo até o início do loop.
@@ -278,6 +318,40 @@ impl Compilador {
                 let bytes = (deslocamento_volta as i16).to_le_bytes();
                 self.chunk.codigo[pos_volta] = bytes[0];
                 self.chunk.codigo[pos_volta + 1] = bytes[1];
+                // Corrigir todos os saltos `break` para apontarem para depois do laço.
+                for pos in saltos_quebra {
+                    self.corrigir_salto(pos);
+                }
+                Ok(())
+            }
+            Comando::Quebra => {
+                // `break;`: emite um salto com placeholder; o destino (fim do
+                // laço) é corrigido quando o laço termina.
+                if self.pilha_lacos.is_empty() {
+                    return Err(ErroCompilacao::novo("'break' fora de laço 'while'/'loop'"));
+                }
+                let pos = self.emitir_salto(Instrucao::Pulo);
+                self.pilha_lacos.last_mut().expect("pilha de laços verificada").0.push(pos);
+                Ok(())
+            }
+            Comando::Continuar => {
+                // `continue;`: salto de volta para o início do laço (condição no `while`,
+                // topo no `loop`).
+                if self.pilha_lacos.is_empty() {
+                    return Err(ErroCompilacao::novo("'continue' fora de laço 'while'/'loop'"));
+                }
+                let destino = self.pilha_lacos.last().expect("pilha de laços verificada").1;
+                let pos = self.emitir_salto(Instrucao::Pulo);
+                // Deslocamento relativo: do byte após o operando do Pulo até o início do laço.
+                let deslocamento = destino as i64 - (pos as i64 + 2);
+                if deslocamento < i16::MIN as i64 || deslocamento > i16::MAX as i64 {
+                    return Err(ErroCompilacao::novo(
+                        "'continue' excede o limite de salto relativo de 16 bits",
+                    ));
+                }
+                let bytes = (deslocamento as i16).to_le_bytes();
+                self.chunk.codigo[pos] = bytes[0];
+                self.chunk.codigo[pos + 1] = bytes[1];
                 Ok(())
             }
         }
@@ -354,6 +428,11 @@ impl Compilador {
                     OperadorUnario::Nao => self.emitir_instrucao(Instrucao::Nao, 0),
                     OperadorUnario::Menos => self.emitir_instrucao(Instrucao::Negar, 0),
                     OperadorUnario::Mais => {} // identidade: mantém o operando na pilha
+                    OperadorUnario::Esperar => {
+                        // `await futuro`: o futuro está no topo da pilha;
+                        // Suspender o desbloqueia/retoma com o valor concluído.
+                        self.emitir_instrucao(Instrucao::Suspender, 0);
+                    }
                     _ => self.emitir_instrucao(Instrucao::Pop, 0),
                 }
                 Ok(())
@@ -452,6 +531,12 @@ impl Compilador {
                             self.emitir_instrucao(Instrucao::ChamadaExterna, 0);
                             self.emitir_byte(indice_externo as u8, 0);
                             self.emitir_byte(argumentos.len() as u8, 0);
+                        } else if simbolo.eh_async {
+                            // Chamada de função async: cria corrotina + futuro.
+                            // O resultado é um Valor::Futuro; use `await` para obtê-lo.
+                            self.emitir_instrucao(Instrucao::ChamarAsync, 0);
+                            self.emitir_byte(pos as u8, 0); // índice da função na tabela
+                            self.emitir_byte(argumentos.len() as u8, 0); // número de argumentos
                         } else {
                             // Chamada de função normal
                             self.emitir_instrucao(Instrucao::ChamarFuncao, 0);
@@ -571,14 +656,17 @@ impl Compilador {
                 Ok(())
             }
             Expressao::Try { bloco, tratamentos, senao } => {
-                // Estrutura:
-                //   Tentar <ip_handler_lo> <ip_handler_hi>
+                // Estrutura (v0.8.0 — captura real de erros em runtime):
+                //   Tentar <ip_handler_lo> <ip_handler_hi>  ; registra handler + marca da pilha
                 //   <corpo do try>
-                //   Pulo <fim>          // sucesso: pular handlers
-                //   Tratar:             // handler 1
-                //   <corpo do handler>
-                //   Pulo <fim>
-                //   <senao>             // else se handlers não correspondem
+                //   Pulo <pos_limpar>     ; sucesso: vai para a limpeza
+                //   Tratar:               ; = ip_handler (a VM salta aqui em erro,
+                //                         ;   com a mensagem no topo da pilha)
+                //     <vincula `e` a local | descarta mensagem>
+                //     <corpo do handler>
+                //     Pulo <fim>
+                //   [sem handlers: Tratar + Pop + <senao> + Pulo <fim>]
+                //   LimparTentar:         ; = pos_limpar (remove o handler do try)
                 // Fim:
 
                 // Emitir Tentar com placeholder para o IP do handler (será corrigido depois)
@@ -586,35 +674,68 @@ impl Compilador {
                 let pos_ip_handler = self.chunk.codigo.len();
                 self.emitir_byte(0x00, 0); // Placeholder byte baixo
                 self.emitir_byte(0x00, 0); // Placeholder byte alto
+                // Registra a posição para correção do deslocamento do Pulo inicial.
+                self.posicoes_tentar.push(pos_ip_handler);
 
                 // Compilar o corpo do try
                 self.compilar_bloco(bloco)?;
 
-                // Pular handlers se sucesso
-                let pos_pulo_fim = self.emitir_salto(Instrucao::Pulo);
+                // Em sucesso, pular os handlers até a limpeza (LimparTentar).
+                let pos_pulo_sucesso = self.emitir_salto(Instrucao::Pulo);
 
                 // Handlers (Tratar)
                 let ip_handler = self.chunk.codigo.len();
+                let mut saltos_handlers: Vec<usize> = Vec::new();
                 if !tratamentos.is_empty() {
-                    for (_pattern, handler_bloco) in tratamentos {
+                    for (padrao, handler_bloco) in tratamentos {
                         self.emitir_instrucao(Instrucao::Tratar, 0);
-                        self.compilar_bloco(handler_bloco)?;
-                        // Pular para o fim após handler
-                        let pos_pulo_handler_fim = self.emitir_salto(Instrucao::Pulo);
-                        self.corrigir_salto(pos_pulo_handler_fim);
+                        match padrao {
+                            Pattern::Identificador(nome) => {
+                                // Vincula a mensagem de erro (no topo da pilha) a uma
+                                // variável local acessível no corpo do handler.
+                                let slot = self.contador_locais;
+                                self.contador_locais += 1;
+                                self.variaveis_locais.insert(nome.clone(), slot);
+                                self.emitir_instrucao(Instrucao::ArmazenarLocal, 0);
+                                self.emitir_byte(slot as u8, 0);
+                                self.compilar_bloco(handler_bloco)?;
+                                self.variaveis_locais.remove(nome);
+                            }
+                            _ => {
+                                // Curinga ou literal: descarta a mensagem.
+                                self.emitir_instrucao(Instrucao::Pop, 0);
+                                self.compilar_bloco(handler_bloco)?;
+                            }
+                        }
+                        // Pular para o fim após o handler (corrigido no final).
+                        let pos = self.emitir_salto(Instrucao::Pulo);
+                        saltos_handlers.push(pos);
                     }
-                }
-
-                // Senao (else)
-                if let Some(senao_bloco) = senao {
+                } else if let Some(senao_bloco) = senao {
+                    // Sem handlers: em erro, descarta a mensagem e executa `senao`
+                    // como fallback.
+                    self.emitir_instrucao(Instrucao::Tratar, 0);
+                    self.emitir_instrucao(Instrucao::Pop, 0);
                     self.compilar_bloco(senao_bloco)?;
+                    let pos = self.emitir_salto(Instrucao::Pulo);
+                    saltos_handlers.push(pos);
                 }
 
-                // Fim: corrigir o Pulo do try para cá
+                // Limpeza do sucesso: remove o handler registrado pelo Tentar
+                // e cai de falls-through para o fim.
+                let pos_limpar = self.chunk.codigo.len();
+                self.emitir_instrucao(Instrucao::LimparTentar, 0);
                 let fim = self.chunk.codigo.len();
-                self.corrigir_salto(pos_pulo_fim);
 
-                // Corrigir o IP do handler no Tentar
+                // Corrigir o salto de sucesso para cair no LimparTentar.
+                self.corrigir_salto_para(pos_pulo_sucesso, pos_limpar)?;
+                // Corrigir os saltos dos handlers para o fim (depois do LimparTentar).
+                for pos in saltos_handlers {
+                    self.corrigir_salto_para(pos, fim)?;
+                }
+
+                // Corrigir o IP do handler no Tentar (ainda no deslocamento pré-Pulo;
+                // `compilar` aplica o +3 final em `posicoes_tentar`).
                 let ip_handler_lo = (ip_handler & 0xFF) as u8;
                 let ip_handler_hi = ((ip_handler >> 8) & 0xFF) as u8;
                 self.chunk.codigo[pos_ip_handler] = ip_handler_lo;
@@ -622,7 +743,10 @@ impl Compilador {
 
                 Ok(())
             }
-            Expressao::PropagarErro => {
+            Expressao::PropagarErro(inner) => {
+                // Compila o valor; a VM verifica se é Nulo (erro capturável)
+                // ou o repassa sem alteração.
+                self.compilar_expressao(inner)?;
                 self.emitir_instrucao(Instrucao::PropagarErro, 0);
                 Ok(())
             }
@@ -771,6 +895,22 @@ impl Compilador {
         self.chunk.codigo[posicao] = bytes[0];
         self.chunk.codigo[posicao + 1] = bytes[1];
     }
+
+    /// Corrige um salto de 16 bits para apontar a um endereço absoluto arbitrário
+    /// (frente ou trás), usado pelos saltos de `try/handle`.
+    fn corrigir_salto_para(&mut self, posicao: usize, alvo: usize) -> Result<(), ErroCompilacao> {
+        let proxima_instrucao = posicao + 2;
+        let deslocamento = alvo as i64 - proxima_instrucao as i64;
+        if deslocamento < i16::MIN as i64 || deslocamento > i16::MAX as i64 {
+            return Err(ErroCompilacao::novo(
+                "salto de 'try/handle' excede o limite de 16 bits",
+            ));
+        }
+        let bytes = (deslocamento as i16).to_le_bytes();
+        self.chunk.codigo[posicao] = bytes[0];
+        self.chunk.codigo[posicao + 1] = bytes[1];
+        Ok(())
+    }
 }
 
 fn instrucao_para_opcode(instrucao: &Instrucao) -> Opcode {
@@ -815,9 +955,11 @@ fn instrucao_para_opcode(instrucao: &Instrucao) -> Opcode {
         Instrucao::CriarFuturo => Opcode::CriarFuturo,
         Instrucao::Suspender => Opcode::Suspender,
         Instrucao::Resumir => Opcode::Resumir,
+        Instrucao::ChamarAsync => Opcode::ChamarAsync,
         Instrucao::Tentar => Opcode::Tentar,
         Instrucao::Tratar => Opcode::Tratar,
         Instrucao::PropagarErro => Opcode::PropagarErro,
+        Instrucao::LimparTentar => Opcode::LimparTentar,
         Instrucao::ChamadaNativa => Opcode::ChamadaNativa,
         Instrucao::ChamadaExterna => Opcode::ChamadaExterna,
         Instrucao::Fim => Opcode::Fim,

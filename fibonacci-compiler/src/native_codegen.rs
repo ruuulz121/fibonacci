@@ -136,6 +136,8 @@ pub struct NativeCodegen {
     plt: Vec<u8>,
     finalizado: bool,
     formato: FormatoObjeto,
+    /// Pilha de rótulos de laço para `break`/`continue`: (início, fim).
+    pilha_lacos_nativos: Vec<(String, String)>,
 }
 
 impl NativeCodegen {
@@ -164,6 +166,7 @@ impl NativeCodegen {
             plt: Vec::new(),
             finalizado: false,
             formato,
+            pilha_lacos_nativos: Vec::new(),
         }
     }
 
@@ -610,7 +613,10 @@ impl NativeCodegen {
                 self.emissor.test_reg_reg(Reg::Rax, Reg::Rax);
                 // PuloSeFalso: se condição falsa (zero), sai do loop.
                 self.emissor.jcc_alvo(Cond::E, &rot_fim);
+                // Registra o laço para `break` (vai ao fim) e `continue` (volta ao início).
+                self.pilha_lacos_nativos.push((rot_inicio.clone(), rot_fim.clone()));
                 self.compilar_bloco(corpo)?;
+                self.pilha_lacos_nativos.pop();
                 // Pulo de volta para o início.
                 self.emissor.jmp_alvo(&rot_inicio);
                 self.emissor.rotulo(&rot_fim);
@@ -620,10 +626,31 @@ impl NativeCodegen {
                 let rot_inicio = self.emissor.rotulo_unico("loop_inicio");
                 let rot_fim = self.emissor.rotulo_unico("loop_fim");
                 self.emissor.rotulo(&rot_inicio);
+                // Registra o laço para `break`/`continue`.
+                self.pilha_lacos_nativos.push((rot_inicio.clone(), rot_fim.clone()));
                 self.compilar_bloco(corpo)?;
+                self.pilha_lacos_nativos.pop();
                 // Pulo de volta para o início (loop infinito).
                 self.emissor.jmp_alvo(&rot_inicio);
                 self.emissor.rotulo(&rot_fim);
+                Ok(Categoria::Unidade)
+            }
+            Comando::Quebra => {
+                let (_, rot_fim) = self
+                    .pilha_lacos_nativos
+                    .last()
+                    .ok_or_else(|| "'break' fora de laço 'while'/'loop'".to_string())?
+                    .clone();
+                self.emissor.jmp_alvo(&rot_fim);
+                Ok(Categoria::Unidade)
+            }
+            Comando::Continuar => {
+                let (rot_inicio, _) = self
+                    .pilha_lacos_nativos
+                    .last()
+                    .ok_or_else(|| "'continue' fora de laço 'while'/'loop'".to_string())?
+                    .clone();
+                self.emissor.jmp_alvo(&rot_inicio);
                 Ok(Categoria::Unidade)
             }
         }

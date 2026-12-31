@@ -1,6 +1,6 @@
 # fibonacci
 
-Linguagem de programação fibonacci e seu compilador `fib` (versão **0.7.6**), escritos em Rust usando apenas a biblioteca padrão (`std`).
+Linguagem de programação fibonacci e seu compilador `fib` (versão **0.8.0**), escritos em Rust usando apenas a biblioteca padrão (`std`).
 
 ## Recursos
 
@@ -57,6 +57,7 @@ Consulte `documentacao/01-introducao.md` e `fibonacci-compiler/FERRAMENTAS.md` p
 
 ## Changelog resumido
 
+- **v0.8.0** — Auditoria completa: `try/handle` captura erros de verdade (handler vincula `e`), `break`/`continue` implementados, `?` consertado, corrotinas `async/await` executando, canais CSP com rendezvous real, concatenação de strings, documentação auditada, 45 testes.
 - **v0.7.6** — `try/handle` com captura de erros em runtime implementada, 29 testes passando.
 - **v0.7.5** — Formatação de floats corrigida, 26 testes passando, match totalmente funcional.
 - **v0.7.4** — Formatação limpa de floats corrigida (`0.30000000000000004` → `0.3`), 26 testes passando.
@@ -82,20 +83,36 @@ O projeto segue [Semantic Versioning](https://semver.org/): `MAJOR.MINOR.PATCH`
 | **MINOR** | `0.5.6` → `0.6.0` | Adiciona recurso novo sem quebrar nada (ex: `while`, `ler_linha`) |
 | **PATCH** | `0.5.6` → `0.5.7` | Apenas correção de bugs ou documentação (ex: consertar divisão por zero) |
 
-## Recursos não implementados (planejados)
+## Status real dos recursos (v0.8.0)
 
-Os seguintes itens estão registrados no código mas **não têm implementação funcional**:
+Auditoria completa com testes em [`documentacao/13-status-funcionalidades.md`](documentacao/13-status-funcionalidades.md).
+Resumo do que **funciona de verdade** (45 testes automatizados passando):
 
-- **Arrays** (`[...]`): opcodes `CriarArray` / `Índice` estão definidos mas não implementados.
-- **Structs**: opcodes `CriarEstrutura` / `AcessoCampo` estão definidos mas não implementados.
-- **`match`**: apenas esqueleto (faz `Pop`, sem desvio de ramos).
-- **`io::ler_linha()`**: entrada do usuário não implementada (apenas `ler_linha()` built-in global existe).
-- **`string_para_inteiro` / `inteiro_para_string`**: registradas como nativas mas sem corpo.
-- **`array_empurrar`**: registrado como nativo mas sem corpo.
+- ✅ Funções, `print`/`println`, `if/else if/else`, `while`, `loop`, **`break`/`continue`**
+- ✅ **`match`** com literais, curinga `_` e identificadores
+- ✅ **Arrays** (`[...]`, `arr[i]`, `array_tamanho`, `array_empurrar`)
+- ✅ **Structs** (`struct`, criação, acesso a campos)
+- ✅ **`try/handle` com captura real de erros** — `handle e => { ... }` vincula a mensagem
+- ✅ **Operador `?`** — propaga `Null` como erro capturável
+- ✅ **Corrotinas `async/await`** executando na VM (escalonador cooperativo)
+- ✅ **Canais CSP** (`canal_novo`, `send`, `recv`) com rendezvous real
+- ✅ Concatenação de strings (`"Olá, " + nome`), `ler_linha()`, `string_para_inteiro`, `inteiro_para_string`
+- ✅ **FFI C real** (`extern "C"`) na VM (dlopen/dlsym) e no compilador nativo
+- ✅ Compilação nativa x86_64: Linux (ELF64), macOS (Mach-O), Windows (PE32+)
 
-## Limitações conhecidas da v0.5.6
+O que ainda é **parcial ou inexistente** (sem anúncio inflado):
 
-- Este repositório foi desenvolvido e validado apenas em **macOS x86_64**. Não é possível confirmar que os binários nativos gerados (ELF Linux, Mach-O macOS, PE Windows) executam corretamente em outras plataformas; teste no alvo de destino antes de usar em produção.
+- ⚠️ `try/handle` e `async/await` **não são gerados em código nativo** (erro claro do compilador)
+- ⚠️ Sem `dormir()`/sleep nativo; interleaving de corrotinas só em pontos de bloqueio
+- ⚠️ Captura de erros não traversa frames (função chamada dentro de `try` propaga como erro de execução)
+- ⚠️ Closures/upvalues: opcodes registrados mas "não implementado" na VM
+- ⚠️ GC mark-and-sweep existe mas não é acoplado ao ciclo de vida dos valores
+- ⚠️ Traits/generics: parser aceita, verificação limitada. JIT: não existe.
+
+## Limitações conhecidas da v0.8.0
+
+- Desenvolvido e validado em **macOS x86_64**. Os binários nativos para Linux (ELF) e Windows (PE32+) são gerados no cross-compile, mas a execução só foi verificada no alvo Linux via build; teste no destino antes de produção.
 - Binários nativos gerados em uma plataforma não rodam em outra; execute `fib run` para portabilidade ou compile no alvo desejado.
-- VM: sem mistura de argumentos inteiros/ponteiros e flutuantes na mesma chamada FFI.
+- VM: sem mistura de argumentos inteiros/ponteiros e flutuantes na mesma chamada FFI variádica.
 - Nativo: sem argumentos na pilha, sem `argc`/`argv`, sem `struct`/`enum`/arrays/globais.
+- Canais: sempre síncronos (`canal_novo()` sem capacidade); `recv` tipado como `Unit`.

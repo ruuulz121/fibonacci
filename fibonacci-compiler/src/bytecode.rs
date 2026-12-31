@@ -82,11 +82,13 @@ pub enum Instrucao {
     CriarFuturo,            // transforma corpo async em Future (endereço no byte seguinte)
     Suspender,              // suspende corrotina atual (await)
     Resumir,                // retoma corrotina suspensa
+    ChamarAsync,            // chama função async: cria corrotina + futuro (índice e nº de args)
 
     // Tratamento de erros
     Tentar,                 // marca ponto de tratamento de erro
     Tratar,                 // handler de erro
     PropagarErro,           // operador `?`
+    LimparTentar,           // remove o handler registrado (caminho de sucesso do try)
 
     // FFI / extern
     ChamadaNativa,          // chama função nativa registrada no runtime (built-ins)
@@ -192,10 +194,12 @@ pub enum Opcode {
     CriarFuturo       = 0x60,
     Suspender         = 0x61,
     Resumir           = 0x62,
+    ChamarAsync       = 0x64,
     // Tratamento de erros
     Tentar            = 0x70,
     Tratar            = 0x71,
     PropagarErro      = 0x72,
+    LimparTentar      = 0x73,
     // FFI / extern
     ChamadaNativa     = 0x80,
     ChamadaExterna    = 0x81,

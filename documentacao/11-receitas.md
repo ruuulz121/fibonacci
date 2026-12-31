@@ -77,34 +77,50 @@ fn main(): Unit {
 
 ## 11.5 Usar filas de trabalho com canais
 
+Receita **verificada em v0.8.0** (testes `canal_simples_enva_e_recebe` e
+`produtor_consumidor_com_corrotina`; exemplo executável em
+`fibonacci-compiler/exemplos/produtor_consumidor.fib`).
+
+Padrão real suportado: `canal_novo()` cria o canal; `async fn` cria a corrotina
+produtora; `main` consome com `recv` (suspende até haver envio) e finaliza com
+`await` na corrotina:
+
 ```fibonacci
 package exemplo;
 
 async fn produtor(canal: Chan<i32>): Unit {
-    let mut i: i32 = 0;
-    while i < 10 {
-        send(canal, i);
-        i = i + 1;
-    }
-}
-
-async fn consumidor(canal: Chan<i32>): Unit {
-    let mut recebidos: i32 = 0;
-    while recebidos < 10 {
-        let valor = recv(canal);
-        print(valor);
-        print("\n");
-        recebidos = recebidos + 1;
-    }
+    send(canal, 1);
+    send(canal, 2);
+    send(canal, 3);
+    send(canal, 4);
+    send(canal, 5);
 }
 
 fn main(): Unit {
-    let canal = Chan<i32>::new();
+    let canal = canal_novo();
+    let p = produtor(canal);   // corrotina produtora (Futuro)
 
-    async { produtor(canal); };
-    async { consumidor(canal); };
+    // Cada recv suspende main até o produtor enviar.
+    let v1 = recv(canal);
+    let v2 = recv(canal);
+    let v3 = recv(canal);
+    let v4 = recv(canal);
+    let v5 = recv(canal);
+
+    print(v1); print(v2); print(v3); print(v4); print(v5);
+    print("\n");
+
+    let fim = await p;         // espera o produtor terminar
+    print("produtor concluído\n");
 }
 ```
+
+Observações (limitações v0.8.0, documentadas em `13-status-funcionalidades.md`):
+- Canais são sempre síncronos (`canal_novo()` sem argumento de buffer).
+- `recv` é tipado como `Unit` pelo verificador (valor dinâmico em runtime);
+  aritmética direta sobre o recebido exige conversão futura.
+- O padrão antigo com `Chan<T>::new()` e blocos `async {}` **não existe** no
+  compilador — foi removido desta documentação.
 
 ## 11.6 Retry simples com loop
 

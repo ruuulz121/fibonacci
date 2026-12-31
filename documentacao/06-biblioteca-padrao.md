@@ -1,5 +1,19 @@
 # 6. Biblioteca padrão
 
+> **⚠️ Status de implementação (v0.8.0)** — Leia antes de usar este documento:
+>
+> **O que existe de verdade** (built-ins globais, testados em `cargo test --release`):
+> `print`, `println`, `ler_linha`, `string_para_inteiro`, `inteiro_para_string`,
+> `array_tamanho`, `array_empurrar`, `canal_novo`, `send`, `recv`, e corrotinas
+> `async fn`/`await`. Exemplos executáveis em `fibonacci-compiler/exemplos/`.
+>
+> **O que este documento descreve como projeto** (sintaxe com `import` e
+> `módulo::função` — `io::`, `json::`, `net::`, `fs::`, `time::`, `test::`,
+> `collections::`, `string::`): **não está implementado** no compilador/VM.
+> As seções abaixo são a especificação planejada da biblioteca; use os
+> built-ins globais acima até a implementação. O status verificado de cada
+> recurso está em [`13-status-funcionalidades.md`](13-status-funcionalidades.md).
+
 A biblioteca padrão de fibonacci é enxuta e cobre tarefas comuns de aplicações de grande porte. Os módulos são importados com `import nomedomodulo;` ou `from nomedomodulo import { funcao };`.
 
 ## 6.1 Módulo `io`

@@ -1,0 +1,48 @@
+// produtor_consumidor.fib — Canais CSP + corrotinas na linguagem fibonacci.
+//
+// Executar com:  fib run exemplos/produtor_consumidor.fib
+//
+// Semântica implementada na VM (v0.8.0):
+//   - send(c, v): se há receptor bloqueado, entrega direto (rendezvous);
+//     senão bufferiza.
+//   - recv(c): retorna o valor do buffer ou suspende a corrotina até haver envio.
+// Testado em tests/concorrencia_integracao.rs.
+
+package produtor_consumidor;
+
+// Produtor: envia 1..5 pelo canal e termina.
+async fn produtor(c: Chan<i32>): Unit {
+    send(c, 1);
+    send(c, 2);
+    send(c, 3);
+    send(c, 4);
+    send(c, 5);
+}
+
+fn main(): Unit {
+    print("=== Produtor–consumidor ===\n");
+
+    let c = canal_novo();       // canal síncrono
+    let p = produtor(c);        // cria a corrotina produtora
+
+    // Consome os 5 valores; cada recv suspende main até o produtor enviar.
+    // Observação: recv é tipado como Unit pelo verificador (canais são
+    // dinâmicos em v0.8.0), então valores recebidos são impressos diretamente.
+    let v1 = recv(c);
+    let v2 = recv(c);
+    let v3 = recv(c);
+    let v4 = recv(c);
+    let v5 = recv(c);
+
+    print("valores: ");
+    print(v1); print(" "); print(v2); print(" ");
+    print(v3); print(" "); print(v4); print(" ");
+    print(v5);
+    print("\n");
+
+    // Espera o produtor terminar (já concluído; await imediato).
+    let fim = await p;
+    print("produtor concluído\n");
+
+    print("=== fim ===\n");
+}

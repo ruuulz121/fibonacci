@@ -274,21 +274,41 @@ Léxico (estático). Blocos criam novo escopo. Variáveis capturadas por closure
 
 ### Memória
 
-Garbage Collector (tracing, mark-and-sweep, geracional). Não há desalocação manual em código seguro.
+Os valores são gerenciados por contagem de referências implícita via `Rc` no
+runtime da VM. Há um GC mark-and-sweep em `gc.rs`, mas ele **não está acoplado**
+ao ciclo de vida dos valores nesta versão. Não há desalocação manual em código
+de usuário.
 
-### Concorrência
+### Concorrência (status real v0.8.0)
 
-- `async fn` declara corrotina; chamada retorna `Future<T>` sem executar imediatamente.
-- `await` suspende a corrotina (não a thread do SO).
-- Executor com work-stealing multi-thread.
-- Canais `Chan<T>` para passagem de mensagem (CSP); `send` e `recv` são seguros concorrentemente.
+- `async fn` declara corrotina; a chamada (`ChamarAsync`) cria o frame da
+  corrotina, enfileira no escalonador e retorna um `Valor::Futuro` sem executar
+  o corpo imediatamente.
+- `await` (opcode `Suspender`) suspende o frame atual; quando a corrotina
+  conclui, o futuro é marcado e o awaiter retoma com o valor.
+- O executor é **cooperativo e single-thread** (fila de frames prontos + filas
+  de bloqueio por canal). Não há work-stealing nem threads do SO.
+- Canais: `canal_novo()` cria canal síncrono; `send` com receptor bloqueado faz
+  rendezvous direto; `recv` em canal vazio suspende a corrotina. O valor de um
+  emissor bloqueado por buffer cheio é preservado até a entrega.
+- Corrotinas pendentes sem `await` são executadas antes do encerramento
+  (fire-and-forget).
+- Limitações: sem sleep/dormir; interleaving apenas em pontos de bloqueio;
+  `async`/`await` não são gerados em código nativo.
+- Testes: `tests/concorrencia_integracao.rs`; exemplos em `exemplos/`.
 
-### Erros
+### Erros (status real v0.8.0)
 
-- Funções que podem falhar declaram `Result<T, E>`.
-- `?` propaga erro para o chamador.
-- `try { } handle padrao => bloco [ else bloco ]` trata localmente.
-- `panic!` aborta a corrotina atual (erro de programação).
+- Erros em runtime (índice fora dos limites, divisão por zero, tipos inválidos)
+  encerram o programa **ou** são capturados por `try/handle` no mesmo frame.
+- `try { } handle e => { }` registra o handler no opcode `Tentar` (IP + marca da
+  pilha); em erro, a VM desfaz a pilha até a marca, salta para o handler e
+  empilha a mensagem (vinculada a `e` quando o padrão é identificador).
+- `?` sobre valor `Null` levanta erro capturável; sobre valor não-nulo, passa.
+- `try { } else { }` sem handlers usa o `else` como fallback de erro.
+- O tipo `Result<T, E>` existe na gramática mas **não tem implementação em
+  runtime** nesta versão; o mesmo vale para `Option<T>` e `panic!`.
+- `try/handle` não é gerado em código nativo (erro claro do compilador).
 
 ### FFI (v0.5.3)
 

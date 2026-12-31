@@ -111,8 +111,11 @@ impl Parser {
             return self.parse_funcao(publico, false);
         }
         if self.eh(Token::Async) {
-            self.avancar();
-            self.espera(Token::Fn)?;
+            self.avancar(); // consome 'async'
+            if !self.eh(Token::Fn) {
+                return Err("'async' deve anteceder 'fn'".to_string());
+            }
+            // parse_funcao consome 'fn' e o nome da função.
             return self.parse_funcao(publico, true);
         }
         if self.eh(Token::Estrutura) {
@@ -692,9 +695,10 @@ impl Parser {
                 self.espera(Token::FechaColchete)?;
                 expressao = Expressao::Indexacao { objeto: Box::new(expressao), indice: Box::new(indice) };
             } else if self.eh(Token::PontoInterrogacao) {
-                // '?' propagação de erro
+                // '?' propagação de erro: o valor da expressão à esquerda
+                // é verificado; se for Nulo, vira um erro capturável por try/handle.
                 self.avancar();
-                expressao = Expressao::PropagarErro;
+                expressao = Expressao::PropagarErro(Box::new(expressao));
             } else {
                 break;
             }
@@ -907,6 +911,16 @@ impl Parser {
                 comandos.push(self.parse_while_comando()?);
             } else if self.eh(Token::Loop) {
                 comandos.push(self.parse_loop_comando()?);
+            } else if self.eh(Token::Pausa) {
+                // `break;` interrompe o laço mais próximo.
+                self.avancar();
+                self.espera(Token::PontoEVirgula)?;
+                comandos.push(Comando::Quebra);
+            } else if self.eh(Token::Continue) {
+                // `continue;` pula para a próxima iteração do laço.
+                self.avancar();
+                self.espera(Token::PontoEVirgula)?;
+                comandos.push(Comando::Continuar);
             } else {
                 comandos.push(Comando::Expressao(self.parse_expressao()?));
                 if self.eh(Token::PontoEVirgula) {

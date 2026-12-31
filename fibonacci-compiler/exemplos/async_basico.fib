@@ -1,0 +1,45 @@
+// async_basico.fib — Corrotinas async/await na linguagem fibonacci.
+//
+// Executar com:  fib run exemplos/async_basico.fib
+//
+// Uma `async fn` chamada não executa imediatamente: ela cria uma corrotina
+// e devolve um Futuro. `await` suspende quem chama até a corrotina terminar.
+// Testado em tests/concorrencia_integracao.rs (v0.8.0).
+
+package async_basico;
+
+// Dobra o valor recebido (corrotina trivial, mas real).
+async fn dobra(x: i32): i32 {
+    return x * 2;
+}
+
+// Soma dois valores.
+async fn soma(a: i32, b: i32): i32 {
+    return a + b;
+}
+
+fn main(): Unit {
+    print("=== Corrotinas async/await ===\n");
+
+    // Chamada async cria um Futuro; await espera o resultado.
+    let f1 = dobra(21);
+    let r1 = await f1;
+    print("dobra(21) = ");
+    print(r1);
+    print("\n");
+
+    // await direto na chamada.
+    let r2 = await soma(r1, 8);
+    print("soma(42, 8) = ");
+    print(r2);
+    print("\n");
+
+    // Múltiplas corrotinas em sequência.
+    let r3 = await dobra(5);
+    let r4 = await soma(r3, r3);
+    print("dobra(5) + dobra(5) = ");
+    print(r4);
+    print("\n");
+
+    print("=== fim ===\n");
+}

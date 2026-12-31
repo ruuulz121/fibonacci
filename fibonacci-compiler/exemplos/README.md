@@ -37,3 +37,20 @@ Sem `extern "C"`, `build-native` gera ELF64 estático e autocontido. Com
 `extern "C"`, gera ELF64 dinâmico com `DT_NEEDED libc.so.6`. Os binários
 gerados são para Linux x86_64 e devem ser executados em Linux (neste ambiente
 macOS eles são validados com `file`, `objdump` e validador ELF em Python).
+
+## Corrotinas e canais (v0.8.0)
+
+- `async_basico.fib` — corrotinas `async fn`/`await`: chamadas criam Futuros,
+  `await` suspende até concluir. Verificado: `dobra(21) = 42`, `soma(42, 8) = 50`.
+- `produtor_consumidor.fib` — produtor assíncrono envia 1..5 por canal síncrono;
+  `main` consome com `recv` (suspende até haver envio) e finaliza com `await`.
+  Verificado: valores `1 2 3 4 5` e `produtor concluído`.
+
+Executar:
+
+```bash
+./target/release/fib run exemplos/async_basico.fib
+./target/release/fib run exemplos/produtor_consumidor.fib
+```
+
+Cobertos por testes em `tests/concorrencia_integracao.rs`.

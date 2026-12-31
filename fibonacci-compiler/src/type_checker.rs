@@ -288,6 +288,7 @@ impl TypeChecker {
                 self.verificar_bloco(corpo)?;
                 Ok(())
             }
+            Comando::Quebra | Comando::Continuar => Ok(()),
         }
     }
 
@@ -326,6 +327,11 @@ impl TypeChecker {
                             "string_para_inteiro" => return Ok(Tipo::Primitivo(TipoPrimitivo::I64)),
                             "inteiro_para_string" => return Ok(Tipo::Primitivo(TipoPrimitivo::String)),
                             "array_tamanho" => return Ok(Tipo::Primitivo(TipoPrimitivo::I64)),
+                            // canal_novo cria um canal dinâmico (Canal(Unidade)),
+                            // compatível com qualquer Chan<T> declarado.
+                            "canal_novo" => return Ok(Tipo::Canal(Box::new(
+                                Tipo::Primitivo(TipoPrimitivo::Unidade),
+                            ))),
                             _ => return Ok(Tipo::Primitivo(TipoPrimitivo::Unidade)),
                         }
                     }
@@ -372,6 +378,14 @@ impl TypeChecker {
                 match operador {
                     OperadorBinario::Mais | OperadorBinario::Menos |
                     OperadorBinario::Vezes | OperadorBinario::Divisao | OperadorBinario::Modulo => {
+                        // Concatenação: `string + anything` resulta em string
+                        // (a VM converte o outro lado; caracteres e números são aceitos).
+                        if matches!(operador, OperadorBinario::Mais)
+                            && (matches!(t_esq, Tipo::Primitivo(TipoPrimitivo::String))
+                                || matches!(t_dir, Tipo::Primitivo(TipoPrimitivo::String)))
+                        {
+                            return Ok(Tipo::Primitivo(TipoPrimitivo::String));
+                        }
                         if !eh_numerico(&t_esq) || !eh_numerico(&t_dir) {
                             return Err(ErroTipo::novo("Operadores aritméticos exigem tipos numéricos"));
                         }
@@ -466,10 +480,13 @@ impl TypeChecker {
                 let mut tipos_tratamentos = Vec::new();
                 for (padrao, corpo) in tratamentos {
                     self.verificar_pattern(padrao, &t_bloco)?;
-                    // Se o padrão é um identificador, vincular a variável no escopo do handler.
-                    // Usamos o tipo do bloco (t_bloco) como tipo do erro para simplificar.
+                    // Se o padrão é um identificador, vincular a variável no escopo do
+                    // handler. A mensagem de erro empilhada pela VM é do tipo string.
                     if let Pattern::Identificador(nome) = padrao {
-                        self.contexto.definir_variavel(nome.as_str(), t_bloco.clone());
+                        self.contexto.definir_variavel(
+                            nome.as_str(),
+                            Tipo::Primitivo(TipoPrimitivo::String),
+                        );
                     }
                     tipos_tratamentos.push(self.verificar_bloco_como_expressao(corpo)?);
                     // Remove a variável do escopo após o handler.
@@ -580,13 +597,16 @@ impl TypeChecker {
                     _ => Err(ErroTipo::novo("Indexação apenas em arrays e vetores")),
                 }
             }
-            Expressao::PropagarErro => {
-                // Em uma implementação completa, isso extrairia o tipo de erro de Result<T,E>
-                Ok(Tipo::Primitivo(TipoPrimitivo::Unidade))
+            Expressao::PropagarErro(inner) => {
+                // `?` sobre um valor: o tipo é o do próprio valor.
+                // Em runtime, Nulo vira um erro capturável por try/handle.
+                self.verificar_expressao(inner)
             }
-            Expressao::Esperar(_) => {
-                // await Future<T> => T
-                Ok(Tipo::Primitivo(TipoPrimitivo::Unidade))
+            Expressao::Esperar(inner) => {
+                // await expr => tipo da expressão interna.
+                // A chamada de uma `async fn` é tipada com o retorno declarado;
+                // em runtime o valor é desempacotado pelo Suspender ao retomar.
+                self.verificar_expressao(inner)
             }
             Expressao::EnviarCanal(_) | Expressao::ReceberCanal(_) => {
                 Ok(Tipo::Primitivo(TipoPrimitivo::Unidade))
@@ -636,6 +656,9 @@ impl TypeChecker {
                 }
                 Comando::Loop { corpo } => {
                     ultimo_tipo = self.verificar_bloco_como_expressao(corpo)?;
+                }
+                Comando::Quebra | Comando::Continuar => {
+                    ultimo_tipo = Tipo::Primitivo(TipoPrimitivo::Unidade);
                 }
             }
         }
@@ -739,6 +762,15 @@ fn tipos_compatíveis(a: &Tipo, b: &Tipo) -> bool {
     // Null -> qualquer ponteiro
     if matches!(a, Tipo::Primitivo(TipoPrimitivo::Nulo)) && matches!(b, Tipo::Ponteiro(_)) {
         return true;
+    }
+    // Canais: `canal_novo()` cria Canal(Unidade), que é um canal dinâmico —
+    // compatível com qualquer Chan<T> declarado.
+    if let (Tipo::Canal(ta), Tipo::Canal(tb)) = (a, b) {
+        let dyn_a = matches!(**ta, Tipo::Primitivo(TipoPrimitivo::Unidade) | Tipo::Primitivo(TipoPrimitivo::Nulo));
+        let dyn_b = matches!(**tb, Tipo::Primitivo(TipoPrimitivo::Unidade) | Tipo::Primitivo(TipoPrimitivo::Nulo));
+        if dyn_a || dyn_b {
+            return true;
+        }
     }
     false
 }

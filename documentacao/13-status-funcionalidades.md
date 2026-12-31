@@ -1,0 +1,186 @@
+# 13. Status das Funcionalidades (auditoria v0.8.0)
+
+Este documento confirma, **com testes automatizados e programas de exemplo
+executados**, o status de implementação das construções da linguagem fibonacci
+na versão **0.8.0**. Nada aqui é especulação: cada item marcado com ✅ foi
+verificado nesta versão rodando `cargo test --release` (45 testes) ou
+executando os programas de `exemplos/`.
+
+## ✅ Funcionalidades completas e testadas
+
+### Funções
+- **Declaração**: `fn nome(param: tipo): retorno { ... }`
+- **Chamada**: `nome(arg1, arg2)` — argumentos empilhados, frame próprio na VM
+- **Retorno**: `return valor;`
+- **Múltiplos parâmetros**: suportado
+- **Funções aninhadas**: não suportadas (declaração só no nível superior)
+
+Verificado nos testes de integração e em `exemplos/`.
+
+### Impressão (`print` / `println`)
+- **`print(valor)`**: imprime sem quebra de linha; aceita todos os tipos
+- **`println(valor)`**: imprime com quebra de linha
+- **Floats**: formatação limpa (`0.1 + 0.2` imprime `0.3`, não
+  `0.30000000000000004`) — teste `float_formatacao_limpa`
+
+### Pattern matching (`match`)
+- Padrões: literais inteiros, curinga `_`, identificadores
+- Compilado com saltos condicionais; todos os casos de teste passam
+  (4 testes em `match_try_integracao.rs`)
+
+### Estruturas de controle
+- **`if` / `else if` / `else`** encadeado (corrente de `PuloSeFalso` + `Pulo`)
+- **`while`** com condição booleana
+- **`loop`** infinito
+- **`break`** e **`continue`** (v0.8.0): funcionam de verdade na VM **e** no
+  compilador nativo. Antes eram ignorados. Testes: `break_interrompe_while`,
+  `continue_pula_iteracoes`, `break_em_loop_infinito`
+
+### Arrays
+- Criação `[1, 2, 3]`, acesso `arr[i]`, `array_tamanho(arr)`,
+  `array_empurrar(arr, item)`
+- Índice fora dos limites gera erro **capturável** por `try/handle`
+
+### Structs
+- `struct Nome { campo: tipo, ... };`, criação `Nome { x: 1 }`, acesso `obj.campo`
+- 7 testes em `arrays_structs_integracao.rs`
+
+### Tratamento de erros (`try/handle`) — **captura real desde v0.8.0**
+```fibonacci
+try {
+    let arr = [1, 2, 3];
+    print(arr[10]);              // erro em runtime
+} handle e => {
+    print("capturado: ");
+    print(e);                    // `e` é vinculado à mensagem do erro
+    print("\n");
+}
+```
+- A VM registra o handler (IP + marca da pilha) no `Tentar`; em erro, faz
+  unwind da pilha até a marca, salta para o handler e empilha a mensagem
+- `handle e => { ... }` **vincula `e`** (tipo `string`) a uma variável local
+- `handle _ => { ... }` descarta a mensagem
+- `try/handle` aninhados: o handler mais interno captura primeiro
+- Erro sem handler no frame encerra o programa com a mensagem original
+- **Limitação**: captura dentro do mesmo frame (erro em função chamada por
+  dentro do `try` não traversa o frame — propaga como erro de execução)
+- **Nativo**: `try/handle` ainda não é gerado em código nativo; o compilador
+  reporta erro claro ("expressão não suportada em código nativo")
+- Testes: `try_captura_erro_de_indice`, `try_divisao_por_zero_capturada`,
+  `try_sem_erro_handler_nao_executa`, `try_aninhado_handler_interno_captura`,
+  `handler_curinga_descarta_mensagem`
+
+### Operador `?` (propagação) — **real desde v0.8.0**
+```fibonacci
+try {
+    let n = string_para_inteiro("abc")?;  // null → erro capturável
+} handle e => {
+    print(e);  // "valor nulo propagado com '?'"
+}
+```
+- `?` sobre valor `Null` levanta erro capturável por `try/handle`
+- `?` sobre valor não-nulo passa sem alteração
+- Antes, `?` descartava o operando e estourava a pilha — corrigido
+- Teste: `interrogacao_propaga_nulo_para_handler`
+
+### Corrotinas (`async`/`await`) — **executam de verdade desde v0.8.0**
+```fibonacci
+async fn dobra(x: i32): i32 {
+    return x * 2;
+}
+fn main(): Unit {
+    let f = dobra(21);   // cria corrotina + Futuro
+    let r = await f;     // suspende até concluir
+    print(r);            // 42
+}
+```
+- `async fn` parseava incorretamente (erro de sintaxe) — **corrigido**
+- Chamada de `async fn` gera `ChamarAsync`: cria frame de corrotina, enfileira
+  no escalonador e devolve `Valor::Futuro`
+- `await` suspende o frame atual; quando a corrotina retorna, o futuro é
+  concluído e o awaiter retoma com o valor
+- Corrotinas pendentes sem `await` são executadas antes do fim (fire-and-forget)
+- Exemplo executável: `exemplos/async_basico.fib`
+- Testes: `async_await_retorna_valor`, `async_multiplas_corrotinas`
+- **Limitações**: não há `dormir()`/sleep nativo (interleaving só em pontos de
+  bloqueio); `await` é suportado em `main` e em `async fn`
+
+### Canais CSP (`canal_novo`, `send`, `recv`) — **funcionais desde v0.8.0**
+- `send(c, v)`: com receptor bloqueado, entrega direta (rendezvous); senão
+  bufferiza. **Bug crítico corrigido**: `send` como expressão de instruct
+  estourava a pilha (não empilhava resultado)
+- `recv(c)`: buffer vazio suspende a corrotina até um envio
+- Emissores bloqueados por buffer cheio guardam o valor pendente (antes o
+  valor era **descartado**)
+- Exemplo executável: `exemplos/produtor_consumidor.fib` (produtor assíncrono
+  envia 1..5, consumidor recebe os 5 e aguarda o produtor)
+- Testes: `canal_simples_enva_e_recebe`, `produtor_consumidor_com_corrotina`
+- **Limitações**: canais sempre síncronos (`canal_novo()` sem argumento de
+  capacidade); `recv` é tipado como `Unit` pelo verificador de tipos (valor
+  dinâmico em runtime); múltiplos produtores/consumidores simultâneos não são
+  o cenário de teste
+
+### Concatenação de strings (`+`) — **nova na v0.8.0**
+- `"Olá, " + nome + "!"` funciona (antes: erro do type checker "Operadores
+  aritméticos exigem tipos numéricos", apesar de a documentação usar)
+- `string + número`/`booleano`/`char`/`null` converte o lado direito
+- Testes: `tests/strings_integracao.rs` (3)
+
+### Conversões e E/S
+- `string_para_inteiro(s)` → `i64` (ou `Null` se inválida)
+- `inteiro_para_string(n)` → `string`
+- `ler_linha()` lê uma linha do stdin
+
+### FFI C (`extern "C"`)
+- VM: `dlopen`/`dlsym` em bibliotecas do sistema (3 testes em
+  `ffi_integracao.rs`, incluindo `rand()` da libc)
+- Nativo: ELF64 dinâmico com PLT/GOT; exemplo `exemplos/ffi_c.fib`
+- Exemplo de GUI com raylib: `exemplos/raylib_janela.fib` — programa FFI real,
+  compilado com `fib build-native`; requer libraylib no sistema alvo
+
+## ⚠️ Parcial / não implementado (sem enrolação)
+
+| Recurso | Status real |
+|---------|-------------|
+| `try/handle` em código nativo | Não gerado; erro claro do compilador |
+| `async`/`await` em código nativo | Não gerado; erro claro do compilador |
+| `dormir()`/sleep | Inexistente (a antiga guia promocionava; removido da documentação) |
+| `Chan<T>::new()` e blocos `async {}` | **Não existem** — sintaxe antiga removida da guia (v0.8.0) |
+| Garbage collection | GC mark-and-sweep existe (`gc.rs`), mas não é acoplado ao ciclo de vida dos valores na VM |
+| Traits/generics | Sintaxe aceita pelo parser; verificação limitada |
+| Closures/upvalues | Opcodes `CriarFechamento`/`FecharUpvalue` existem na VM mas retornam "não implementado" |
+| JIT | Inexistente |
+
+## 📊 Resumo de testes (v0.8.0)
+
+**Total: 45 testes automatizados, todos passando** (`cargo test --release`)
+
+| Arquivo | Testes | Cobertura |
+|---------|--------|-----------|
+| unitários (`src/main.rs`) | 6 | lexer, parser, type checker, compiler |
+| `ffi_integracao.rs` | 3 | dlopen/dlsym, rand() |
+| `floats_integracao.rs` | 6 | aritmética, promoção, formatação limpa |
+| `arrays_structs_integracao.rs` | 7 | arrays, structs, acesso a campos |
+| `match_try_integracao.rs` | 7 | match (4), try/handle básico (3) |
+| `concorrencia_integracao.rs` | 13 | captura real de erros (5), `?` (1), break/continue (3), async/await (2), canais (2) |
+| `strings_integracao.rs` | 3 | concatenação de strings com `+` (nova na v0.8.0) |
+
+## 🔧 Compilação nativa
+
+- **Linux x86_64** (ELF64): build verificado no CI local; binário dos releases
+- **macOS x86_64** (Mach-O): build gera o objeto; execução não verificada em
+  macOS real nesta versão
+- **Windows x86_64** (PE32+): build via cargo-zigbuild; execução não verificada
+  em Windows real nesta versão
+- `break`/`continue` também são gerados em nativo (rótulos de laço)
+- `try/handle` e `async/await` **não** são gerados em nativo (erro claro)
+
+## 📝 Metodologia da auditoria
+
+Cada recurso desta lista foi verificado com:
+1. Teste automatizado em `tests/` (executa `fib run` e compara saída), ou
+2. Programa em `exemplos/` executado manualmente, ou
+3. Inspeção do código + teste de regressão.
+
+Itens que não passaram nessa verificação estão na tabela "Parcial / não
+implementado" — nada além disso é anunciado.

@@ -266,10 +266,19 @@ fn main(): Unit {
 
 ### Funções assíncronas
 
+Uma `async fn` chamada cria uma **corrotina** e devolve um `Futuro`; `await`
+espera o resultado. Não existe `dormir()`/sleep nativo (v0.8.0) — a corrotina
+completa no próximo ponto de bloqueio. Detalhes e exemplos na seção 4.9.
+
 ```fibonacci
 async fn buscar(id: i32): string {
-    await dormir(100);
-    return "item_" + id;
+    return "item_" + inteiro_para_string(id);
+}
+
+fn main(): Unit {
+    let f = buscar(7);   // cria a corrotina
+    let r = await f;     // espera e obtém o resultado
+    print(r);            // "item_7"
 }
 ```
 
@@ -424,133 +433,158 @@ import modulo as apelido;                   // importa com apelido
 
 ## 4.8 Tratamento de erros
 
-Erros são valores explícitos, não exceções ocultas.
+Na v0.8.0, erros em fibonacci são **exceções em runtime capturadas por
+`try/handle`**. Não há tipo `Result<T, E>` em runtime (a gramática prevê, a VM
+ainda não implementa — ver `05-referencia-tecnica.md`). O modelo que funciona
+de verdade é testado em `tests/concorrencia_integracao.rs`.
 
-### `Result<T, E>`
-
-```fibonacci
-enum Result<T, E> {
-    Ok(T),
-    Err(E),
-}
-```
-
-### Operador `?`
-
-Propaga o erro automaticamente:
-
-```fibonacci
-fn dividir(a: i32, b: i32): Result<i32, string> {
-    if b == 0 {
-        return Result::Err("divisao por zero");
-    }
-    return Result::Ok(a / b);
-}
-
-fn principal(): Result<i32, string> {
-    let resultado = dividir(10, 2)?;  // se der Err, retorna imediatamente
-    return Ok(resultado);
-}
-```
-
-### `try` / `handle` / `else`
-
-Tratamento local de erros:
+### `try` / `handle`
 
 ```fibonacci
 try {
-    let item = buscar_item(5)?;
-    print(item);
-} handle Err(e) => {
+    let arr = [1, 2, 3];
+    print(arr[10]);              // erro em runtime: fora dos limites
+} handle e => {
     print("erro capturado: ");
-    print(e);
-} else {
-    print("nenhum erro");
+    print(e);                    // `e` é vinculado à mensagem do erro (string)
+    print("\n");
 }
+print("o programa continua\n");
 ```
 
-### `Option<T>`
+- `handle e => { ... }`: `e` recebe a mensagem do erro (tipo `string`)
+- `handle _ => { ... }`: curinga, descarta a mensagem
+- Blocos `try` aninhados: o handler mais interno captura primeiro
+- `try { ... } else { ... }` sem `handle`: o `else` roda quando ocorre erro
+- Sem handler, o erro encerra o programa com a mensagem original
+
+**Erros capturáveis hoje**: índice de array/string fora dos limites, divisão por
+zero e erros de tipo em runtime (aritmética com não-numéricos etc.).
+
+**Limitações (v0.8.0)**: a captura acontece no mesmo frame (erro dentro de
+função chamada pelo `try` propaga como erro de execução); `try/handle` ainda
+não é gerado em código nativo (o compilador reporta erro claro).
+
+### Operador `?` (propagação)
+
+`?` sobre um valor `Null` levanta um **erro capturável** por `try/handle`;
+sobre valor não-nulo, o valor passa sem alteração:
 
 ```fibonacci
-enum Option<T> {
-    Some(T),
-    None,
+try {
+    let n = string_para_inteiro("abc")?;   // retorna Null -> erro capturável
+    print(n);
+} handle e => {
+    print(e);   // "valor nulo propagado com '?'"
 }
 ```
 
-O operador `?` também funciona com `Option`: se for `None`, propaga `None`.
+### Planejado (não implementado)
+
+Os tipos `Result<T, E>` (`Ok`/`Err`) e `Option<T>` (`Some`/`None`) com propagação
+tipada fazem parte do desenho da linguagem, mas a VM ainda não os implementa.
+Até lá, use `try/handle` + `?` + `null`.
 
 ### Erros comuns
 
 | Erro | Causa | Solução |
 |------|-------|---------|
-| `? usado em tipo não-Result/Option` | `let x = valor?;` onde `valor` é `i32` | Use `?` apenas em `Result<T, E>` ou `Option<T>` |
-| `erro não tratado` | Função retorna `Result` mas chamador ignora | Use `?`, `try/handle` ou faça match no `Result` |
+| `valor nulo propagado com '?'` | `?` sobre valor `Null` | Envolva com `try/handle` ou valide antes |
 
 ---
 
 ## 4.9 Concorrência
 
-fibonacci usa **corrotinas** (`async`/`await`) e **canais** (`Chan<T>`) no modelo CSP.
+fibonacci usa **corrotinas** (`async`/`await`) e **canais** (`canal_novo`, `send`, `recv`)
+no modelo CSP. Tudo isso é executado de verdade pela VM (`fib run`), com escalonamento
+cooperaativo: cada corrotina roda até bloquear (em um `await` ou em um canal vazio).
 
-### Corrotinas
+> **Nota (v0.8.0):** a sintaxe desta seção reflete a implementação real e verificada
+> por testes automatizados (`tests/concorrencia_integracao.rs`). Versões anteriores
+> documentavam `Chan<T>::new()`, blocos `async {}` e `dormir()`, que **não existem**
+> no compilador — use as construções abaixo.
+
+### Corrotinas (`async fn`)
+
+Uma `async fn` chamada **não executa imediatamente**: ela cria uma corrotina e devolve
+um `Futuro`. Use `await` para esperar o resultado:
 
 ```fibonacci
-async fn tarefa(id: i32): string {
-    await dormir(id * 50);
-    return "tarefa " + id + " pronta";
+async fn tarefa(id: i32): i32 {
+    return id * 2;
 }
-```
 
-Lançar uma corrotina:
-
-```fibonacci
-async {
-    let resultado = await tarefa(1);
-    print(resultado);
+fn main(): Unit {
+    let f = tarefa(21);   // f é um Futuro; a corrotina foi enfileirada
+    let r = await f;      // suspende main até a corrotina terminar
+    print(r);             // 42
     print("\n");
 }
 ```
 
-### Canais
+Também é possível esperar direto na chamada:
 
 ```fibonacci
-let canal = Chan<string>::new();
-
-async {
-    send(canal, "mensagem");
-}
-
-let recebido = recv(canal);  // suspende se o canal estiver vazio
-print(recebido);
-print("\n");
+let r = await tarefa(5);  // 10
 ```
 
-### Exemplo completo
+**Como o escalonamento funciona:** a corrotina só executa quando quem a chamou bloqueia
+(no `await`) ou termina. Corrotinas pendentes sem `await` são executadas antes do
+programa encerrar (fire-and-forget), na ordem de enfileiramento.
+
+**Limitações conhecidas (v0.8.0):**
+- Não existe `dormir()`/sleep nativo — corrotinas completam instantaneamente;
+  o interleaving só acontece em pontos de bloqueio (`await` e canais vazios).
+- `await` dentro de `fn` normal (não async) compila, mas o valor retornado pela
+  corrotina só chega se o frame atual bloquear/desbloquear corretamente; o padrão
+  suportado é `await` em `fn main` ou em outra `async fn`.
+
+### Canais (`canal_novo`, `send`, `recv`)
+
+```fibonacci
+fn main(): Unit {
+    let c = canal_novo();   // canal síncrono (sem buffer)
+    send(c, 7);             // envia 7 (bufferiza se ninguém estiver recebendo)
+    let v = recv(c);        // recebe 7; se o canal estiver vazio, suspende
+    print(v);               // 7
+    print("\n");
+}
+```
+
+Semântica CSP simplificada implementada na VM:
+- `send(c, v)`: se há um receptor **bloqueado** em `c`, entrega o valor direto a ele
+  (rendezvous) e o receptor retoma com o valor; senão, o valor fica no buffer.
+- `recv(c)`: se há valor no buffer, retorna; se o canal está vazio, **suspende** a
+  corrotina atual até alguém enviar.
+
+### Produtor–consumidor (exemplo completo e testado)
 
 ```fibonacci
 package exemplo;
 
-async fn trabalhador(id: i32, canal: Chan<string>): Unit {
-    await dormir(id * 100);
-    send(canal, "trabalhador " + id + " terminou");
+async fn produtor(c: Chan<i32>): Unit {
+    send(c, 10);
+    send(c, 20);
+    send(c, 30);
 }
 
 fn main(): Unit {
-    let canal = Chan<string>::new();
-
-    async { trabalhador(1, canal); };
-    async { trabalhador(2, canal); };
-
-    let mut recebidos: i32 = 0;
-    while recebidos < 2 {
-        let msg = recv(canal);
-        print(msg);
-        print("\n");
-        recebidos = recebidos + 1;
-    }
+    let c = canal_novo();
+    let p = produtor(c);      // corrotina produtora
+    let v1 = recv(c);         // 10
+    let v2 = recv(c);         // 20
+    let v3 = recv(c);         // 30
+    let fim = await p;        // espera o produtor terminar
+    print("concluído\n");
 }
 ```
+
+Saída verificada: `v1=10`, `v2=20`, `v3=30` e `concluído` (teste
+`produtor_consumidor_com_corrotina` em `tests/concorrencia_integracao.rs`).
+
+**Limitações conhecidas (v0.8.0):** canais são sempre síncronos (`canal_novo()` sem
+argumentos); o tipo do valor recebido é dinâmico (`recv` é tipado como `Unit` pelo
+verificador, mas o valor em runtime é o que foi enviado).
 
 ### Erros comuns
 

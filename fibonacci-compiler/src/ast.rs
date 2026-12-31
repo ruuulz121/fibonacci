@@ -113,6 +113,10 @@ pub enum Comando {
     Loop {
         corpo: Bloco,
     },
+    /// `break;` — interrompe o laço mais próximo.
+    Quebra,
+    /// `continue;` — pula para a próxima iteração do laço mais próximo.
+    Continuar,
 }
 
 /// Expressão da linguagem.
@@ -170,7 +174,7 @@ pub enum Expressao {
         tratamentos: Vec<(Pattern, Bloco)>,
         senao: Option<Bloco>,
     },
-    PropagarErro, // operador `?`
+    PropagarErro(Box<Expressao>), // operador `?`: propaga Nulo como erro capturável
     ConstrucaoEstrutura {
         nome: String,
         campos: Vec<(String, Expressao)>,

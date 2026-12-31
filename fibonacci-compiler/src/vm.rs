@@ -34,6 +34,24 @@ pub enum Valor {
 struct Frame {
     ip: usize, // instruction pointer
     locais: Vec<Valor>,
+    /// Quantidade de handlers de erro registrados quando este frame foi criado.
+    /// Usada para saber se o handler mais próximo pertence ao frame atual
+    /// (captura de erros de `try/handle` no mesmo frame).
+    handlers_profundidade: usize,
+    /// Quando este frame é uma corrotina (`async fn`), o id do futuro associado.
+    /// Ao retornar, o futuro é concluído e o awaiter (se bloqueado) é desbloqueado.
+    futuro_associado: Option<usize>,
+}
+
+/// Sinal de controle de fluxo devolvido pela execução de um opcode.
+enum SaidaOpcode {
+    /// Execução normal: continuar para o próximo opcode.
+    Continuar,
+    /// A corrotina atual foi suspensa (o campo `frame_atual` foi alterado
+    /// pelo escalonador de corrotinas).
+    Pausado,
+    /// Programa encerrado (opcode `Fim` ou retorno do último frame).
+    Terminar,
 }
 
 /// Canal de comunicação CSP com buffer.
@@ -80,13 +98,16 @@ pub struct VM {
     // Fila de corrotinas prontas para executar (executor simples)
     fila_corrotinas: Vec<usize>, // índices de frames na pilha de frames
     // Filas de corrotinas bloqueadas
-    fila_bloqueados_envio: HashMap<usize, Vec<usize>>,      // canal -> frames esperando para enviar
-    fila_bloqueados_recebimento: HashMap<usize, Vec<usize>>, // canal -> frames esperando para receber
+    // canal -> emissores bloqueados, cada um com o valor pendente de entrega
+    fila_bloqueados_envio: HashMap<usize, Vec<(usize, Valor)>>,
+    // canal -> frames esperando para receber
+    fila_bloqueados_recebimento: HashMap<usize, Vec<usize>>,
     frame_atual: Option<usize>,
     // Resolvedor de símbolos C (dlopen/dlsym) para chamadas extern "C".
     ffi: Ffi,
-    // Pilha de handlers de erro (try/handle): (ip_do_handler, ip_apos_tentar)
-    handlers_erro: Vec<(usize, usize)>,
+    // Pilha de handlers de erro (try/handle):
+    // (ip_do_handler, ip_apos_tentar, marca_da_pilha_de_valores)
+    handlers_erro: Vec<(usize, usize, usize)>,
 }
 
 impl VM {
@@ -119,6 +140,8 @@ impl VM {
         self.frames.push(Frame {
             ip: 0,
             locais: Vec::new(),
+            handlers_profundidade: 0,
+            futuro_associado: None,
         });
         self.frame_atual = Some(0);
 
@@ -159,7 +182,40 @@ impl VM {
             // Avança o IP antes de executar
             self.frames[frame_idx].ip += 1;
 
-            match opcode {
+            if std::env::var("FIB_DEBUG_VM").is_ok() {
+                eprintln!("[TRACE] ip={} opcode={:?}", self.frames[frame_idx].ip - 1, opcode);
+            }
+
+            // Executa o opcode capturando erros para roteá-los a handlers
+            // de `try/handle` registrados pelo frame atual.
+            match self.executar_opcode(opcode, frame_idx) {
+                Ok(SaidaOpcode::Continuar) | Ok(SaidaOpcode::Pausado) => {}
+                Ok(SaidaOpcode::Terminar) => break,
+                Err(e) => {
+                    // Só roteia para o handler se ele foi registrado por este frame.
+                    let prof = self.frames[frame_idx].handlers_profundidade;
+                    if self.handlers_erro.len() > prof {
+                        let (handler_ip, _, marca_pilha) = *self.handlers_erro.last().unwrap();
+                        // Desfaz a pilha de valores ao estado marcado no Tentar
+                        // (equivalente a um unwind do bloco try).
+                        self.pilha.truncate(marca_pilha);
+                        self.frames[frame_idx].ip = handler_ip;
+                        self.pilha.push(Valor::Texto(Rc::new(e.mensagem)));
+                    } else {
+                        // Nenhum handler neste frame: propaga o erro.
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Executa um único opcode. O sinal devolvido controla o fluxo do loop
+    /// principal: `Continuar` (normal), `Pausado` (corrotina suspensa) ou
+    /// `Terminar` (fim do programa).
+    fn executar_opcode(&mut self, opcode: Opcode, frame_idx: usize) -> Result<SaidaOpcode, ErroExecucao> {
+        match opcode {
                 Opcode::CarregarConstante => {
                     let indice = self.ler_byte(frame_idx)? as usize;
                     let constante = self.chunk.constantes.get(indice).cloned()
@@ -198,9 +254,21 @@ impl VM {
                     self.pilha.push(topo);
                 }
                 Opcode::Adicionar => {
-                    let b = self.pilha_pop_num()?;
-                    let a = self.pilha_pop_num()?;
-                    self.pilha.push(a.somar(b));
+                    let b = self.pilha.pop().ok_or_else(|| ErroExecucao::novo("Pilha vazia"))?;
+                    let a = self.pilha.pop().ok_or_else(|| ErroExecucao::novo("Pilha vazia"))?;
+                    // Concatenação de strings: se algum lado é texto/caractere,
+                    // o resultado é a concatenação como string.
+                    let eh_texto = matches!(a, Valor::Texto(_) | Valor::Caractere(_))
+                        || matches!(b, Valor::Texto(_) | Valor::Caractere(_));
+                    if eh_texto {
+                        let sa = valor_para_texto_concat(a)?;
+                        let sb = valor_para_texto_concat(b)?;
+                        self.pilha.push(Valor::Texto(Rc::new(format!("{}{}", sa, sb))));
+                    } else {
+                        let na = valor_para_numero(a)?;
+                        let nb = valor_para_numero(b)?;
+                        self.pilha.push(na.somar(nb));
+                    }
                 }
                 Opcode::Subtrair => {
                     let b = self.pilha_pop_num()?;
@@ -318,18 +386,122 @@ impl VM {
                     let novo_frame = Frame {
                         ip: endereco_funcao,
                         locais: args,
+                        handlers_profundidade: self.handlers_erro.len(),
+                        futuro_associado: None,
                     };
                     self.frames.push(novo_frame);
                     self.frame_atual = Some(self.frames.len() - 1);
                 }
+                Opcode::ChamarAsync => {
+                    // Chamada de função `async fn`: em vez de executar agora,
+                    // cria um futuro e enfileira a corrotina. O valor empilhado
+                    // é um Valor::Futuro; use `await` (Suspender) para obtê-lo.
+                    let indice_funcao = self.ler_byte(frame_idx)? as usize;
+                    let num_args = self.ler_byte(frame_idx)? as usize;
+
+                    let endereco_funcao = self.chunk.enderecos_funcoes.get(indice_funcao)
+                        .copied()
+                        .ok_or_else(|| ErroExecucao::novo(
+                            "Função async não encontrada no chunk",
+                        ))?;
+
+                    // Consome os argumentos já empilhados pelo compilador.
+                    let mut args = Vec::with_capacity(num_args);
+                    for _ in 0..num_args {
+                        if let Some(v) = self.pilha.pop() {
+                            args.push(v);
+                        }
+                    }
+                    args.reverse();
+
+                    // Cria o futuro associado à corrotina.
+                    let id_futuro = self.proximo_id_futuro;
+                    self.proximo_id_futuro += 1;
+                    self.futuros.insert(id_futuro, Futuro {
+                        valor: None,
+                        concluido: false,
+                        corrotina_bloqueada: None,
+                        endereco_corrotina: endereco_funcao,
+                    });
+
+                    // Cria o frame da corrotina e o enfileira para o escalonador.
+                    let idx_corrotina = self.frames.len();
+                    let novo_frame = Frame {
+                        ip: endereco_funcao,
+                        locais: args,
+                        handlers_profundidade: self.handlers_erro.len(),
+                        futuro_associado: Some(id_futuro),
+                    };
+                    self.frames.push(novo_frame);
+                    self.fila_corrotinas.push(idx_corrotina);
+
+                    self.pilha.push(Valor::Futuro(id_futuro));
+                }
                 Opcode::RetornarFuncao => {
                     let valor_retorno = self.pilha.pop().unwrap_or(Valor::Unidade);
                     let frame_encerrado_idx = frame_idx;
-                    self.frames.remove(frame_encerrado_idx);
+                    let frame_encerrado = self.frames.remove(frame_encerrado_idx);
+                    // Remove handlers de erro registrados pelo frame encerrado.
+                    self.handlers_erro.truncate(frame_encerrado.handlers_profundidade);
+
+                    // Ajusta índices de frames guardados nas filas após a remoção
+                    // (todo índice maior que o removido desce uma posição).
+                    for fila in self.fila_corrotinas.iter_mut() {
+                        if *fila > frame_encerrado_idx {
+                            *fila -= 1;
+                        }
+                    }
+                    for fila in self.fila_bloqueados_envio.values_mut() {
+                        for (f, _) in fila.iter_mut() {
+                            if *f > frame_encerrado_idx {
+                                *f -= 1;
+                            }
+                        }
+                    }
+                    for fila in self.fila_bloqueados_recebimento.values_mut() {
+                        for f in fila.iter_mut() {
+                            if *f > frame_encerrado_idx {
+                                *f -= 1;
+                            }
+                        }
+                    }
+
+                    // Se o frame era uma corrotina, conclui o futuro associado
+                    // e desbloqueia quem estava esperando (await).
+                    if let Some(futuro_id) = frame_encerrado.futuro_associado {
+                        let mut desbloquear_idx: Option<usize> = None;
+                        if let Some(futuro) = self.futuros.get_mut(&futuro_id) {
+                            futuro.valor = Some(valor_retorno.clone());
+                            futuro.concluido = true;
+                            if let Some(bloqueado) = futuro.corrotina_bloqueada {
+                                futuro.corrotina_bloqueada = None;
+                                desbloquear_idx = Some(bloqueado);
+                            }
+                        }
+                        if let Some(mut idx) = desbloquear_idx {
+                            if idx > frame_encerrado_idx {
+                                idx -= 1;
+                            }
+                            if idx < self.frames.len() {
+                                // Retoma o awaiter imediatamente: o valor de
+                                // retorno vai para a pilha (logo abaixo) e a
+                                // execução continua após o Suspender.
+                                self.frame_atual = Some(idx);
+                            }
+                        }
+                    }
 
                     if self.frames.is_empty() {
+                        // Programa principal terminou: se houver corrotinas
+                        // pendentes na fila (fire-and-forget), executa-as.
+                        if let Some(proximo) = self.fila_corrotinas.first() {
+                            let idx = *proximo;
+                            self.fila_corrotinas.remove(0);
+                            self.frame_atual = Some(idx);
+                            return Ok(SaidaOpcode::Continuar);
+                        }
                         self.pilha.push(valor_retorno);
-                        break;
+                        return Ok(SaidaOpcode::Terminar);
                     }
 
                     // Ajusta frame_atual se necessário
@@ -362,20 +534,44 @@ impl VM {
 
                     if let Some(canal) = self.canais.get_mut(&id_canal) {
                         if canal.capacidade == 0 {
-                            // Canal síncrono (sem buffer): rende controle para permitir recebimento
-                            // Em uma implementação completa, bloquearia até alguém receber
+                            // Canal síncrono: se há receptor bloqueado, entrega o
+                            // valor direto a ele (rendezvous CSP). A pilha
+                            // compartilhada recebe primeiro o Unit do emissor
+                            // (resultado do send quando ele retomar) e depois o
+                            // valor do receptor (no topo, para ser consumido).
+                            // O receptor retoma antes do emissor (FIFO).
+                            let receptor = self
+                                .fila_bloqueados_recebimento
+                                .get_mut(&id_canal)
+                                .and_then(|fila| fila.pop());
+                            if let Some(idx_receptor) = receptor {
+                                self.pilha.push(Valor::Unidade);
+                                self.pilha.push(valor);
+                                self.fila_corrotinas.push(idx_receptor);
+                                self.fila_corrotinas.push(frame_idx);
+                                self.proximo_frame_disponivel();
+                                return Ok(SaidaOpcode::Pausado);
+                            }
+                            // Ninguém esperando: bufferiza o valor.
                             canal.buffer.push(valor);
+                            // send é expressão: deixa o resultado Unit na pilha.
+                            self.pilha.push(Valor::Unidade);
                         } else if canal.buffer.len() < canal.capacidade {
                             canal.buffer.push(valor);
+                            self.pilha.push(Valor::Unidade);
                         } else {
-                            // Buffer cheio: suspende a corrotina (fila de bloqueio)
+                            // Buffer cheio: bloqueia guardando o valor pendente,
+                            // que será entregue a um receptor quando houver espaço.
+                            // O Unit do resultado fica na pilha para o Pop do
+                            // contexto de expressão quando o emissor retomar.
+                            self.pilha.push(Valor::Unidade);
                             self.fila_bloqueados_envio
                                 .entry(id_canal)
                                 .or_default()
-                                .push(frame_idx);
+                                .push((frame_idx, valor));
                             // Salta para próxima corrotina disponível
                             self.proximo_frame_disponivel();
-                            continue;
+                            return Ok(SaidaOpcode::Pausado);
                         }
                     }
                 }
@@ -388,14 +584,24 @@ impl VM {
                     if let Some(canal) = self.canais.get_mut(&id_canal) {
                         if let Some(valor) = canal.buffer.first() {
                             let valor = canal.buffer.remove(0);
-                            self.pilha.push(valor);
 
-                            // Desbloqueia uma corrotina esperando para enviar (canal síncrono ou buffer tinha espaço)
+                            // Abriu espaço no buffer: libera um emissor bloqueado
+                            // e move o valor pendente dele para o buffer. Se há
+                            // emissor sendo desbloqueado, o Unit do resultado dele
+                            // vai para a pilha abaixo do valor do receptor (o
+                            // emissor retoma depois e consome o Unit com seu Pop).
+                            let mut desbloqueou_emissor = false;
                             if let Some(bloqueados) = self.fila_bloqueados_envio.get_mut(&id_canal) {
-                                if let Some(bloqueado_idx) = bloqueados.pop() {
+                                if let Some((bloqueado_idx, valor_emissor)) = bloqueados.pop() {
+                                    canal.buffer.push(valor_emissor);
                                     self.fila_corrotinas.push(bloqueado_idx);
+                                    desbloqueou_emissor = true;
                                 }
                             }
+                            if desbloqueou_emissor {
+                                self.pilha.push(Valor::Unidade);
+                            }
+                            self.pilha.push(valor);
                         } else if canal.capacidade == 0 {
                             // Canal síncrono vazio: suspende até alguém enviar
                             self.fila_bloqueados_recebimento
@@ -403,7 +609,7 @@ impl VM {
                                 .or_default()
                                 .push(frame_idx);
                             self.proximo_frame_disponivel();
-                            continue;
+                            return Ok(SaidaOpcode::Pausado);
                         } else {
                             // Canal com buffer vazio: retorna Nulo (não bloqueia nesta versão)
                             self.pilha.push(Valor::Nulo);
@@ -442,7 +648,7 @@ impl VM {
                             // Bloqueia a corrotina atual esperando o futuro
                             self.futuros.get_mut(&futuro_id).unwrap().corrotina_bloqueada = Some(frame_idx);
                             self.proximo_frame_disponivel();
-                            continue;
+                            return Ok(SaidaOpcode::Pausado);
                         }
                     } else {
                         self.pilha.push(Valor::Unidade);
@@ -455,31 +661,32 @@ impl VM {
                 }
                 // ===== ERROS / FFI =====
                 Opcode::Tentar => {
-                    // Empilha o IP do handler para captura de erros.
-                    // O IP do handler é lido do bytecode (2 bytes após Tentar).
+                    // Registra um handler de erro: lê o IP do handler do bytecode
+                    // (2 bytes após Tentar, little-endian) e marca o estado atual
+                    // da pilha de valores para unwind em caso de erro.
                     let ip_atual = self.frames[frame_idx].ip;
                     let ip_handler_lo = self.ler_byte(frame_idx)? as usize;
                     let ip_handler_hi = self.ler_byte(frame_idx)? as usize;
                     let ip_handler = ip_handler_lo | (ip_handler_hi << 8);
-                    self.handlers_erro.push((ip_handler, ip_atual));
+                    let marca_pilha = self.pilha.len();
+                    self.handlers_erro.push((ip_handler, ip_atual, marca_pilha));
                 }
                 Opcode::Tratar => {
-                    // Início de um handler. Remove o handler da pilha (já foi tratado).
+                    // Início do handler de erro: remove a entrada registrada pelo
+                    // Tentar (o bloco try terminou, com sucesso ou erro).
+                    // A mensagem de erro está no topo da pilha.
                     if !self.handlers_erro.is_empty() {
                         self.handlers_erro.pop();
                     }
                 }
                 Opcode::PropagarErro => {
-                    // Propaga o erro para o handler mais próximo.
-                    // Se não houver handler, retorna erro da execução.
-                    if let Some((handler_ip, _)) = self.handlers_erro.last().copied() {
-                        // Há um handler: pular para ele
-                        self.frames[frame_idx].ip = handler_ip;
-                        // Empilha o valor do erro (Nulo por enquanto)
-                        self.pilha.push(Valor::Nulo);
-                    } else {
-                        // Não há handler: retorna erro
-                        return Err(ErroExecucao::novo("Erro não tratado"));
+                    // Operador `?`: se o valor for Nulo, levanta um erro capturável
+                    // (o loop principal o roteia para o try/handle mais próximo);
+                    // caso contrário, o valor passa sem alteração.
+                    let valor = self.pilha.pop().ok_or_else(|| ErroExecucao::novo("Pilha vazia"))?;
+                    match valor {
+                        Valor::Nulo => return Err(ErroExecucao::novo("valor nulo propagado com '?'")),
+                        outro => self.pilha.push(outro),
                     }
                 }
                 Opcode::ChamadaNativa => {
@@ -582,7 +789,22 @@ impl VM {
                     self.pilha.push(resultado);
                 }
                 Opcode::Fim => {
-                    break;
+                    // Se houver corrotinas pendentes na fila, executa-as antes
+                    // de encerrar o programa (fire-and-forget).
+                    if let Some(proximo) = self.fila_corrotinas.first() {
+                        let idx = *proximo;
+                        self.fila_corrotinas.remove(0);
+                        self.frame_atual = Some(idx);
+                        return Ok(SaidaOpcode::Continuar);
+                    }
+                    return Ok(SaidaOpcode::Terminar);
+                }
+                Opcode::LimparTentar => {
+                    // Bloco try concluído com sucesso: remove o handler registrado
+                    // pelo Tentar correspondente.
+                    if !self.handlers_erro.is_empty() {
+                        self.handlers_erro.pop();
+                    }
                 }
                 // --- Arrays ---
                 Opcode::CriarArray => {
@@ -688,9 +910,7 @@ impl VM {
                     ));
                 }
             }
-        }
-
-        Ok(())
+        Ok(SaidaOpcode::Continuar)
     }
 
     /// Pula para a próxima corrotina disponível na fila.
@@ -828,6 +1048,31 @@ impl Numero {
     }
 }
 
+/// Converte um valor já desempilhado para operando numérico.
+fn valor_para_numero(v: Valor) -> Result<Numero, ErroExecucao> {
+    match v {
+        Valor::Inteiro(n) => Ok(Numero::Int(n)),
+        Valor::Flutuante(f) => Ok(Numero::Float(f)),
+        _ => Err(ErroExecucao::novo("Esperado número na operação aritmética")),
+    }
+}
+
+/// Converte um valor para string em concatenações (`+` com texto).
+/// Números, booleanos e `null` também são convertidos; arrays/structs/funções não.
+fn valor_para_texto_concat(v: Valor) -> Result<String, ErroExecucao> {
+    match v {
+        Valor::Texto(s) => Ok(s.to_string()),
+        Valor::Caractere(c) => Ok(c.to_string()),
+        Valor::Inteiro(n) => Ok(n.to_string()),
+        Valor::Flutuante(f) => Ok(formatar_float(f)),
+        Valor::Booleano(b) => Ok(b.to_string()),
+        Valor::Nulo => Ok("null".to_string()),
+        _ => Err(ErroExecucao::novo(
+            "Valor não suportado em concatenação de strings",
+        )),
+    }
+}
+
 /// Formata um float de forma limpa, removendo ruído de representação binária.
 /// Exemplos: 0.30000000000000004 -> "0.3", 5.140000000000001 -> "5.14"
 fn formatar_float(f: f64) -> String {
@@ -941,9 +1186,11 @@ impl Opcode {
             0x60 => Some(Opcode::CriarFuturo),
             0x61 => Some(Opcode::Suspender),
             0x62 => Some(Opcode::Resumir),
+            0x64 => Some(Opcode::ChamarAsync),
             0x70 => Some(Opcode::Tentar),
             0x71 => Some(Opcode::Tratar),
             0x72 => Some(Opcode::PropagarErro),
+            0x73 => Some(Opcode::LimparTentar),
             0x80 => Some(Opcode::ChamadaNativa),
             0x81 => Some(Opcode::ChamadaExterna),
             0xFF => Some(Opcode::Fim),
