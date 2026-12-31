@@ -17,6 +17,8 @@
 //!   - Concatenação de strings (texto+texto e texto+número/bool/nulo)
 //!   - `match` (literal inteiro, curinga `_`, identificador)
 //!   - Arrays (`[...]`, `arr[i]`) e structs (criação + acesso a campos)
+//!   - `try/handle` com captura real (divisão por zero, índice fora dos
+//!     limites, `?` em nulo) e operador `?`
 //!   - Módulos multi-arquivo (`import`, `from ... import`, constantes `pub`)
 
 use std::io::Write;
@@ -474,7 +476,7 @@ fn main(): Unit {
 
 // ===== try/handle =====
 
-teste_vm_com_nativo_nao_suportado!(
+teste_conformidade!(
     try_handle_captura_erro,
     r#"
 package t;
@@ -491,7 +493,7 @@ fn main(): Unit {
 "#
 );
 
-teste_vm_com_nativo_nao_suportado!(
+teste_conformidade!(
     try_sem_erro,
     r#"
 package t;
@@ -504,6 +506,46 @@ fn main(): Unit {
         print("\n");
     }
     print("depois do try\n");
+}
+"#
+);
+
+teste_conformidade!(
+    try_captura_oob_e_interrogacao,
+    r#"
+package t;
+fn main(): Unit {
+    try {
+        let a = [1, 2, 3];
+        print(a[10]);
+    } handle e => {
+        print("oob: ");
+        print(e);
+        print("\n");
+    }
+    try {
+        let x = null;
+        let y = x?;
+        print(y);
+    } handle e => {
+        print("nulo: ");
+        print(e);
+        print("\n");
+    }
+    try {
+        try {
+            print(1 % 0);
+        } handle e => {
+            print("interno: ");
+            print(e);
+            print("\n");
+        }
+    } handle e => {
+        print("externo: ");
+        print(e);
+        print("\n");
+    }
+    print("fim\n");
 }
 "#
 );

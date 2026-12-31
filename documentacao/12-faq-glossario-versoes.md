@@ -52,11 +52,34 @@ O projeto segue versionamento semântico simplificado (`MAJOR.MINOR.PATCH`):
 - **MINOR**: novos recursos retrocompatíveis.
 - **PATCH**: correções de bugs retrocompatíveis.
 
-Versão atual: **0.11.0** (pré-lançamento, API instável).
+Versão atual: **0.12.0** (pré-lançamento, API instável).
 
 ## 12.4 Changelog
 
-### v0.11.0 (atual) — `match`, structs, arrays e concatenação mista no nativo
+### v0.12.0 (atual) — `try/handle` e `?` no backend nativo (runtime de erros)
+
+Primeiro peça do runtime nativo: tratamento de erros capturável.
+
+- **Unwinding em tempo de compilação**: o `try` é compilado inline e o
+  compilador emite salto direto ao handler para erros do próprio bloco —
+  casando exatamente com a semântica "mesmo frame" da VM (erro em função
+  chamada não é capturado). Sem `setjmp/longjmp` nem pilha de handlers em
+  runtime.
+- **Erros capturáveis** com as mesmas mensagens da VM: `"Divisão por zero"`
+  (divisão/módulo inteiro por zero, antes SIGFPE), `"Índice de array fora dos
+  limites"` (indexação OOB) e `"valor nulo propagado com '?'"`.
+- **Operador `?`** (`PropagarErro`): levanta erro capturável quando o valor é
+  nulo; nos demais casos repassa o valor.
+- **`handle e => { ... }` vincula `e`** à mensagem; `else` sem `handle` é o
+  fallback de erro (como na VM); `try` aninhado: o handler interno captura
+  primeiro.
+- **Erro não capturado**: `_fib_abort` escreve a mensagem no stderr e encerra
+  com código 1 (igual ao propagar erro sem handler na VM).
+- **Conformidade estrita ampliada**: `try/handle` e `?` saem de "VM real + erro
+  limpo" para comparação real de stdout/código de saída (15 estritos + 3 com
+  diagnóstico limpo); novo teste `try_captura_oob_e_interrogacao`.
+
+### v0.11.0 (entregue) — `match`, structs, arrays e concatenação mista no nativo
 
 Amplia o subconjunto do backend nativo com paridade estrita à VM (binário
 executa; stdout e código de saída comparados):

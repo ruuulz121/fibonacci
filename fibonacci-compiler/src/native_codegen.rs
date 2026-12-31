@@ -118,6 +118,16 @@ struct VarLocal {
     structa: Option<String>,
 }
 
+/// Contexto de um `try` ativo durante a compilação do seu bloco. Erros
+/// levantados dentro do bloco saltam diretamente para `handler_label`
+/// (unwinding em tempo de compilação, igual à semântica "mesmo frame" da VM).
+#[derive(Debug, Clone)]
+struct TryCtx {
+    handler_label: String,
+    /// Slot que recebe o ponteiro da mensagem de erro antes do salto.
+    msg_slot: usize,
+}
+
 /// Gerador de código nativo x86_64 + empacotador ELF64 / Mach-O.
 pub struct NativeCodegen {
     emissor: Emissor,
@@ -143,6 +153,11 @@ pub struct NativeCodegen {
     formato: FormatoObjeto,
     /// Pilha de rótulos de laço para `break`/`continue`: (início, fim).
     pilha_lacos_nativos: Vec<(String, String)>,
+    /// Pilha de `try` ativos (unwinding de erro em tempo de compilação).
+    pilha_tries: Vec<TryCtx>,
+    /// Marcado quando algum erro é levantado sem `try` capturando (exige
+    /// `_fib_abort` para encerrar o programa com a mensagem, como na VM).
+    precisa_abort: bool,
 }
 
 impl NativeCodegen {
@@ -173,6 +188,8 @@ impl NativeCodegen {
             finalizado: false,
             formato,
             pilha_lacos_nativos: Vec::new(),
+            pilha_tries: Vec::new(),
+            precisa_abort: false,
         }
     }
 
@@ -793,6 +810,22 @@ impl NativeCodegen {
                 self.compilar_if(condicao, entao, senao.as_ref())
             }
             Expressao::Match { expressao, ramos } => self.compilar_match(expressao, ramos),
+            Expressao::Try { bloco, tratamentos, senao } => {
+                self.compilar_try(bloco, tratamentos, senao)
+            }
+            Expressao::PropagarErro(inner) => {
+                let cat = self.compilar_expressao(inner)?;
+                // `?`: Nulo é representado como ponteiro 0; levanta erro
+                // capturável (mensagem idêntica à VM). Demais categorias passam.
+                if cat == Categoria::Ponteiro {
+                    let rot_ok = self.emissor.rotulo_unico("prop_ok");
+                    self.emissor.test_reg_reg(Reg::Rax, Reg::Rax);
+                    self.emissor.jcc_alvo(Cond::Ne, &rot_ok);
+                    self.emitir_levantar_erro("valor nulo propagado com '?'");
+                    self.emissor.rotulo(&rot_ok);
+                }
+                Ok(cat)
+            }
             Expressao::ConstrucaoEstrutura { nome, campos } => {
                 self.compilar_construcao_struct(nome, campos)
             }
@@ -1253,11 +1286,27 @@ impl NativeCodegen {
                     resultado = Categoria::Inteiro;
                 }
                 OperadorBinario::Divisao => {
+                    // Divisão por zero inteira vira erro capturável (como na VM),
+                    // em vez de SIGFPE.
+                    self.emissor.test_reg_reg(Reg::Rcx, Reg::Rcx);
+                    let rot_div_nz = self.emissor.rotulo_unico("div_nz");
+                    let rot_div_zero = self.emissor.rotulo_unico("div_zero");
+                    self.emissor.jcc_alvo(Cond::Ne, &rot_div_nz);
+                    self.emitir_levantar_erro("Divisão por zero");
+                    self.emissor.rotulo(&rot_div_zero);
+                    self.emissor.rotulo(&rot_div_nz);
                     self.emissor.cqo();
                     self.emissor.idiv_reg(Reg::Rcx);
                     resultado = Categoria::Inteiro;
                 }
                 OperadorBinario::Modulo => {
+                    self.emissor.test_reg_reg(Reg::Rcx, Reg::Rcx);
+                    let rot_mod_nz = self.emissor.rotulo_unico("mod_nz");
+                    let rot_mod_zero = self.emissor.rotulo_unico("mod_zero");
+                    self.emissor.jcc_alvo(Cond::Ne, &rot_mod_nz);
+                    self.emitir_levantar_erro("Divisão por zero");
+                    self.emissor.rotulo(&rot_mod_zero);
+                    self.emissor.rotulo(&rot_mod_nz);
                     self.emissor.cqo();
                     self.emissor.idiv_reg(Reg::Rcx);
                     self.emissor.mov_reg_reg(Reg::Rax, Reg::Rdx);
@@ -1409,6 +1458,63 @@ impl NativeCodegen {
             self.slot_atual = marca;
         }
         Ok(cat)
+    }
+
+    /// `try { BLOCO } handle e => { H } else { S }`: unwinding em tempo de
+    /// compilação. Erros levantados no BLOCO saltam para o handler (mesma
+    /// semântica "mesmo frame" da VM). Em sucesso, pula o handler. Sem
+    /// `handle`, o `else` é o fallback de erro (como na VM); sem nenhum dos
+    /// dois, o erro é engolido.
+    fn compilar_try(
+        &mut self,
+        bloco: &Bloco,
+        tratamentos: &[(Pattern, Bloco)],
+        senao: &Option<Bloco>,
+    ) -> Result<Categoria, String> {
+        let handler_label = self.emissor.rotulo_unico("try_handler");
+        let rot_fim = self.emissor.rotulo_unico("try_fim");
+        let marca = self.slot_atual;
+        let msg_slot = self.novo_slot();
+        let slot_resultado = self.novo_slot();
+
+        // Caminho de sucesso: compila o bloco com o try ativo.
+        self.pilha_tries.push(TryCtx { handler_label: handler_label.clone(), msg_slot });
+        let cat_corpo = self.compilar_bloco(bloco)?;
+        self.armazenar_slot(slot_resultado, cat_corpo);
+        self.pilha_tries.pop();
+        self.emissor.jmp_alvo(&rot_fim);
+
+        // Caminho de erro: a mensagem está em msg_slot.
+        self.emissor.rotulo(&handler_label);
+        if let Some((padrao, handler_bloco)) = tratamentos.first() {
+            if let Pattern::Identificador(nome) = padrao {
+                // Vincula `e` à mensagem de erro.
+                self.escopos.push(HashMap::new());
+                self.escopos
+                    .last_mut()
+                    .ok_or_else(|| "escopo local ausente".to_string())?
+                    .insert(
+                        nome.clone(),
+                        VarLocal { slot: msg_slot, categoria: Categoria::Texto, structa: None },
+                    );
+                let cat_h = self.compilar_bloco(handler_bloco)?;
+                self.escopos.pop();
+                self.armazenar_slot(slot_resultado, cat_h);
+            } else {
+                // Curinga/literal: descarta a mensagem.
+                let cat_h = self.compilar_bloco(handler_bloco)?;
+                self.armazenar_slot(slot_resultado, cat_h);
+            }
+        } else if let Some(senao_bloco) = senao {
+            let cat_h = self.compilar_bloco(senao_bloco)?;
+            self.armazenar_slot(slot_resultado, cat_h);
+        }
+        // Sem handler e sem `else`: erro engolido (cai no fim).
+
+        self.emissor.rotulo(&rot_fim);
+        self.carregar_slot(slot_resultado, cat_corpo);
+        self.slot_atual = marca;
+        Ok(cat_corpo)
     }
 
     /// `Nome { campo: valor, ... }`: aloca o struct no heap (`malloc`) e preenche
@@ -1568,6 +1674,21 @@ impl NativeCodegen {
         }
         // rcx = indice
         self.emissor.mov_reg_reg(Reg::Rcx, Reg::Rax);
+
+        // Verificação de limites (erro capturável, como na VM): 0 <= indice < len.
+        let rot_oob = self.emissor.rotulo_unico("idx_oob");
+        let rot_ok = self.emissor.rotulo_unico("idx_ok");
+        self.emissor.test_reg_reg(Reg::Rcx, Reg::Rcx);
+        self.emissor.jcc_alvo(Cond::S, &rot_oob); // índice negativo
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::Rbp, desloc_slot(slot_hdr));
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::Rax, 8); // rax = len
+        self.emissor.cmp_reg_reg(Reg::Rcx, Reg::Rax);
+        self.emissor.jcc_alvo(Cond::Ge, &rot_oob); // índice >= len
+        self.emissor.jmp_alvo(&rot_ok);
+        self.emissor.rotulo(&rot_oob);
+        self.emitir_levantar_erro("Índice de array fora dos limites");
+        self.emissor.rotulo(&rot_ok);
+
         // rax = data_ptr = [header + 0]
         self.emissor.mov_reg_mem(Reg::Rax, Reg::Rbp, desloc_slot(slot_hdr));
         self.emissor.mov_reg_mem(Reg::Rax, Reg::Rax, 0);
@@ -1597,6 +1718,25 @@ impl NativeCodegen {
         let idx = self.externas.len();
         self.externas.push(ExternoNativo { nome: nome.to_string() });
         self.externas_indice.insert(nome.to_string(), idx);
+    }
+
+    /// Levanta um erro capturável com a mensagem `msg` (iguais às mensagens da
+    /// VM). Com um `try` ativo no escopo, emite o salto direto ao handler
+    /// (unwinding em tempo de compilação); sem `try`, emite chamada a
+    /// `_fib_abort`, que imprime a mensagem e encerra o programa (como a VM).
+    fn emitir_levantar_erro(&mut self, msg: &str) {
+        if let Some(ctx) = self.pilha_tries.last() {
+            let handler = ctx.handler_label.clone();
+            let msg_slot = ctx.msg_slot;
+            self.emitir_string_ptr(Reg::Rax, msg);
+            self.emissor.mov_mem_reg(Reg::Rbp, desloc_slot(msg_slot), Reg::Rax);
+            self.emissor.jmp_alvo(&handler);
+        } else {
+            self.precisa_abort = true;
+            self.emitir_string_ptr(Reg::Rax, msg);
+            self.emissor.mov_reg_reg(Reg::Rdi, Reg::Rax);
+            self.emissor.call_alvo("_fib_abort");
+        }
     }
 
     /// Converte o valor em `rax` (conforme `cat`) para uma string C em `rax`,
@@ -1852,6 +1992,9 @@ impl NativeCodegen {
             self.emitir_rotina_str_concat();
             self.emitir_rotina_int_para_string();
         }
+        if self.precisa_abort {
+            self.emitir_rotina_fib_abort();
+        }
         self.emitir_rotina_sys_write();
         self.emitir_rotina_sys_read();
         self.emitir_rotina_sys_exit();
@@ -1875,6 +2018,9 @@ impl NativeCodegen {
         if self.externas_indice.contains_key("malloc") {
             self.emitir_rotina_str_concat();
             self.emitir_rotina_int_para_string();
+        }
+        if self.precisa_abort {
+            self.emitir_rotina_fib_abort();
         }
         self.emitir_rotina_sys_write_macos();
         self.emitir_rotina_sys_exit_macos();
@@ -2289,6 +2435,48 @@ impl NativeCodegen {
         self.rotulo_auxiliar(nome);
         self.emissor.mov_reg_imm32(Reg::Rax, numero);
         self.emissor.syscall();
+        self.emissor.ret();
+    }
+
+    /// `_fib_abort(rdi = msg)`: erro não capturado — escreve a mensagem no
+    /// stderr (fd 2) e encerra com código 1, como a VM faz ao propagar um erro
+    /// sem handler.
+    fn emitir_rotina_fib_abort(&mut self) {
+        self.rotulo_auxiliar("_fib_abort");
+        self.emissor.push(Reg::Rbp);
+        self.emissor.mov_reg_reg(Reg::Rbp, Reg::Rsp);
+        self.emissor.bytes(&[0x48, 0x83, 0xEC, 0x20]); // sub rsp, 32
+        self.emissor.mov_mem_reg(Reg::Rbp, -8, Reg::Rdi); // salva msg
+
+        // strlen(msg) em rcx.
+        self.emissor.mov_reg_mem(Reg::Rsi, Reg::Rbp, -8);
+        self.emissor.xor_reg_reg(Reg::Rcx, Reg::Rcx);
+        let rot_len = self.emissor.rotulo_unico("abort_len");
+        let rot_len_fim = self.emissor.rotulo_unico("abort_len_fim");
+        self.emissor.rotulo(&rot_len);
+        self.emissor.cmp_mem8_sib_imm8(Reg::Rsi, Reg::Rcx, 0);
+        self.emissor.jcc_alvo(Cond::E, &rot_len_fim);
+        self.emissor.inc_reg(Reg::Rcx);
+        self.emissor.jmp_alvo(&rot_len);
+        self.emissor.rotulo(&rot_len_fim);
+        // rdx = len (comprimento da mensagem) — usado pelos dois caminhos.
+        self.emissor.mov_reg_reg(Reg::Rdx, Reg::Rcx);
+
+        if self.formato == FormatoObjeto::Macho64 {
+            // write(2, msg, len) e exit(1) via libSystem.
+            self.emissor.mov_reg_imm32(Reg::Rdi, 2); // fd = stderr
+            self.emissor.call_alvo("__plt_write");
+            self.emissor.mov_reg_imm32(Reg::Rdi, 1);
+            self.emissor.call_alvo("__plt_exit");
+        } else {
+            self.emissor.mov_reg_imm32(Reg::Rax, 1); // SYS_write
+            self.emissor.mov_reg_imm32(Reg::Rdi, 2); // fd = stderr
+            self.emissor.syscall();
+            self.emissor.mov_reg_imm32(Reg::Rax, 60); // SYS_exit
+            self.emissor.mov_reg_imm32(Reg::Rdi, 1);
+            self.emissor.syscall();
+        }
+        self.emissor.leave();
         self.emissor.ret();
     }
 

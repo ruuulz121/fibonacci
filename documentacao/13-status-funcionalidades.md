@@ -1,9 +1,9 @@
-# 13. Status das Funcionalidades (auditoria v0.11.0)
+# 13. Status das Funcionalidades (auditoria v0.12.0)
 
 Este documento confirma, **com testes automatizados e programas de exemplo
 executados**, o status de implementação das construções da linguagem fibonacci
-na versão **0.11.0**. Nada aqui é especulação: cada item marcado com ✅ foi
-verificado nesta versão rodando `cargo test --release` (83 testes) ou
+na versão **0.12.0**. Nada aqui é especulação: cada item marcado com ✅ foi
+verificado nesta versão rodando `cargo test --release` (84 testes) ou
 executando os programas de `exemplos/`.
 
 ## ✅ Funcionalidades completas e testadas
@@ -158,7 +158,7 @@ fn main(): Unit {
 | Recurso | Status real |
 |---------|-------------|
 | `match`, arrays (`[...]`/`arr[i]`), structs (criação + campo), concatenação texto+número/bool/nulo | **Gerados no nativo desde a v0.11.0** (conformidade estrita) |
-| `try/handle`, `?` em código nativo | Não gerados; erro claro do compilador |
+| `try/handle` e `?` em código nativo | **Gerados desde a v0.12.0** (unwinding em tempo de compilação; captura divisão por zero, OOB e `?` em nulo) |
 | `async`/`await` em código nativo | Não gerado; erro claro do compilador |
 | Canais em código nativo | Não gerados; erro claro do compilador |
 | Dispatch de traits (`impl`) em código nativo | Não gerado; declaração aceita, chamada de método falha |
@@ -224,14 +224,14 @@ Estado real, sem mito de "precisa de GC" e sem vazamento silencioso:
   atravessam as limpezas sem serem coletados por engano. Programa-peso de
   smoke: 5000 iterações com canal + corrotina em ~1.6 MB de RSS.
 
-## 📊 Resumo de testes (v0.11.0)
+## 📊 Resumo de testes (v0.12.0)
 
-**Total: 83 testes automatizados, todos passando** (`cargo test --release`)
+**Total: 84 testes automatizados, todos passando** (`cargo test --release`)
 
 | Arquivo | Testes | Cobertura |
 |---------|--------|-----------|
 | unitários (`src/main.rs`) | 10 | gc (3), formatter (2), package_manager (1), memória da VM (4) |
-| `conformidade_integracao.rs` | 17 | 12 conformidade estrita VM/nativo + 5 VM real com erro nativo limpo |
+| `conformidade_integracao.rs` | 18 | 15 conformidade estrita VM/nativo + 3 VM real com erro nativo limpo |
 | `ffi_integracao.rs` | 3 | dlopen/dlsym, rand() |
 | `floats_integracao.rs` | 6 | aritmética, promoção, formatação limpa |
 | `arrays_structs_integracao.rs` | 7 | arrays, structs, acesso a campos |
@@ -256,8 +256,11 @@ Estado real, sem mito de "precisa de GC" e sem vazamento silencioso:
   texto+número/bool/nulo)
 - **Desde a v0.11.0** o nativo também gera `match`, arrays (`[...]`/`arr[i]`),
   structs (criação + acesso a campo) — todos com conformidade estrita
-- `try/handle`, `?`, canais, `async/await` e dispatch de traits **ainda não**
-  são gerados em nativo (erro claro do compilador)
+- **Desde a v0.12.0** o nativo gera `try/handle` e `?` (unwinding em tempo de
+  compilação, captura divisão por zero/OOB/nulo); erro não capturado encerra
+  com mensagem no stderr e código 1
+- Canais, `async/await` e dispatch de traits **ainda não** são gerados em
+  nativo (erro claro do compilador)
 
 ## 📝 Metodologia da auditoria
 
