@@ -52,11 +52,33 @@ O projeto segue versionamento semântico simplificado (`MAJOR.MINOR.PATCH`):
 - **MINOR**: novos recursos retrocompatíveis.
 - **PATCH**: correções de bugs retrocompatíveis.
 
-Versão atual: **0.10.1** (pré-lançamento, API instável).
+Versão atual: **0.11.0** (pré-lançamento, API instável).
 
 ## 12.4 Changelog
 
-### v0.10.1 (atual) — Conformidade VM/nativo verificada por execução real
+### v0.11.0 (atual) — `match`, structs, arrays e concatenação mista no nativo
+
+Amplia o subconjunto do backend nativo com paridade estrita à VM (binário
+executa; stdout e código de saída comparados):
+
+- **`match`** no nativo: padrões de literal inteiro, curinga `_` e
+  identificador (liga o valor a uma variável local); sem correspondência, o
+  resultado é o próprio sujeito — igual à VM.
+- **Structs** no nativo: `Nome { campo: valor }` aloca a instância no heap
+  (`malloc`) com layout de campos em offsets fixos; `obj.campo` lê o campo.
+- **Arrays** no nativo: `[e1, e2, ...]` aloca cabeçalho `{ data, len, cap }` +
+  buffer de elementos inteiros; `arr[i]` lê o elemento.
+- **Concatenação texto+número/bool/nulo** no nativo: `_int_para_string` e
+  conversões inline (bool → "true"/"false", nulo → "null", char), replicando
+  `valor_para_texto_concat` da VM.
+- **Conformidade estrita ampliada**: `match`, structs, arrays e concatenação
+  mista passaram de "VM real + erro limpo no nativo" para comparação real de
+  stdout/código de saída (12 testes estritos + 5 com diagnóstico limpo).
+- **Limitações mantidas (erro claro no nativo)**: `try/handle`, `?`, canais,
+  `async/await`, dispatch de traits, concatenação de float, `array_tamanho`/
+  `array_empurrar`, structs/arrays como parâmetro/retorno de função.
+
+### v0.10.1 (entregue) — Conformidade VM/nativo verificada por execução real
 
 Correções no backend nativo macOS (Mach-O) expostas ao tornar a suíte de
 conformidade estrita (o binário nativo agora precisa **executar** e bater com

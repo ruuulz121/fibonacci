@@ -113,6 +113,9 @@ pub(crate) struct ExternoNativo {
 struct VarLocal {
     slot: usize,
     categoria: Categoria,
+    /// Quando a variável é uma instância de struct, o nome do tipo (para
+    /// resolver offsets de campo em `obj.campo`).
+    structa: Option<String>,
 }
 
 /// Gerador de código nativo x86_64 + empacotador ELF64 / Mach-O.
@@ -123,6 +126,8 @@ pub struct NativeCodegen {
     dados: Vec<u8>,
     tamanho_bss: u64,
     funcoes: HashMap<String, Assinatura>,
+    /// Layout de structs: nome -> [(campo, categoria)]; campo i fica no offset i*8.
+    structs: HashMap<String, Vec<(String, Categoria)>>,
     externas: Vec<ExternoNativo>,
     externas_indice: HashMap<String, usize>,
     funcoes_definidas: Vec<String>,
@@ -153,6 +158,7 @@ impl NativeCodegen {
             dados: Vec::new(),
             tamanho_bss: 0,
             funcoes: HashMap::new(),
+            structs: HashMap::new(),
             externas: Vec::new(),
             externas_indice: HashMap::new(),
             funcoes_definidas: Vec::new(),
@@ -317,8 +323,23 @@ impl NativeCodegen {
                         nome
                     ));
                 }
+                Declaracao::Estrutura { nome, campos, .. } => {
+                    // Registra o layout do struct: cada campo ocupa 8 bytes,
+                    // na ordem de declaração (offset = índice * 8).
+                    let mut layout = Vec::with_capacity(campos.len());
+                    for (campo, tipo) in campos {
+                        let cat = categoria_do_tipo(tipo)?;
+                        if cat.eh_float() {
+                            return Err(format!(
+                                "struct '{}': campos float ainda não suportados em código nativo",
+                                nome
+                            ));
+                        }
+                        layout.push((campo.clone(), cat));
+                    }
+                    self.structs.insert(nome.clone(), layout);
+                }
                 Declaracao::Importacao { .. }
-                | Declaracao::Estrutura { .. }
                 | Declaracao::Enumeracao { .. }
                 | Declaracao::TipoAlias { .. }
                 | Declaracao::Trait { .. }
@@ -529,7 +550,7 @@ impl NativeCodegen {
             }
             self.escopos.last_mut().unwrap().insert(
                 nome_param.clone(),
-                VarLocal { slot, categoria: cat },
+                VarLocal { slot, categoria: cat, structa: None },
             );
         }
 
@@ -587,7 +608,23 @@ impl NativeCodegen {
             Comando::DeclaracaoLocal { nome, tipo, valor, .. } => {
                 let slot = self.novo_slot();
                 let categoria = self.compilar_expressao(valor)?;
-                let categoria_final = if let Some(t) = tipo {
+                // Detecta o tipo de struct (da anotação ou da construção).
+                let mut structa: Option<String> = None;
+                if let Some(Tipo::Nomeado(n)) = tipo {
+                    if self.structs.contains_key(n) {
+                        structa = Some(n.clone());
+                    }
+                }
+                if structa.is_none() {
+                    if let Expressao::ConstrucaoEstrutura { nome: n, .. } = valor {
+                        if self.structs.contains_key(n) {
+                            structa = Some(n.clone());
+                        }
+                    }
+                }
+                let categoria_final = if structa.is_some() {
+                    Categoria::Ponteiro
+                } else if let Some(t) = tipo {
                     let esperada = categoria_do_tipo(t)?;
                     if esperada.eh_float() != categoria.eh_float() {
                         return Err(format!(
@@ -599,13 +636,13 @@ impl NativeCodegen {
                 } else {
                     categoria
                 };
-                self.armazenar_slot(slot, categoria);
+                self.armazenar_slot(slot, categoria_final);
                 self.escopos
                     .last_mut()
                     .ok_or_else(|| "escopo local ausente".to_string())?
                     .insert(
                         nome.clone(),
-                        VarLocal { slot, categoria: categoria_final },
+                        VarLocal { slot, categoria: categoria_final, structa },
                     );
                 Ok(categoria_final)
             }
@@ -755,6 +792,13 @@ impl NativeCodegen {
             Expressao::If { condicao, entao, senao } => {
                 self.compilar_if(condicao, entao, senao.as_ref())
             }
+            Expressao::Match { expressao, ramos } => self.compilar_match(expressao, ramos),
+            Expressao::ConstrucaoEstrutura { nome, campos } => {
+                self.compilar_construcao_struct(nome, campos)
+            }
+            Expressao::Campo { objeto, campo } => self.compilar_campo(objeto, campo),
+            Expressao::ConstrucaoArray { elementos } => self.compilar_construcao_array(elementos),
+            Expressao::Indexacao { objeto, indice } => self.compilar_indexacao(objeto, indice),
             Expressao::Bloco(bloco) => self.compilar_bloco(bloco),
             Expressao::Retorno { valor } => {
                 let categoria = if let Some(v) = valor {
@@ -1086,21 +1130,35 @@ impl NativeCodegen {
         let cat_d = self.compilar_expressao(direita)?;
         let resultado;
 
-        // Concatenação de strings (`+` com texto). A VM converte ambos os
-        // lados para texto; no nativo suportamos texto+texto — os demais casos
-        // produzem erro claro em vez de divergir silenciosamente da VM.
+        // Concatenação de strings (`+` com texto). A VM converte ambos os lados
+        // para texto (`valor_para_texto_concat`); o nativo faz o mesmo: lados
+        // não-texto são convertidos (inteiro, bool, char, nulo) antes do
+        // `_str_concat`. Float/Unit dão erro claro em vez de divergir da VM.
         if matches!(operador, OperadorBinario::Mais)
             && (cat_e == Categoria::Texto || cat_d == Categoria::Texto)
         {
-            if cat_e != Categoria::Texto || cat_d != Categoria::Texto {
-                return Err(format!(
-                    "concatenação de texto com valor não-texto ainda não é suportada em código nativo"
-                ));
-            }
             self.garantir_externo("malloc");
-            // rax = direita; esquerda em [rbp + slot].
-            self.emissor.mov_reg_reg(Reg::Rsi, Reg::Rax);
-            self.emissor.mov_reg_mem(Reg::Rdi, Reg::Rbp, desloc_slot(slot));
+            let slot_dir = self.novo_slot();
+            // A direita está em rax; preserva em um slot (a conversão clobbers rax).
+            self.emissor.mov_mem_reg(Reg::Rbp, desloc_slot(slot_dir), Reg::Rax);
+
+            if cat_e == Categoria::Texto && cat_d == Categoria::Texto {
+                self.emissor.mov_reg_mem(Reg::Rdi, Reg::Rbp, desloc_slot(slot));
+                self.emissor.mov_reg_mem(Reg::Rsi, Reg::Rbp, desloc_slot(slot_dir));
+            } else if cat_e == Categoria::Texto {
+                // Converte a direita (não-texto) para string.
+                self.carregar_slot(slot_dir, cat_d);
+                self.converter_para_texto(cat_d)?;
+                self.emissor.mov_reg_mem(Reg::Rdi, Reg::Rbp, desloc_slot(slot));
+                self.emissor.mov_reg_reg(Reg::Rsi, Reg::Rax);
+            } else {
+                // Converte a esquerda (não-texto) para string; direita é texto.
+                self.carregar_slot(slot, cat_e);
+                self.converter_para_texto(cat_e)?;
+                self.emissor.mov_reg_reg(Reg::Rdi, Reg::Rax);
+                self.emissor.mov_reg_mem(Reg::Rsi, Reg::Rbp, desloc_slot(slot_dir));
+            }
+            self.emissor.and_reg_imm32(Reg::Rsp, -16i32);
             self.emissor.call_alvo("_str_concat");
             self.slot_atual = marca;
             return Ok(Categoria::Texto);
@@ -1266,6 +1324,263 @@ impl NativeCodegen {
         Ok(cat_entao)
     }
 
+    /// `match sujeito { padrão => corpo, ... }`: replica a semântica da VM.
+    /// Padrões suportados: literal inteiro, curinga `_` e identificador (liga o
+    /// valor a uma variável local; o ramo corresponde se o valor for verdadeiro,
+    /// igual à pilha da VM). Se nenhum ramo corresponder, o resultado é o
+    /// próprio sujeito.
+    fn compilar_match(
+        &mut self,
+        expressao: &Expressao,
+        ramos: &[RamoMatch],
+    ) -> Result<Categoria, String> {
+        if ramos.is_empty() {
+            return Err("'match' sem ramos não suportado em código nativo".to_string());
+        }
+        let cat_sujeito = self.compilar_expressao(expressao)?;
+        if cat_sujeito.eh_float() {
+            return Err("'match' sobre float não suportado em código nativo".to_string());
+        }
+
+        let marca = self.slot_atual;
+        let slot_sujeito = self.novo_slot();
+        let slot_resultado = self.novo_slot();
+        self.armazenar_slot(slot_sujeito, cat_sujeito);
+        // Valor quando nenhum ramo corresponde: o próprio sujeito.
+        self.armazenar_slot(slot_resultado, cat_sujeito);
+
+        let rot_fim = self.emissor.rotulo_unico("match_fim");
+        let mut cat_resultado: Option<Categoria> = None;
+        let mut vinculou_identificador = false;
+
+        for (i, ramo) in ramos.iter().enumerate() {
+            let rot_prox = self.emissor.rotulo_unico(&format!("match_prox_{}", i));
+
+            match &ramo.padrao {
+                Pattern::Literal(Literal::Inteiro(n)) => {
+                    self.carregar_slot(slot_sujeito, cat_sujeito);
+                    self.emissor.mov_reg_imm64(Reg::Rcx, *n as u64);
+                    self.emissor.cmp_reg_reg(Reg::Rax, Reg::Rcx);
+                    self.emissor.jcc_alvo(Cond::Ne, &rot_prox);
+                }
+                Pattern::Curinga => {}
+                Pattern::Identificador(nome) => {
+                    let slot = self.novo_slot();
+                    self.carregar_slot(slot_sujeito, cat_sujeito);
+                    self.armazenar_slot(slot, cat_sujeito);
+                    self.escopos
+                        .last_mut()
+                        .ok_or_else(|| "escopo local ausente".to_string())?
+                        .insert(nome.clone(), VarLocal { slot, categoria: cat_sujeito, structa: None });
+                    // Ramo corresponde se o valor for verdadeiro (não zero).
+                    self.emissor.test_reg_reg(Reg::Rax, Reg::Rax);
+                    self.emissor.jcc_alvo(Cond::E, &rot_prox);
+                    vinculou_identificador = true;
+                }
+                outro => {
+                    return Err(format!(
+                        "padrão de match não suportado em código nativo: {:?}",
+                        outro
+                    ))
+                }
+            }
+
+            let cat_corpo = self.compilar_expressao(&ramo.corpo)?;
+            match cat_resultado {
+                None => cat_resultado = Some(cat_corpo),
+                Some(c) if c == cat_corpo => {}
+                Some(c) => {
+                    return Err(format!(
+                        "ramos de 'match' com tipos incompatíveis no código nativo: {:?} e {:?}",
+                        c, cat_corpo
+                    ))
+                }
+            }
+            self.armazenar_slot(slot_resultado, cat_corpo);
+            self.emissor.jmp_alvo(&rot_fim);
+            self.emissor.rotulo(&rot_prox);
+        }
+
+        self.emissor.rotulo(&rot_fim);
+        let cat = cat_resultado.unwrap_or(cat_sujeito);
+        self.carregar_slot(slot_resultado, cat);
+        // Reclama os slots temporários apenas se nenhum identificador foi vinculado.
+        if !vinculou_identificador {
+            self.slot_atual = marca;
+        }
+        Ok(cat)
+    }
+
+    /// `Nome { campo: valor, ... }`: aloca o struct no heap (`malloc`) e preenche
+    /// os campos na ordem de declaração (campo i no offset i*8). Retorna o
+    /// ponteiro da instância (Categoria::Ponteiro).
+    fn compilar_construcao_struct(
+        &mut self,
+        nome: &str,
+        campos: &[(String, Expressao)],
+    ) -> Result<Categoria, String> {
+        let layout = self
+            .structs
+            .get(nome)
+            .cloned()
+            .ok_or_else(|| format!("struct '{}' não definido em código nativo", nome))?;
+        self.garantir_externo("malloc");
+        let tam = (layout.len() * 8) as u32;
+        let marca = self.slot_atual;
+        let slot = self.novo_slot();
+        // buf = malloc(tam), com pilha alinhada a 16 bytes.
+        self.emissor.mov_reg_imm32(Reg::Rdi, tam);
+        self.emissor.and_reg_imm32(Reg::Rsp, -16i32);
+        self.emissor.call_alvo("__plt_malloc");
+        self.emissor.mov_mem_reg(Reg::Rbp, desloc_slot(slot), Reg::Rax);
+
+        for (i, (campo_nome, cat)) in layout.iter().enumerate() {
+            let (_, valor) = campos
+                .iter()
+                .find(|(n, _)| n == campo_nome)
+                .ok_or_else(|| {
+                    format!("struct '{}': campo '{}' não informado na construção", nome, campo_nome)
+                })?;
+            let cat_v = self.compilar_expressao(valor)?;
+            if cat_v != *cat {
+                return Err(format!(
+                    "struct '{}': campo '{}' espera {:?}, recebeu {:?}",
+                    nome, campo_nome, cat, cat_v
+                ));
+            }
+            // [buf + i*8] = rax
+            self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rbp, desloc_slot(slot));
+            self.emissor.mov_mem_reg(Reg::Rcx, (i * 8) as i32, Reg::Rax);
+        }
+
+        // resultado = buf
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::Rbp, desloc_slot(slot));
+        self.slot_atual = marca;
+        Ok(Categoria::Ponteiro)
+    }
+
+    /// `obj.campo`: carrega o ponteiro da struct e lê o campo no offset fixo.
+    fn compilar_campo(&mut self, objeto: &Expressao, campo: &str) -> Result<Categoria, String> {
+        let (slot_ptr, cat_ptr, structa) = match objeto {
+            Expressao::Identificador(nome) => {
+                let var = self
+                    .resolver_variavel(nome)
+                    .ok_or_else(|| format!("variável '{}' não declarada", nome))?;
+                let s = var.structa.clone().ok_or_else(|| {
+                    format!("acesso a campo '{}': '{}' não é uma struct em código nativo", campo, nome)
+                })?;
+                self.carregar_slot(var.slot, var.categoria);
+                (var.slot, var.categoria, s)
+            }
+            _ => {
+                return Err(
+                    "acesso a campo sobre expressão composta não suportado em código nativo"
+                        .to_string(),
+                )
+            }
+        };
+        let _ = (slot_ptr, cat_ptr);
+        let layout = self
+            .structs
+            .get(&structa)
+            .cloned()
+            .ok_or_else(|| format!("struct '{}' não definido", structa))?;
+        let offset = layout
+            .iter()
+            .position(|(n, _)| n == campo)
+            .ok_or_else(|| format!("struct '{}': campo '{}' inexistente", structa, campo))?;
+        let cat = layout[offset].1;
+        // rax = [rax + offset*8]
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::Rax, (offset * 8) as i32);
+        Ok(cat)
+    }
+
+    /// `[e1, e2, ...]`: aloca um "cabeçalho" de array no heap com layout
+    /// `{ data_ptr, len, cap }` (24 bytes) mais um buffer de `n*8` bytes para os
+    /// elementos (inteiros). Retorna o ponteiro do cabeçalho (Categoria::Ponteiro).
+    fn compilar_construcao_array(
+        &mut self,
+        elementos: &[Expressao],
+    ) -> Result<Categoria, String> {
+        self.garantir_externo("malloc");
+        let n = elementos.len();
+        let marca = self.slot_atual;
+        let slot_hdr = self.novo_slot();
+        let slot_data = self.novo_slot();
+
+        // header = malloc(24)
+        self.emissor.mov_reg_imm32(Reg::Rdi, 24);
+        self.emissor.and_reg_imm32(Reg::Rsp, -16i32);
+        self.emissor.call_alvo("__plt_malloc");
+        self.emissor.mov_mem_reg(Reg::Rbp, desloc_slot(slot_hdr), Reg::Rax);
+
+        // data = malloc(n*8) (mínimo 8 para arrays vazios)
+        let tam_data = if n == 0 { 8u32 } else { (n * 8) as u32 };
+        self.emissor.mov_reg_imm32(Reg::Rdi, tam_data);
+        self.emissor.and_reg_imm32(Reg::Rsp, -16i32);
+        self.emissor.call_alvo("__plt_malloc");
+        self.emissor.mov_mem_reg(Reg::Rbp, desloc_slot(slot_data), Reg::Rax);
+        // header.data_ptr = data
+        self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rbp, desloc_slot(slot_hdr));
+        self.emissor.mov_mem_reg(Reg::Rcx, 0, Reg::Rax);
+
+        // Preenche os elementos: data[i*8] = valor.
+        for (i, elem) in elementos.iter().enumerate() {
+            let cat = self.compilar_expressao(elem)?;
+            if cat.eh_float() {
+                return Err("arrays de float ainda não suportados em código nativo".to_string());
+            }
+            self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rbp, desloc_slot(slot_data));
+            self.emissor.mov_mem_reg(Reg::Rcx, (i * 8) as i32, Reg::Rax);
+        }
+
+        // header.len = n; header.cap = n.
+        self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rbp, desloc_slot(slot_hdr));
+        self.emissor.mov_reg_imm32(Reg::Rdx, n as u32);
+        self.emissor.mov_mem_reg(Reg::Rcx, 8, Reg::Rdx);
+        self.emissor.mov_mem_reg(Reg::Rcx, 16, Reg::Rdx);
+
+        // resultado = header
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::Rbp, desloc_slot(slot_hdr));
+        self.slot_atual = marca;
+        Ok(Categoria::Ponteiro)
+    }
+
+    /// `arr[i]`: lê o i-ésimo elemento (inteiro) do array. `objeto` deve ser um
+    /// ponteiro de cabeçalho de array; `indice`, um inteiro.
+    fn compilar_indexacao(
+        &mut self,
+        objeto: &Expressao,
+        indice: &Expressao,
+    ) -> Result<Categoria, String> {
+        let cat_obj = self.compilar_expressao(objeto)?;
+        if cat_obj != Categoria::Ponteiro {
+            return Err("indexação requer um array em código nativo".to_string());
+        }
+        let marca = self.slot_atual;
+        let slot_hdr = self.novo_slot();
+        // guarda o ponteiro do cabeçalho
+        self.emissor.mov_mem_reg(Reg::Rbp, desloc_slot(slot_hdr), Reg::Rax);
+
+        let cat_idx = self.compilar_expressao(indice)?;
+        if cat_idx.eh_float() {
+            return Err("índice de array deve ser inteiro".to_string());
+        }
+        // rcx = indice
+        self.emissor.mov_reg_reg(Reg::Rcx, Reg::Rax);
+        // rax = data_ptr = [header + 0]
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::Rbp, desloc_slot(slot_hdr));
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::Rax, 0);
+        // rdx = indice * 8; rax += rdx; rax = [rax]
+        self.emissor.mov_reg_reg(Reg::Rdx, Reg::Rcx);
+        self.emissor.shl_reg_imm8(Reg::Rdx, 3);
+        self.emissor.add_reg_reg(Reg::Rax, Reg::Rdx);
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::Rax, 0);
+
+        self.slot_atual = marca;
+        Ok(Categoria::Inteiro)
+    }
+
     // --------- Rotinas nativas (syscalls Linux diretas) ---------
 
     fn rotulo_auxiliar(&mut self, nome: &str) {
@@ -1282,6 +1597,155 @@ impl NativeCodegen {
         let idx = self.externas.len();
         self.externas.push(ExternoNativo { nome: nome.to_string() });
         self.externas_indice.insert(nome.to_string(), idx);
+    }
+
+    /// Converte o valor em `rax` (conforme `cat`) para uma string C em `rax`,
+    /// replicando `valor_para_texto_concat` da VM. Float/Unit dão erro claro.
+    fn converter_para_texto(&mut self, cat: Categoria) -> Result<(), String> {
+        match cat {
+            Categoria::Texto => Ok(()), // já é ponteiro para string
+            Categoria::Inteiro => {
+                self.garantir_externo("malloc");
+                // O valor está em rax; _int_para_string espera o argumento em rdi.
+                self.emissor.mov_reg_reg(Reg::Rdi, Reg::Rax);
+                self.emissor.call_alvo("_int_para_string");
+                Ok(())
+            }
+            Categoria::Booleano => {
+                // 0 → "false", não-zero → "true" (strings estáticas em rodata).
+                let rot_t = self.emissor.rotulo_unico("conv_bool_t");
+                let rot_f = self.emissor.rotulo_unico("conv_bool_f");
+                let rot_fim = self.emissor.rotulo_unico("conv_bool_fim");
+                self.emissor.test_reg_reg(Reg::Rax, Reg::Rax);
+                self.emissor.jcc_alvo(Cond::E, &rot_f);
+                self.emitir_string_ptr(Reg::Rax, "true");
+                self.emissor.jmp_alvo(&rot_fim);
+                self.emissor.rotulo(&rot_f);
+                self.emitir_string_ptr(Reg::Rax, "false");
+                self.emissor.rotulo(&rot_fim);
+                Ok(())
+            }
+            Categoria::Caractere => {
+                // rax = código do char → malloc(2), [buf]=char, [buf+1]=0.
+                self.garantir_externo("malloc");
+                let marca = self.slot_atual;
+                let slot = self.novo_slot();
+                self.emissor.mov_mem_reg(Reg::Rbp, desloc_slot(slot), Reg::Rax);
+                self.emissor.mov_reg_imm32(Reg::Rdi, 2);
+                self.emissor.and_reg_imm32(Reg::Rsp, -16i32);
+                self.emissor.call_alvo("__plt_malloc");
+                self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rbp, desloc_slot(slot));
+                self.emissor.mov_mem8_reg(Reg::Rax, 0, Reg::Rcx);
+                self.emissor.mov_mem8_imm(Reg::Rax, 1, 0);
+                self.slot_atual = marca;
+                Ok(())
+            }
+            Categoria::Ponteiro => {
+                // Nulo é representado como ponteiro 0 → "null".
+                self.emitir_string_ptr(Reg::Rax, "null");
+                Ok(())
+            }
+            Categoria::Flutuante => Err(
+                "concatenação de float com texto ainda não suportada em código nativo".to_string(),
+            ),
+            Categoria::Unidade => Err(
+                "concatenação de Unit com texto não suportada em código nativo".to_string(),
+            ),
+        }
+    }
+
+    /// `_int_para_string(rdi = i64) -> rax = *char`: decimal com sinal, NUL
+    /// terminado, alocado com `malloc` (casa com `Inteiro.to_string()` da VM).
+    fn emitir_rotina_int_para_string(&mut self) {
+        self.rotulo_auxiliar("_int_para_string");
+        self.emissor.push(Reg::Rbp);
+        self.emissor.mov_reg_reg(Reg::Rbp, Reg::Rsp);
+        self.emissor.bytes(&[0x48, 0x83, 0xEC, 0x30]); // sub rsp, 48
+        // Slots: [rbp-8]=valor original, [rbp-16]=buf, [rbp-24]=count, [rbp-32]=len
+        self.emissor.mov_mem_reg(Reg::Rbp, -8, Reg::Rdi);
+
+        // |valor| em rax; conta dígitos em rcx.
+        self.emissor.mov_reg_reg(Reg::Rax, Reg::Rdi);
+        self.emissor.test_reg_reg(Reg::Rax, Reg::Rax);
+        let rot_pos = self.emissor.rotulo_unico("ips_pos");
+        self.emissor.jcc_alvo(Cond::Ns, &rot_pos);
+        self.emissor.neg_reg(Reg::Rax);
+        self.emissor.rotulo(&rot_pos);
+        self.emissor.xor_reg_reg(Reg::Rcx, Reg::Rcx);
+        self.emissor.mov_reg_reg(Reg::R8, Reg::Rax); // cópia para contar
+        let rot_zero = self.emissor.rotulo_unico("ips_zero");
+        let rot_contar = self.emissor.rotulo_unico("ips_contar");
+        let rot_contar_fim = self.emissor.rotulo_unico("ips_contar_fim");
+        self.emissor.test_reg_reg(Reg::R8, Reg::R8);
+        self.emissor.jcc_alvo(Cond::E, &rot_zero);
+        self.emissor.mov_reg_imm32(Reg::R10, 10);
+        self.emissor.rotulo(&rot_contar);
+        self.emissor.xor_reg_reg(Reg::Rdx, Reg::Rdx);
+        self.emissor.div_reg(Reg::R10);
+        self.emissor.inc_reg(Reg::Rcx);
+        self.emissor.test_reg_reg(Reg::Rax, Reg::Rax);
+        self.emissor.jcc_alvo(Cond::Ne, &rot_contar);
+        self.emissor.jmp_alvo(&rot_contar_fim);
+        self.emissor.rotulo(&rot_zero);
+        self.emissor.mov_reg_imm32(Reg::Rcx, 1);
+        self.emissor.rotulo(&rot_contar_fim);
+        self.emissor.mov_mem_reg(Reg::Rbp, -24, Reg::Rcx); // count
+
+        // len = count + (valor < 0 ? 1 : 0)
+        self.emissor.mov_reg_reg(Reg::Rax, Reg::Rdi);
+        self.emissor.test_reg_reg(Reg::Rax, Reg::Rax);
+        let rot_sem_sinal = self.emissor.rotulo_unico("ips_sem_sinal");
+        self.emissor.jcc_alvo(Cond::Ns, &rot_sem_sinal);
+        self.emissor.inc_reg(Reg::Rcx);
+        self.emissor.rotulo(&rot_sem_sinal);
+        self.emissor.mov_mem_reg(Reg::Rbp, -32, Reg::Rcx); // len
+
+        // buf = malloc(len + 1)
+        self.emissor.mov_reg_reg(Reg::Rax, Reg::Rcx);
+        self.emissor.inc_reg(Reg::Rax);
+        self.emissor.mov_reg_reg(Reg::Rdi, Reg::Rax);
+        self.emissor.and_reg_imm32(Reg::Rsp, -16i32);
+        self.emissor.call_alvo("__plt_malloc");
+        self.emissor.mov_mem_reg(Reg::Rbp, -16, Reg::Rax); // buf
+
+        // rsi = buf + len; reconstrói |valor| e escreve dígitos de trás para frente.
+        // (recarrega o valor de [rbp-8]: malloc clobbera rdi.)
+        self.emissor.mov_reg_mem(Reg::Rsi, Reg::Rbp, -16);
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::Rbp, -32);
+        self.emissor.add_reg_reg(Reg::Rsi, Reg::Rax); // rsi = buf + len
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::Rbp, -8);
+        self.emissor.test_reg_reg(Reg::Rax, Reg::Rax);
+        let rot_neg2 = self.emissor.rotulo_unico("ips_neg2");
+        self.emissor.jcc_alvo(Cond::Ns, &rot_neg2);
+        self.emissor.neg_reg(Reg::Rax);
+        self.emissor.rotulo(&rot_neg2);
+        self.emissor.mov_reg_imm32(Reg::R10, 10);
+        let rot_dig = self.emissor.rotulo_unico("ips_dig");
+        self.emissor.rotulo(&rot_dig);
+        self.emissor.xor_reg_reg(Reg::Rdx, Reg::Rdx);
+        self.emissor.div_reg(Reg::R10);
+        self.emissor.add_reg8_imm8(Reg::Rdx, b'0');
+        self.emissor.dec_reg(Reg::Rsi);
+        self.emissor.mov_mem8_reg(Reg::Rsi, 0, Reg::Rdx);
+        self.emissor.test_reg_reg(Reg::Rax, Reg::Rax);
+        self.emissor.jcc_alvo(Cond::Ne, &rot_dig);
+        // sinal (recarrega o valor de [rbp-8])
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::Rbp, -8);
+        self.emissor.test_reg_reg(Reg::Rax, Reg::Rax);
+        let rot_sem_sinal2 = self.emissor.rotulo_unico("ips_sem_sinal2");
+        self.emissor.jcc_alvo(Cond::Ns, &rot_sem_sinal2);
+        self.emissor.dec_reg(Reg::Rsi);
+        self.emissor.mov_mem8_imm(Reg::Rsi, 0, b'-');
+        self.emissor.rotulo(&rot_sem_sinal2);
+        // NUL em buf + len
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::Rbp, -16);
+        self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rbp, -32);
+        self.emissor.add_reg_reg(Reg::Rax, Reg::Rcx);
+        self.emissor.mov_mem8_imm(Reg::Rax, 0, 0);
+        // retorna buf
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::Rbp, -16);
+        self.emissor.leave();
+        self.emissor.ret();
     }
 
     /// `_str_concat(rdi=a, rsi=b) -> rax`: concatena duas strings C
@@ -1382,9 +1846,11 @@ impl NativeCodegen {
         self.emitir_rotina_print_newline();
         self.emitir_rotina_print_bool();
         self.emitir_rotina_print_float();
-        // `_str_concat` só existe se o programa usou concatenação (precisa de malloc).
+        // `_str_concat`/`_int_para_string` só existem se o programa usou
+        // concatenação (precisa de malloc).
         if self.externas_indice.contains_key("malloc") {
             self.emitir_rotina_str_concat();
+            self.emitir_rotina_int_para_string();
         }
         self.emitir_rotina_sys_write();
         self.emitir_rotina_sys_read();
@@ -1404,9 +1870,11 @@ impl NativeCodegen {
         self.emitir_rotina_print_newline_macos();
         self.emitir_rotina_print_bool_macos();
         self.emitir_rotina_print_float_macos();
-        // `_str_concat` só existe se o programa usou concatenação (precisa de malloc).
+        // `_str_concat`/`_int_para_string` só existem se o programa usou
+        // concatenação (precisa de malloc).
         if self.externas_indice.contains_key("malloc") {
             self.emitir_rotina_str_concat();
+            self.emitir_rotina_int_para_string();
         }
         self.emitir_rotina_sys_write_macos();
         self.emitir_rotina_sys_exit_macos();

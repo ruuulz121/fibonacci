@@ -14,7 +14,9 @@
 //!   - If / else if / else
 //!   - While, loop, break, continue
 //!   - Operadores aritméticos, comparação, lógica
-//!   - Concatenação de strings
+//!   - Concatenação de strings (texto+texto e texto+número/bool/nulo)
+//!   - `match` (literal inteiro, curinga `_`, identificador)
+//!   - Arrays (`[...]`, `arr[i]`) e structs (criação + acesso a campos)
 //!   - Módulos multi-arquivo (`import`, `from ... import`, constantes `pub`)
 
 use std::io::Write;
@@ -379,9 +381,65 @@ fn main(): Unit {
 "#
 );
 
+teste_conformidade!(
+    concatenacao_texto_numero,
+    r#"
+package t;
+fn main(): Unit {
+    print("v=" + 7);
+    print("\n");
+    print(1 + " unidade");
+    print("\n");
+    print("neg=" + -5);
+    print("\n");
+    print("b=" + true);
+    print("\n");
+    print("z=" + 0);
+    print("\n");
+}
+"#
+);
+
+// ===== Match =====
+
+teste_conformidade!(
+    match_literal_e_curinga,
+    r#"
+package t;
+fn main(): Unit {
+    let x = 2;
+    match x {
+        1 => print("um\n"),
+        2 => print("dois\n"),
+        3 => print("tres\n"),
+        _ => print("outro\n"),
+    }
+    match 1 {
+        1 => print("A\n"),
+        _ => print("B\n"),
+    }
+}
+"#
+);
+
+teste_conformidade!(
+    match_sem_correspondencia,
+    r#"
+package t;
+fn main(): Unit {
+    let x = 9;
+    match x {
+        1 => print("um\n"),
+        2 => print("dois\n"),
+    }
+    print("fim\n");
+}
+"#
+);
+
 // ===== Structs =====
 
-teste_vm_com_nativo_nao_suportado!(
+teste_conformidade!(
     struct_criacao_e_acesso,
     r#"
 package t;
@@ -398,7 +456,7 @@ fn main(): Unit {
 
 // ===== Arrays =====
 
-teste_vm_com_nativo_nao_suportado!(
+teste_conformidade!(
     array_criacao_e_acesso,
     r#"
 package t;
