@@ -228,6 +228,57 @@ impl Emissor {
         self.modrm_mem(src.cod(), base, disp);
     }
 
+    /// `lock xchg [base + disp], rax` (64 bits) — swap atômico para
+    /// spinlocks: rax recebe o valor antigo (0 = lock adquirido).
+    /// Ordem dos prefixes: F0 (legacy) antes do REX, que fica colado ao opcode.
+    pub fn lock_xchg_mem64(&mut self, base: Reg, disp: i32) {
+        self.byte(0xF0);
+        self.rex(true, false, false, base.estendido());
+        self.byte(0x87); // XCHG r/m64, r64 (reg = rax)
+        self.modrm_mem(0, base, disp);
+    }
+
+    /// `mov qword [base + disp], imm32` (imediato com sinal estendido).
+    pub fn mov_mem_imm32(&mut self, base: Reg, disp: i32, imm: i32) {
+        self.rex(true, false, false, base.estendido());
+        self.byte(0xC7);
+        self.modrm_mem(0, base, disp); // /0 = MOV
+        self.u32_le(imm as u32);
+    }
+
+    /// `lock cmpxchg [base + disp], src` (64 bits): compara rax com
+    /// [mem]; se igual, [mem] = src (ZF=1); senão rax = [mem] (ZF=0).
+    /// Base do bump allocator atômico (isolates concorrentes).
+    pub fn lock_cmpxchg_mem64(&mut self, base: Reg, disp: i32, src: Reg) {
+        self.byte(0xF0);
+        self.rex(true, src.estendido(), false, base.estendido());
+        self.byte(0x0F);
+        self.byte(0xB1); // CMPXCHG r/m64, r64
+        self.modrm_mem(src.cod(), base, disp);
+    }
+
+    /// `pause` — hint de spinlock (evita penalidade de memory-order
+    /// violation em hyper-threading durante seção crítica curta).
+    pub fn pause(&mut self) {
+        self.bytes(&[0xF3, 0x90]);
+    }
+
+    /// `lock inc qword [base + disp]`.
+    pub fn lock_incq_mem64(&mut self, base: Reg, disp: i32) {
+        self.byte(0xF0);
+        self.rex(true, false, false, base.estendido());
+        self.byte(0xFF);
+        self.modrm_mem(0, base, disp); // /0 = INC
+    }
+
+    /// `lock dec qword [base + disp]`.
+    pub fn lock_decq_mem64(&mut self, base: Reg, disp: i32) {
+        self.byte(0xF0);
+        self.rex(true, false, false, base.estendido());
+        self.byte(0xFF);
+        self.modrm_mem(1, base, disp); // /1 = DEC
+    }
+
     /// `movzx dst32, byte [base + disp]` (zero-estende para 64 bits).
     pub fn movzx8_reg_mem(&mut self, dst: Reg, base: Reg, disp: i32) {
         self.rex(false, dst.estendido(), false, base.estendido());
@@ -511,6 +562,14 @@ impl Emissor {
         self.modrm_reg(2, reg.cod());
     }
 
+    /// `call [base + disp]` (chamada indireta pela memória — usada pelos
+    /// stubs de isolate para invocar o corpo via `ctx+8`).
+    pub fn call_mem(&mut self, base: Reg, disp: i32) {
+        self.rex(false, false, false, base.estendido());
+        self.byte(0xFF);
+        self.modrm_mem(2, base, disp); // /2 = CALL
+    }
+
     pub fn jmp_reg(&mut self, reg: Reg) {
         self.rex(false, false, false, reg.estendido());
         self.byte(0xFF);
@@ -625,6 +684,15 @@ impl Emissor {
         self.byte(0xF2);
         self.rex(false, src >= 8, false, base.estendido());
         self.bytes(&[0x0F, 0x11]);
+        self.modrm_mem(src & 7, base, disp);
+    }
+
+    /// `movq [base + disp], xmm` (66 0F D7 /r — grava os 64 bits baixos;
+    /// usado para empacotar argumentos float no contexto do isolate).
+    pub fn movq_mem_xmm(&mut self, base: Reg, disp: i32, src: u8) {
+        self.byte(0x66);
+        self.rex(false, src >= 8, false, base.estendido());
+        self.bytes(&[0x0F, 0xD7]);
         self.modrm_mem(src & 7, base, disp);
     }
 }

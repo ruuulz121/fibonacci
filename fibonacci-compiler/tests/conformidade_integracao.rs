@@ -20,6 +20,9 @@
 //!   - `try/handle` com captura real (divisão por zero, índice fora dos
 //!     limites, `?` em nulo) e operador `?`
 //!   - Módulos multi-arquivo (`import`, `from ... import`, constantes `pub`)
+//!   - Paralelismo real: `spawn`/`join` com isolates (threads) e canais
+//!     compartilhados (v0.24.0 no nativo; o identificador de isolate nunca
+//!     é impresso — só o resultado de `join`)
 
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
@@ -1030,6 +1033,119 @@ fn main(): Unit {
     print("\n");
     let r2 = await dobro(r1);
     print(r2);
+    print("\n");
+}
+"#
+);
+
+// ===== Paralelismo real: spawn/join (v0.24.0) =====
+//
+// Os isolates rodam em threads nos dois backends (VM: thread + instância
+// própria de VM; nativo: clone/pthread). O identificador devolvido por
+// `spawn` nunca é impresso (VM: id sequencial; nativo: ponteiro do
+// contexto) — só o resultado de `join(h)` (tipado como inteiro no nativo).
+
+teste_conformidade!(
+    spawn_join_escalar,
+    r#"
+package t;
+fn dobra(x: i32): i32 {
+    return x * 2;
+}
+fn main(): Unit {
+    let h = spawn dobra(21);
+    let r = join(h);
+    print(r);
+    print("\n");
+}
+"#
+);
+
+teste_conformidade!(
+    canal_entre_isolates,
+    r#"
+package t;
+fn ping(c: Chan<i32>) {
+    send(c, 7);
+}
+fn pong(c: Chan<i32>) {
+    let m = recv(c);
+    print("receptor recebeu: ");
+    print(m);
+    print("\n");
+}
+fn main(): Unit {
+    let c = canal_novo();
+    let h1 = spawn ping(c);
+    let h2 = spawn pong(c);
+    join(h1);
+    join(h2);
+    print("fim\n");
+}
+"#
+);
+
+teste_conformidade!(
+    erro_de_isolate_capturado,
+    r#"
+package t;
+fn falha() {
+    let x = 1 / 0;
+}
+fn main(): Unit {
+    let h = spawn falha();
+    try {
+        let r = join(h);
+        print(r);
+    } handle e => {
+        print("capturado: " + e + "\n");
+    }
+    print("fim\n");
+}
+"#
+);
+
+teste_conformidade!(
+    spawn_aninhado,
+    r#"
+package t;
+fn interno(): i32 {
+    return 7;
+}
+fn externo(): i32 {
+    let h = spawn interno();
+    return join(h);
+}
+fn main(): Unit {
+    let h = spawn externo();
+    print(join(h));
+    print("\n");
+}
+"#
+);
+
+teste_conformidade!(
+    spawn_multiplo_resultados,
+    r#"
+package t;
+fn soma_ate(n: i32): i32 {
+    let acc = 0;
+    let i = 0;
+    while i < n {
+        acc = acc + i;
+        i = i + 1;
+    }
+    return acc;
+}
+fn main(): Unit {
+    let h1 = spawn soma_ate(100);
+    let h2 = spawn soma_ate(200);
+    let h3 = spawn soma_ate(300);
+    print(join(h1));
+    print(" ");
+    print(join(h2));
+    print(" ");
+    print(join(h3));
     print("\n");
 }
 "#

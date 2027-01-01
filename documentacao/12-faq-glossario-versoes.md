@@ -52,11 +52,64 @@ O projeto segue versionamento semântico simplificado (`MAJOR.MINOR.PATCH`):
 - **MINOR**: novos recursos retrocompatíveis.
 - **PATCH**: correções de bugs retrocompatíveis.
 
-Versão atual: **0.23.0** (pré-lançamento, API instável).
+Versão atual: **0.24.0** (pré-lançamento, API instável).
 
 ## 12.4 Changelog
 
-### v0.23.0 (atual) — paralelismo real: isolates `spawn`/`join` na VM
+### v0.24.0 (atual) — paralelismo real no nativo: isolates `spawn`/`join`
+
+- **Isolates no backend nativo**: `spawn nome(args)` cria uma thread do SO
+  com pilha própria (1 MiB) — `clone` (flags VM|FS|FILES|SIGHAND|SYSVSEM,
+  pilha via `mmap`, tid do filho gravado no contexto) no ELF freestanding;
+  `pthread_create` (libSystem via PLT) no Mach-O. O handle é o ponteiro do
+  contexto do isolate (Inteiro — nunca impresso em testes; na VM é id
+  sequencial).
+- **Contexto do isolate** (256 bytes no heap): função alvo, corpo,
+  contagem de argumentos, status (0 rodando / 1 concluído / 2 erro),
+  resultado, mensagem de erro, tid e argumentos (inteiros primeiro,
+  depois flutuantes — desempacotagem com offsets estáticos).
+- **`join(h)`**: polling do status com `nanosleep(100µs)`, recolhe a
+  thread (`wait4` no ELF; `pthread_join` no Mach-O) e devolve o resultado
+  (tipado estaticamente como Inteiro — a VM devolve tipo dinâmico). Erro
+  dentro do isolate vira erro capturável no join ("isolate: \<msg\>"),
+  como na VM.
+- **Fronteira de erro**: o stub de entrada monta quadro com valor mágico
+  `MAGIC_ISO` em `[rbp]` (e o ctx em `[rbp-8]`); `_fib_error` percorre a
+  cadeia de `rbp` e, ao encontrar o MAGIC, formata "isolate: \<msg\>" no
+  heap, grava no contexto (status 2) e encerra a thread (`pthread_exit` no
+  Mach-O; `exit` no ELF). "Estou num isolate?" (canais) usa a mesma cadeia
+  de `rbp` — funciona nos dois formatos (no Mach-O o intervalo de pilha da
+  libSystem seria desconhecido).
+- **Canais entre isolates**: buffer compartilhado sob **spinlock global**
+  (`lock xchg` com `pause`); heap com bump **atômico** (`lock cmpxchg` —
+  isolates alocam sem lock). Sends de isolate só bufferizam (rendezvous
+  de corrotina toca o escalonador BSS do main); `recv` do main entra em
+  polling quando há isolates vivos; isolates sempre fazem polling.
+- **Limitações** (erro de compilação claro ou documentada): retorno do alvo
+  deve ser escalar inteiro ou Unit (join é tipado estaticamente como
+  Inteiro — flutuante/string dão erro claro); máx. 6 argumentos
+  inteiros/ponteiro + 8 flutuantes; closures não portáveis; alvo
+  async/externa/variádica não suportado; PE não suportado; corrotinas
+  dentro de isolate não suportadas (o escalonador BSS é do main); pilhas
+  de isolate não são devolvidas ao término; `join` com handle inválido é
+  UB (sem guarda); runtime Linux não verificado no sandbox (validado por
+  parser de ELF + desmontagem).
+- **Correção na VM** (descoberta pelos novos testes estritos — flaky): o
+  `recv` entre isolates podia **descartar a mensagem silenciosamente** quando
+  o receptor chegava ao buffer vazio antes do send. A contagem
+  `isolates_vivos` era por instância de VM (sempre zero dentro de um
+  isolate — o recv caía no suspende legado em vez de bloquear no Condvar).
+  A contagem agora é **global** (no registro de canais compartilhado):
+  spawn/join incrementam/decretam as duas; o recv e a varredura de canais do
+  GC consultam a global (cobrindo também isolates aninhados).
+- Testes: conformidade estrita ampliada para **43** (5 novos: escalar,
+  canal entre isolates, erro capturado, aninhado, múltiplos) e
+  `paralelismo_integracao.rs` com 4 testes nativos (spawn/join executa,
+  canal entre isolates, retorno flutuante e closure dão erro claro —
+  substituindo o antigo teste de "erro claro do nativo"). **151 testes**
+  no total.
+
+### v0.23.0 (entregue) — paralelismo real: isolates `spawn`/`join` na VM
 
 - **`spawn nome(args)`**: roda a função nomeada em um **isolate** (thread +
   instância própria de VM — modelo Erlang/Web Workers, sem compartilhamento

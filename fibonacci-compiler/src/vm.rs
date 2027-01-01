@@ -127,6 +127,11 @@ struct Canal {
 struct RegistryCanais {
     canais: HashMap<usize, Canal>,
     proximo_id: usize,
+    /// Contagem GLOBAL de isolates vivos (v0.24.0): o campo local da VM não
+    /// atravessa threads — um isolate nascido de spawn tem a própria cópia
+    /// (zero), e o recv dele precisa saber que há isolates vivos no processo
+    /// para bloquear no Condvar em vez de suspender silenciosamente.
+    isolates_vivos: usize,
 }
 
 /// Futuro (promise) para corrotinas async.
@@ -211,6 +216,7 @@ impl VM {
             globais: HashMap::new(),
             frames: Vec::new(),
             canais: Arc::new(Mutex::new(RegistryCanais {
+                isolates_vivos: 0,
                 canais: HashMap::new(),
                 proximo_id: 1,
             })),
@@ -971,12 +977,17 @@ impl VM {
                             self.proximo_frame_disponivel();
                             return Ok(SaidaOpcode::Pausado);
                         }
-                        if self.isolates_vivos > 0 {
+                        // Contagem GLOBAL no registro (v0.24.0): o campo
+                        // local da VM não atravessa threads — dentro de um
+                        // isolate seria sempre zero e o recv cairia no
+                        // suspende silencioso legado (perdendo a mensagem).
+                        let vivos = { self.canais.lock().unwrap().isolates_vivos };
+                        if vivos > 0 {
                             // Sem corrotina local rodável e há isolates vivos:
                             // bloqueia a THREAD no Condvar até um send de outro
                             // isolate (recv entre isolates não suspende
                             // corrotina — quem bloqueia é a thread).
-                            while self.isolates_vivos > 0 {
+                            while { self.canais.lock().unwrap().isolates_vivos } > 0 {
                                 let chegou = {
                                     let reg = self.canais.lock().unwrap();
                                     reg.canais.get(&id_canal)
@@ -1283,6 +1294,11 @@ impl VM {
                             ))
                         })?;
                         self.isolates_vivos = self.isolates_vivos.saturating_sub(1);
+                        // Contagem GLOBAL (v0.24.0) — decreta junto com a local.
+                        {
+                            let mut reg = self.canais.lock().unwrap();
+                            reg.isolates_vivos = reg.isolates_vivos.saturating_sub(1);
+                        }
                         match handle.join() {
                             Ok(Ok(valor)) => self.pilha.push(valor),
                             Ok(Err(mensagem)) => {
@@ -1586,6 +1602,9 @@ impl VM {
                         )))?;
                     self.isolates.insert(id, handle);
                     self.isolates_vivos += 1;
+                    // Contagem GLOBAL (v0.24.0): o recv de qualquer isolate
+                    // consulta o registro para decidir se bloqueia no Condvar.
+                    self.canais.lock().unwrap().isolates_vivos += 1;
                     self.pilha.push(Valor::Inteiro(id as i64));
                 }
             }
@@ -1682,7 +1701,10 @@ impl VM {
         // conhece as referências dentro dos frames dos isolates — remover um
         // canal em uso corromperia o programa paralelo. Futuros são locais da
         // VM — varridos sempre.
-        if self.isolates_vivos == 0 {
+        // v0.24.0: contagem GLOBAL no registro (cobre isolates aninhados —
+        // um isolate que spawnou sem join também tem isolates vivos).
+        let ha_isolates = { self.canais.lock().unwrap().isolates_vivos > 0 };
+        if !ha_isolates {
             self.canais.lock().unwrap().canais.retain(|id, canal| {
                 if *id < marcados_canal.len() && marcados_canal[*id] {
                     return true; // alcançável: mantém

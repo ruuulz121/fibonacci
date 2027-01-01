@@ -1,11 +1,14 @@
-//! Testes de integração do paralelismo real (v0.23.0): `spawn`/`join` com
-//! isolates na VM.
+//! Testes de integração do paralelismo real (v0.23.0 na VM, v0.24.0 no
+//! nativo): `spawn`/`join` com isolates.
 //!
-//! **Escopo**: VM (`fib run`). O backend nativo ainda não tem threads
-//! (fase futura — clone/pthread + canais com sincronização) e dá erro de
-//! compilação claro (teste `nativo_spawn_da_erro_clare`). Por isso não há
-//! conformidade estrita VM/nativo para spawn/join (ver
-//! `documentacao/13-status-funcionalidades.md`).
+//! **Escopo**: VM (`fib run`) + backend nativo (v0.24.0: isolate = thread
+//! do SO — `clone` no ELF / `pthread_create` no Mach-O — com pilha própria;
+//! canais compartilhados com spinlock global). O nativo tem limitações
+//! documentadas (alvo/retorno escalares ou Unit, sem corrotina dentro de
+//! isolate, handle = ponteiro do contexto — nunca impresso em testes) — os
+//! testes `nativo_*` cobrem sucesso e erros claros de compilação. A
+//! conformidade estrita VM/nativo de spawn/join está em
+//! `tests/conformidade_integracao.rs`.
 //!
 //! Modelo: cada `spawn nome(args)` roda `nome` em um ISOLATE (thread +
 //! instância própria de VM, modelo Erlang/Web Workers — sem compartilhamento
@@ -272,10 +275,10 @@ fn cache_incremental_com_spawn() {
     assert_eq!(saidas[0].trim(), "42", "stdout: {:?}", saidas[0]);
 }
 
-#[test]
-fn nativo_spawn_da_erro_clare() {
-    // O backend nativo não tem threads ainda: erro de compilação claro
-    // apontando para a VM (em vez de panic ou binário quebrado).
+/// Compila `codigo` para o alvo nativo do host e, se compilar, executa o
+/// binário. Devolve `(sucesso, stdout, stderr)` — quando a compilação falha,
+/// stdout/stderr trazem a saída do compilador.
+fn executar_nativo(codigo: &str) -> (bool, String, String) {
     let n = CONTADOR.fetch_add(1, Ordering::SeqCst);
     let arquivo = std::env::temp_dir().join(format!(
         "fib_paralelismo_nat_{}_{}.fib",
@@ -283,28 +286,131 @@ fn nativo_spawn_da_erro_clare() {
         n
     ));
     let mut f = std::fs::File::create(&arquivo).expect("criar arquivo");
-    f.write_all(
-        b"package t;\nfn dobra(x: i32): i32 { return x * 2; }\nfn main(): Unit {\n    let h = spawn dobra(21);\n    print(join(h));\n}\n",
-    )
-    .expect("escrever fonte");
-    let saida = Command::new(binario_fib())
+    f.write_all(codigo.as_bytes()).expect("escrever fonte");
+    let bin = arquivo.with_extension("bin");
+    let build = Command::new(binario_fib())
         .args(["build-native"])
         .arg(&arquivo)
         .arg("-o")
-        .arg(arquivo.with_extension("bin"))
+        .arg(&bin)
         .arg("-t")
         .arg("x86_64-macos")
         .arg("--no-cache")
         .output()
         .expect("executar build-native");
+    if !build.status.success() {
+        let _ = std::fs::remove_file(&arquivo);
+        return (
+            false,
+            String::from_utf8_lossy(&build.stdout).to_string(),
+            String::from_utf8_lossy(&build.stderr).to_string(),
+        );
+    }
+    let run = Command::new(&bin).output().expect("executar binário nativo");
     let _ = std::fs::remove_file(&arquivo);
-    let _ = std::fs::remove_file(arquivo.with_extension("bin"));
-    assert!(!saida.status.success(), "build deveria falhar");
-    let stderr = String::from_utf8_lossy(&saida.stderr).to_string();
-    let stdout = String::from_utf8_lossy(&saida.stdout).to_string();
+    let _ = std::fs::remove_file(&bin);
+    (
+        run.status.success(),
+        String::from_utf8_lossy(&run.stdout).to_string(),
+        String::from_utf8_lossy(&run.stderr).to_string(),
+    )
+}
+
+#[test]
+fn nativo_spawn_join_executa() {
+    // v0.24.0: o backend nativo roda isolates (threads) com spawn/join.
+    let (ok, stdout, stderr) = executar_nativo(r#"
+package t;
+fn dobra(x: i32): i32 {
+    return x * 2;
+}
+fn main(): Unit {
+    let h = spawn dobra(21);
+    let r = join(h);
+    print(r);
+    print("\n");
+}
+"#);
+    assert!(ok, "stderr: {}", stderr);
+    assert_eq!(stdout.trim(), "42", "stdout: {:?}", stdout);
+}
+
+#[test]
+fn nativo_canal_entre_isolates_executa() {
+    // Canais atravessam isolates no nativo (buffer compartilhado sob
+    // spinlock; recv em polling). Os joins determinizam a saída.
+    let (ok, stdout, stderr) = executar_nativo(r#"
+package t;
+fn ping(c: Chan<i32>) {
+    send(c, 7);
+}
+fn pong(c: Chan<i32>) {
+    let m = recv(c);
+    print("receptor recebeu: ");
+    print(m);
+    print("\n");
+}
+fn main(): Unit {
+    let c = canal_novo();
+    let h1 = spawn ping(c);
+    let h2 = spawn pong(c);
+    join(h1);
+    join(h2);
+    print("fim\n");
+}
+"#);
+    assert!(ok, "stderr: {}", stderr);
+    assert!(
+        stdout.contains("receptor recebeu: 7"),
+        "stdout: {:?}",
+        stdout
+    );
+    assert!(stdout.contains("fim"), "stdout: {:?}", stdout);
+    let pos_msg = stdout.find("receptor recebeu").unwrap();
+    let pos_fim = stdout.find("fim").unwrap();
+    assert!(pos_msg < pos_fim, "ordem: {:?}", stdout);
+}
+
+#[test]
+fn nativo_spawn_retorno_float_da_erro() {
+    // join é tipado estaticamente como Inteiro: retorno flutuante não é
+    // recuperável — erro de compilação claro (nunca divergência silenciosa).
+    let (ok, stdout, stderr) = executar_nativo(r#"
+package t;
+fn media(): f64 { return 1.5; }
+fn main(): Unit {
+    let h = spawn media();
+    print(join(h));
+}
+"#);
+    assert!(!ok, "build deveria falhar");
     let tudo = format!("{}{}", stdout, stderr);
     assert!(
-        tudo.contains("spawn") && tudo.contains("VM") && tudo.contains("dobra"),
+        tudo.contains("spawn") && tudo.contains("retorno"),
+        "erro claro esperado, obtido: {}",
+        tudo
+    );
+}
+
+#[test]
+fn nativo_spawn_closure_da_erro() {
+    // Closure não é portável para isolate (células compartilhadas não
+    // atravessam threads) — erro claro, mesma política da VM.
+    let (ok, stdout, stderr) = executar_nativo(r#"
+package t;
+fn worker(f: fn(): i32): i32 {
+    return f();
+}
+fn main(): Unit {
+    let f = fn(): i32 { return 1; };
+    let h = spawn worker(f);
+    print(join(h));
+}
+"#);
+    assert!(!ok, "build deveria falhar");
+    let tudo = format!("{}{}", stdout, stderr);
+    assert!(
+        tudo.contains("não portável"),
         "erro claro esperado, obtido: {}",
         tudo
     );

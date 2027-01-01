@@ -89,6 +89,12 @@ fn categoria_do_tipo(t: &Tipo) -> Result<Categoria, String> {
     }
 }
 
+/// Valor mágico gravado no frame de entrada do isolate (v0.24.0): quando
+/// `_fib_error` anda pela cadeia de `rbp` e encontra esse valor no lugar do
+/// rbp do chamador, o erro pertence a um isolate — é gravado no contexto do
+/// isolate (status de erro) em vez de abortar o programa.
+const MAGIC_ISO: u64 = 0xDEAD_BEEF_CAFE_F00D;
+
 fn alinhar(v: usize, a: usize) -> usize {
     (v + a - 1) & !(a - 1)
 }
@@ -212,6 +218,15 @@ pub struct NativeCodegen {
     fechamentos_nativos: Vec<FechamentoNativo>,
     /// Contador de rótulos de corpo anônimo (`<fechamento_N>`).
     contador_fechamentos: usize,
+    /// Corpos de isolate com emissão diferida (v0.24.0): um por site de
+    /// `spawn` — `(rótulo, argumentos, zerar_resultado)`, onde cada
+    /// argumento é `(offset_no_ctx, eh_float, índice_do_registrador)` e
+    /// `zerar_resultado` é verdadeiro quando o alvo retorna Unit (o join
+    /// devolve 0). O corpo carrega os argumentos do contexto do isolate e
+    /// chama a função alvo.
+    spawns_pendentes: Vec<(String, Vec<(i64, bool, usize)>, bool)>,
+    /// Contador de rótulos de corpo de isolate (`_fib_corpo_iso_N`).
+    contador_spawns: usize,
     /// Variáveis locais a promover a células no momento da declaração/entrada
     /// (capturadas por closures na função/lambda atual).
     locais_promover: HashSet<String>,
@@ -227,6 +242,9 @@ pub struct NativeCodegen {
     usou_async: bool,
     /// Marcado quando canais são usados (exige `_fib_canal_*`).
     usou_canais: bool,
+    /// Marcado quando `spawn` é usado (exige os stubs de isolate e o
+    /// registro de pilhas — v0.24.0).
+    usou_spawn: bool,
     /// Base dos globais de corotinas/canais no BSS (alocada na primeira vez).
     bss_async_base: Option<usize>,
     /// Base dos globais do heap (bump allocator) no BSS.
@@ -266,6 +284,8 @@ impl NativeCodegen {
             pilha_tries: Vec::new(),
             registro_tries: Vec::new(),
             fechamentos_nativos: Vec::new(),
+            spawns_pendentes: Vec::new(),
+            contador_spawns: 0,
             contador_fechamentos: 0,
             locais_promover: HashSet::new(),
             precisa_abort: false,
@@ -273,6 +293,7 @@ impl NativeCodegen {
             usou_float_para_string: false,
             usou_async: false,
             usou_canais: false,
+            usou_spawn: false,
             bss_async_base: None,
             bss_heap_base: None,
             usou_heap: false,
@@ -600,6 +621,14 @@ impl NativeCodegen {
         while !self.fechamentos_nativos.is_empty() {
             let pend = self.fechamentos_nativos.remove(0);
             self.emitir_fechamento_corpo(&pend)?;
+        }
+
+        // Corpos de isolate diferidos (v0.24.0): emitidos após o código de
+        // topo — a execução linear nunca cai num corpo (entrada só via
+        // chamada indireta a partir do stub de entrada do isolate).
+        while !self.spawns_pendentes.is_empty() {
+            let pend = self.spawns_pendentes.remove(0);
+            self.emitir_corpo_iso(&pend);
         }
 
         self.finalizar()
@@ -1613,22 +1642,8 @@ impl NativeCodegen {
             Expressao::Fechamento { parametros, retorno, corpo } => {
                 self.compilar_fechamento_nativo(parametros, retorno.as_deref(), corpo)
             }
-            Expressao::Spawn { nome, .. } => {
-                // Nome desmangled para a mensagem (o resolver aplica o
-                // prefixo de módulo "@m<hash>." nas funções).
-                let nome_limpo = if nome.starts_with("@m") {
-                    nome.rsplit_once('.')
-                        .map(|(_, n)| n.to_string())
-                        .unwrap_or_else(|| nome.clone())
-                } else {
-                    nome.clone()
-                };
-                Err(format!(
-                    "spawn (paralelismo real) não é suportado no backend nativo \
-                     ainda — 'spawn {}' exige threads e canais com sincronização \
-                     (fase futura); disponível apenas na VM (fib run)",
-                    nome_limpo
-                ))
+            Expressao::Spawn { nome, argumentos } => {
+                self.compilar_spawn_nativo(nome, argumentos)
             }
             outra => Err(format!(
                 "expressão não suportada em código nativo (v0.5.3): {:?}",
@@ -1942,6 +1957,98 @@ impl NativeCodegen {
             }
         }
 
+        // Built-in join(h) (v0.24.0): espera o isolate terminar e devolve o
+        // resultado (tipado estaticamente como Inteiro — ver as limitações de
+        // spawn). Erro dentro do isolate é relançado aqui como erro dinâmico
+        // capturável ("isolate: <msg>"), mesma semântica da VM. O handle é o
+        // ctx do isolate: status em +32 (polling), resultado em +40.
+        if nome == "join" {
+            if args.len() != 1 {
+                return Err("join espera 1 argumento".to_string());
+            }
+            if self.formato == FormatoObjeto::Pe64 {
+                return Err(
+                    "join não é suportado no alvo Windows (PE) ainda — execute \
+                     com 'fib run' (VM)"
+                        .to_string(),
+                );
+            }
+            self.usou_spawn = true;
+            self.garantir_heap();
+            let marca = self.slot_atual;
+            let slot_h = self.novo_slot();
+            let cat = self.compilar_expressao(&args[0])?;
+            if !matches!(cat, Categoria::Inteiro) {
+                return Err(
+                    "join espera o identificador de isolate devolvido por spawn \
+                     (inteiro)"
+                        .to_string(),
+                );
+            }
+            self.armazenar_slot(slot_h, cat);
+            let slot_st = self.novo_slot(); // status de saída (wait4)
+            let slot_sec = self.novo_slot(); // timespec do polling
+            let slot_nsec = self.novo_slot();
+            if self.formato == FormatoObjeto::Macho64 {
+                self.garantir_externo("pthread_join");
+                self.garantir_externo("nanosleep");
+            }
+            let rot_j_topo = self.emissor.rotulo_unico("join_topo");
+            let rot_j_err = self.emissor.rotulo_unico("join_err");
+            let rot_j_sono = self.emissor.rotulo_unico("join_sono");
+            let rot_j_fim = self.emissor.rotulo_unico("join_fim");
+
+            self.emissor.rotulo(&rot_j_topo);
+            // status = [ctx+32]: 0 = rodando, 1 = concluído, 2 = erro.
+            self.emissor.mov_reg_mem(Reg::Rax, Reg::Rbp, desloc_slot(slot_h));
+            self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rax, 32);
+            self.emissor.test_reg_reg(Reg::Rcx, Reg::Rcx);
+            self.emissor.jcc_alvo(Cond::E, &rot_j_sono);
+            self.emissor.cmp_reg_imm32(Reg::Rcx, 2);
+            self.emissor.jcc_alvo(Cond::E, &rot_j_err);
+            // Concluído: limpa e devolve o resultado ([ctx+40]).
+            self.emitir_join_limpar(slot_h, slot_st);
+            self.emissor.mov_reg_mem(Reg::Rax, Reg::Rbp, desloc_slot(slot_h));
+            self.emissor.mov_reg_mem(Reg::Rax, Reg::Rax, 40);
+            self.emissor.jmp_alvo(&rot_j_fim);
+
+            // Erro: limpa e levanta "isolate: <msg>" aqui (capturável por
+            // try do mesmo quadro ou de quadros chamadores — como na VM).
+            self.emissor.rotulo(&rot_j_err);
+            self.emitir_join_limpar(slot_h, slot_st);
+            self.emissor.mov_reg_mem(Reg::Rax, Reg::Rbp, desloc_slot(slot_h));
+            self.emissor.mov_reg_mem(Reg::Rdi, Reg::Rax, 48); // msg
+            self.precisa_abort = true;
+            if let Some(ctx_try) = self.pilha_tries.last() {
+                let handler = ctx_try.handler_label.clone();
+                let msg_slot = ctx_try.msg_slot;
+                self.emissor.mov_mem_reg(Reg::Rbp, desloc_slot(msg_slot), Reg::Rdi);
+                self.emissor.jmp_alvo(&handler);
+            } else {
+                self.emissor.call_alvo("_fib_error");
+            }
+
+            // Rodando: dorme 100µs e reconsulta (sem lock durante o sono).
+            self.emissor.rotulo(&rot_j_sono);
+            self.emissor.mov_reg_imm32(Reg::Rax, 0);
+            self.emissor.mov_mem_reg(Reg::Rbp, desloc_slot(slot_sec), Reg::Rax);
+            self.emissor.mov_reg_imm32(Reg::Rax, 100000);
+            self.emissor.mov_mem_reg(Reg::Rbp, desloc_slot(slot_nsec), Reg::Rax);
+            self.emissor.lea(Reg::Rdi, Reg::Rbp, desloc_slot(slot_sec));
+            self.emissor.xor_reg_reg(Reg::Rsi, Reg::Rsi);
+            if self.formato == FormatoObjeto::Macho64 {
+                self.emissor.call_alvo("__plt_nanosleep");
+            } else {
+                self.emissor.mov_reg_imm32(Reg::Rax, 35); // SYS_nanosleep
+                self.emissor.syscall();
+            }
+            self.emissor.jmp_alvo(&rot_j_topo);
+
+            self.emissor.rotulo(&rot_j_fim);
+            self.slot_atual = marca;
+            return Ok(Categoria::Inteiro);
+        }
+
         // Built-ins da tabela genérica que este backend ainda não implementa
         // (ex: fs::*, ler_linha, string_para_inteiro): erro claro apontando
         // para a VM (referência de comportamento), em vez de "não declarada".
@@ -2062,6 +2169,422 @@ impl NativeCodegen {
 
         let categoria_ret = self.ajustar_retorno(&assinatura.retorno)?;
         Ok(categoria_ret)
+    }
+
+    // --------- Paralelismo real: spawn/join (v0.24.0) ---------
+
+    /// `spawn nome(args)`: executa a função num ISOLATE — thread do sistema
+    /// com pilha própria (1 MiB via `clone` no ELF; `pthread_create` no
+    /// Mach-O). O identificador devolvido à linguagem é o contexto do
+    /// isolate (um `Inteiro`); `join(h)` o consulta (status em polling) e
+    /// recolhe a thread. Erros dentro do isolate viram erro dinâmico
+    /// capturável no join ("isolate: <msg>"), como na VM.
+    ///
+    /// Limitações v0.24.0 (erro de compilação claro, nunca divergência
+    /// silenciosa): alvo não pode ser async/externa/variádica; retorno deve
+    /// ser Inteiro/Booleano/Caractere (join é tipado estaticamente como
+    /// Inteiro); parâmetros e argumentos devem ser escalares (máx. 6
+    /// inteiros e 8 flutuantes). PE não suportado.
+    fn compilar_spawn_nativo(
+        &mut self,
+        nome: &str,
+        args: &[Expressao],
+    ) -> Result<Categoria, String> {
+        // Nome limpo para a mensagem (o resolver aplica o prefixo de módulo
+        // "@m<hash>." nas funções).
+        let nome_limpo = if nome.starts_with("@m") {
+            nome.rsplit_once('.')
+                .map(|(_, n)| n.to_string())
+                .unwrap_or_else(|| nome.to_string())
+        } else {
+            nome.to_string()
+        };
+        if self.formato == FormatoObjeto::Pe64 {
+            return Err(format!(
+                "spawn {} não é suportado no alvo Windows (PE) ainda — execute \
+                 com 'fib run' (VM)",
+                nome_limpo
+            ));
+        }
+        let assinatura = self
+            .funcoes
+            .get(nome)
+            .cloned()
+            .ok_or_else(|| format!("função '{}' não declarada (spawn)", nome_limpo))?;
+        if assinatura.assincrona {
+            return Err(format!(
+                "spawn {}: função async não pode ser isolate no backend nativo",
+                nome_limpo
+            ));
+        }
+        if assinatura.variadica {
+            return Err(format!(
+                "spawn {}: função variádica não pode ser isolate",
+                nome_limpo
+            ));
+        }
+        if assinatura.externa {
+            return Err(format!(
+                "spawn {}: função externa não pode ser isolate",
+                nome_limpo
+            ));
+        }
+        if args.len() != assinatura.params.len() {
+            return Err(format!(
+                "spawn '{}': espera {} argumento(s), recebeu {}",
+                nome_limpo,
+                assinatura.params.len(),
+                args.len()
+            ));
+        }
+        // Retorno: escalares inteiros ou Unit (join é tipado estaticamente
+        // como Inteiro; Unit devolve 0 — o formato `fn falha()` sem retorno
+        // dos testes de erro da VM depende disso). Retorno flutuante ou de
+        // string/ponteiro não é recuperável com a tipagem estática do join.
+        let cat_ret = self.categoria_de_tipo(&assinatura.retorno)?;
+        if !matches!(
+            cat_ret,
+            Categoria::Inteiro
+                | Categoria::Booleano
+                | Categoria::Caractere
+                | Categoria::Unidade
+        ) {
+            return Err(format!(
+                "spawn '{}': retorno {:?} não é suportado em isolate no backend \
+                 nativo (join é tipado como Inteiro — use i64, bool, char ou Unit)",
+                nome_limpo, cat_ret
+            ));
+        }
+        let zerar_resultado = matches!(cat_ret, Categoria::Unidade);
+        // Parâmetros: escalares + ponteiros (canal/string — qword na lane
+        // de inteiros; o espaço de endereçamento é compartilhado, então o
+        // dado apontado NÃO é isolado: message passing por canal é o padrão
+        // seguro). Closures não são portáveis (erro claro, como na VM).
+        // Limites da ABI: máx. 6 inteiros/ponteiros e 8 flutuantes.
+        let mut n_int = 0usize;
+        let mut n_float = 0usize;
+        for (i, p) in assinatura.params.iter().enumerate() {
+            if matches!(p, Tipo::Funcao(_, _)) {
+                return Err(format!(
+                    "spawn '{}': parâmetro {} (closure) não portável para \
+                     isolate",
+                    nome_limpo,
+                    i + 1
+                ));
+            }
+            let cat = self.categoria_de_tipo(p)?;
+            match cat {
+                Categoria::Inteiro
+                | Categoria::Booleano
+                | Categoria::Caractere
+                | Categoria::Texto
+                | Categoria::Ponteiro => {
+                    n_int += 1;
+                    if n_int > 6 {
+                        return Err(format!(
+                            "spawn '{}': mais de 6 argumentos inteiros/ponteiro \
+                             não são suportados em isolate",
+                            nome_limpo
+                        ));
+                    }
+                }
+                Categoria::Flutuante => {
+                    n_float += 1;
+                    if n_float > 8 {
+                        return Err(format!(
+                            "spawn '{}': mais de 8 argumentos flutuantes não são \
+                             suportados em isolate",
+                            nome_limpo
+                        ));
+                    }
+                }
+                Categoria::Unidade => {
+                    return Err(format!(
+                        "spawn '{}': parâmetro {} não é suportado em isolate",
+                        nome_limpo,
+                        i + 1
+                    ))
+                }
+            }
+        }
+
+        self.usou_spawn = true;
+        self.garantir_heap();
+
+        // Avalia os argumentos em slots temporários (padrão das chamadas).
+        let marca = self.slot_atual;
+        let mut slots: Vec<usize> = Vec::with_capacity(args.len());
+        let mut cats: Vec<Categoria> = Vec::with_capacity(args.len());
+        for arg in args {
+            let slot = self.novo_slot();
+            let categoria = self.compilar_expressao(arg)?;
+            self.armazenar_slot(slot, categoria);
+            slots.push(slot);
+            cats.push(categoria);
+            self.slot_atual = slot + 1;
+        }
+
+        // Valida os argumentos e monta o plano de empacotamento: inteiros em
+        // ctx+64+k*8 (na ordem), flutuantes em ctx+64+n_int*8+j*8. Cada
+        // parâmetro carrega do ctx para o registrador de ABI correspondente.
+        let mut plano: Vec<(i64, bool, usize)> = Vec::new();
+        let mut ig = 0usize;
+        let mut ix = 0usize;
+        for i in 0..args.len() {
+            let cat = cats[i];
+            if !matches!(
+                cat,
+                Categoria::Inteiro
+                    | Categoria::Booleano
+                    | Categoria::Caractere
+                    | Categoria::Flutuante
+                    | Categoria::Texto
+                    | Categoria::Ponteiro
+            ) {
+                return Err(format!(
+                    "spawn '{}': argumento {} não é suportado em isolate \
+                     (apenas escalares, texto e ponteiros/canais)",
+                    nome_limpo,
+                    i + 1
+                ));
+            }
+            let cat_param = self.categoria_de_tipo(&assinatura.params[i])?;
+            if cat_param.eh_float() != cat.eh_float() {
+                return Err(format!(
+                    "spawn '{}': argumento {} — esperado {:?}, mas o valor \
+                     gerado é {:?}",
+                    nome_limpo,
+                    i + 1,
+                    cat_param,
+                    cat
+                ));
+            }
+            if cat.eh_float() {
+                plano.push((64 + (n_int * 8 + ix * 8) as i64, true, ix));
+                ix += 1;
+            } else {
+                plano.push((64 + (ig * 8) as i64, false, ig));
+                ig += 1;
+            }
+        }
+
+        // ctx = _fib_alloc(256): {+0 fn, +8 corpo, +16 n_int, +24 n_float,
+        // +32 status, +40 resultado, +48 erro_msg, +56 tid/pid, +64 args}.
+        self.emissor.mov_reg_imm32(Reg::Rdi, 256);
+        self.emissor.call_alvo("_fib_alloc");
+        let slot_ctx = self.novo_slot();
+        self.emissor.mov_mem_reg(Reg::Rbp, desloc_slot(slot_ctx), Reg::Rax);
+        self.emissor.mov_reg_mem(Reg::Rdx, Reg::Rbp, desloc_slot(slot_ctx)); // rdx = ctx
+        self.emitir_endereco_rotulo(Reg::Rax, nome);
+        self.emissor.mov_mem_reg(Reg::Rdx, 0, Reg::Rax); // ctx.fn = alvo
+        let rot_corpo = format!("_fib_corpo_iso_{}", self.contador_spawns);
+        self.contador_spawns += 1;
+        self.emitir_endereco_rotulo(Reg::Rax, &rot_corpo);
+        self.emissor.mov_mem_reg(Reg::Rdx, 8, Reg::Rax); // ctx.corpo = corpo
+        self.emissor.mov_reg_imm32(Reg::Rax, n_int as u32);
+        self.emissor.mov_mem_reg(Reg::Rdx, 16, Reg::Rax);
+        self.emissor.mov_reg_imm32(Reg::Rax, n_float as u32);
+        self.emissor.mov_mem_reg(Reg::Rdx, 24, Reg::Rax);
+        self.emissor.mov_mem_imm32(Reg::Rdx, 32, 0); // status = rodando
+        self.emissor.mov_mem_imm32(Reg::Rdx, 40, 0); // resultado
+        self.emissor.mov_mem_imm32(Reg::Rdx, 48, 0); // erro_msg
+
+        // Empacota os argumentos no ctx.
+        for i in 0..plano.len() {
+            let (off, eh_float, _) = plano[i];
+            if eh_float {
+                self.emissor.movsd_xmm_mem(0, Reg::Rbp, desloc_slot(slots[i]));
+                self.emissor.movq_mem_xmm(Reg::Rdx, off as i32, 0);
+            } else {
+                self.emissor.mov_reg_mem(Reg::Rax, Reg::Rbp, desloc_slot(slots[i]));
+                self.emissor.mov_mem_reg(Reg::Rdx, off as i32, Reg::Rax);
+            }
+        }
+        // Corpo do isolate: emitido após o código de topo (a execução linear
+        // nunca cai nele — entrada só via chamada indireta a partir do stub).
+        self.spawns_pendentes
+            .push((rot_corpo, plano, zerar_resultado));
+
+        // Limite suave de isolates vivos (mensagem clara em vez de exaustão).
+        self.emitir_heap_global(Reg::R11, Self::HEAP_VIVOS);
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::R11, 0);
+        self.emissor.cmp_reg_imm32(Reg::Rax, Self::MAX_ISOLATES as i32);
+        let rot_thread_err = self.emissor.rotulo_unico("spawn_thread_err");
+        let rot_fim_spawn = self.emissor.rotulo_unico("spawn_fim");
+        let rot_cheio = self.emissor.rotulo_unico("spawn_cheio");
+        self.emissor.jcc_alvo(Cond::Ge, &rot_cheio);
+
+        if self.formato == FormatoObjeto::Elf64 {
+            // Pilha de 1 MiB para o isolate (mmap anônimo).
+            self.emissor.xor_reg_reg(Reg::Rdi, Reg::Rdi);
+            self.emissor.mov_reg_imm32(Reg::Rsi, 0x100000);
+            self.emissor.mov_reg_imm32(Reg::Rdx, 3); // PROT_READ|PROT_WRITE
+            self.emissor.mov_reg_imm32(Reg::R10, 0x22); // PRIVATE|ANONYMOUS
+            self.emissor.mov_reg_imm64(Reg::R8, u64::MAX); // fd = -1
+            self.emissor.xor_reg_reg(Reg::R9, Reg::R9);
+            self.emissor.mov_reg_imm32(Reg::Rax, 9); // SYS_mmap
+            self.emissor.syscall();
+            // rax >= -4096 (sem sinal) → falha.
+            self.emissor.mov_reg_imm64(Reg::Rcx, u64::MAX - 4095);
+            self.emissor.cmp_reg_reg(Reg::Rax, Reg::Rcx);
+            self.emissor.jcc_alvo(Cond::Ae, &rot_thread_err);
+            // [top-16] = ctx: rsp inicial do filho aponta para o ctx (o stub
+            // de entrada o encontra em [rsp], depois em [rbp+8]).
+            self.emissor.add_reg_imm32(Reg::Rax, 0x100000 - 16);
+            self.emissor.mov_reg_mem(Reg::Rdx, Reg::Rbp, desloc_slot(slot_ctx));
+            self.emissor.mov_mem_reg(Reg::Rax, 0, Reg::Rdx);
+            // clone(flags, stack, ptid, tls, ctid) — 0x40F00 =
+            // VM|FS|FILES|SIGHAND|SYSVSEM (sem CLONE_THREAD: o filho é um
+            // grupo próprio, recolhível com wait4 no join).
+            self.emissor.mov_reg_imm32(Reg::Rdi, 0x40F00);
+            self.emissor.mov_reg_reg(Reg::Rsi, Reg::Rax); // pilha = top-16
+            self.emissor.xor_reg_reg(Reg::Rdx, Reg::Rdx); // ptid = NULL
+            self.emissor.xor_reg_reg(Reg::R10, Reg::R10); // tls = 0
+            self.emissor.mov_reg_mem(Reg::R8, Reg::Rbp, desloc_slot(slot_ctx));
+            self.emissor.add_reg_imm32(Reg::R8, 56); // ctid = ctx+56
+            self.emissor.mov_reg_imm32(Reg::Rax, 56); // SYS_clone
+            self.emissor.syscall();
+            // Filho (rax = 0): entra no stub de entrada na pilha nova (o
+            // registro de "estou num isolate" é feito pela cadeia de rbp —
+            // o stub empurra MAGIC antes de qualquer chamada).
+            self.emissor.test_reg_reg(Reg::Rax, Reg::Rax);
+            self.emissor.jcc_alvo(Cond::E, "_fib_isolate_entry");
+            // Pai: rax < 0 → falha.
+            self.emissor.jcc_alvo(Cond::S, &rot_thread_err);
+        } else {
+            // Mach-O: pthread_create(&tid, NULL, _fib_isolate_start, ctx).
+            self.garantir_externo("pthread_create");
+            self.emissor.mov_reg_mem(Reg::Rdi, Reg::Rbp, desloc_slot(slot_ctx));
+            self.emissor.add_reg_imm32(Reg::Rdi, 56); // &tid = ctx+56
+            self.emissor.xor_reg_reg(Reg::Rsi, Reg::Rsi); // attr = NULL
+            self.emitir_endereco_rotulo(Reg::Rdx, "_fib_isolate_start");
+            self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rbp, desloc_slot(slot_ctx)); // arg = ctx
+            self.emissor.call_alvo("__plt_pthread_create");
+            self.emissor.test_reg_reg(Reg::Rax, Reg::Rax);
+            self.emissor.jcc_alvo(Cond::Ne, &rot_thread_err);
+        }
+        // isolados_vivos++ (atômico — gate do recv em polling).
+        self.emitir_heap_global(Reg::R11, Self::HEAP_VIVOS);
+        self.emissor.lock_incq_mem64(Reg::R11, 0);
+        self.emissor.jmp_alvo(&rot_fim_spawn);
+
+        self.emissor.rotulo(&rot_thread_err);
+        self.emitir_string_ptr(Reg::Rdi, "fib: falha ao criar isolate\n");
+        self.precisa_abort = true;
+        self.emissor.call_alvo("_fib_abort");
+        self.emissor.rotulo(&rot_cheio);
+        self.emitir_string_ptr(Reg::Rdi, "fib: limite de 64 isolates vivos atingido\n");
+        self.precisa_abort = true;
+        self.emissor.call_alvo("_fib_abort");
+
+        self.emissor.rotulo(&rot_fim_spawn);
+        // O identificador do isolate é o próprio ctx (Inteiro).
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::Rbp, desloc_slot(slot_ctx));
+        self.slot_atual = marca;
+        Ok(Categoria::Inteiro)
+    }
+
+    /// Corpo do isolate (um por site de `spawn`): carrega os argumentos do
+    /// ctx para os registradores de ABI (offsets estáticos do plano), chama
+    /// a função alvo e grava resultado + status (ordem store-store do x86:
+    /// resultado antes de status — o join lê status e só então resultado).
+    fn emitir_corpo_iso(
+        &mut self,
+        pend: &(String, Vec<(i64, bool, usize)>, bool),
+    ) {
+        let (rotulo, plano, zerar) = pend;
+        self.rotulo_auxiliar(rotulo);
+        self.emissor.push(Reg::Rbp);
+        self.emissor.mov_reg_reg(Reg::Rbp, Reg::Rsp);
+        self.emissor.bytes(&[0x48, 0x83, 0xEC, 0x30]); // sub rsp, 48
+        self.emissor.mov_mem_reg(Reg::Rbp, -8, Reg::Rdi); // ctx
+        for (off, eh_float, idx) in plano {
+            self.emissor.mov_reg_mem(Reg::Rax, Reg::Rbp, -8); // ctx
+            if *eh_float {
+                self.emissor.movsd_xmm_mem(*idx as u8, Reg::Rax, *off as i32);
+            } else {
+                self.emissor.mov_reg_mem(Reg::Rdx, Reg::Rax, *off as i32);
+                self.emissor.mov_reg_reg(REGS_ARG_GPR[*idx], Reg::Rdx);
+            }
+        }
+        // Chama o alvo: rax = [ctx+0].
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::Rbp, -8);
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::Rax, 0);
+        self.emissor.call_reg(Reg::Rax);
+        // resultado = rax (0 quando o alvo retorna Unit); status = 1
+        // (concluído). Ordens store-store do x86: resultado antes de status
+        // — o join lê status e só então resultado.
+        if *zerar {
+            self.emissor.xor_reg_reg(Reg::Rax, Reg::Rax);
+        }
+        self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rbp, -8);
+        self.emissor.mov_mem_reg(Reg::Rcx, 40, Reg::Rax);
+        self.emissor.mov_mem_imm32(Reg::Rcx, 32, 1);
+        self.emissor.leave();
+        self.emissor.ret();
+    }
+
+    /// Stubs de entrada do isolate (v0.24.0). ELF: `_fib_isolate_entry` — o
+    /// filho do `clone` começa aqui (rsp = top-16, [rsp] = ctx). Mach-O:
+    /// `_fib_isolate_start` — rotina de início do `pthread_create` (rdi =
+    /// ctx); retorna à libSystem ao concluir (thread recolhível via
+    /// `pthread_join`). Ambos montam o frame mágico ([rbp] = MAGIC,
+    /// [rbp-8] = ctx) que `_fib_error` usa para direcionar erros ao ctx.
+    fn emitir_stubs_isolates(&mut self) {
+        if self.formato == FormatoObjeto::Macho64 {
+            self.rotulo_auxiliar("_fib_isolate_start");
+            self.emissor.push(Reg::Rbp); // callee-saved para a libSystem
+            self.emissor.mov_reg_imm64(Reg::Rax, MAGIC_ISO);
+            self.emissor.push(Reg::Rax); // [rbp] = MAGIC
+            self.emissor.mov_reg_reg(Reg::Rbp, Reg::Rsp);
+            self.emissor.bytes(&[0x48, 0x83, 0xEC, 0x20]); // sub rsp, 32
+            self.emissor.mov_mem_reg(Reg::Rbp, -8, Reg::Rdi); // [rbp-8] = ctx
+            self.emissor.call_mem(Reg::Rdi, 8); // corpo(ctx)
+            // Concluído: restaura o quadro e retorna (pthread_exit implícito
+            // da libSystem — a thread fica recolhível).
+            self.emissor.mov_reg_reg(Reg::Rsp, Reg::Rbp);
+            self.emissor.pop(Reg::Rax); // descarta MAGIC
+            self.emissor.pop(Reg::Rbp);
+            self.emissor.ret();
+        } else {
+            self.rotulo_auxiliar("_fib_isolate_entry");
+            // rsp = top-16; [rsp] = ctx (gravado pelo site do spawn).
+            self.emissor.mov_reg_imm64(Reg::Rax, MAGIC_ISO);
+            self.emissor.push(Reg::Rax); // [rbp] = MAGIC
+            self.emissor.mov_reg_reg(Reg::Rbp, Reg::Rsp); // [rbp+8] = ctx
+            self.emissor.bytes(&[0x48, 0x83, 0xEC, 0x28]); // sub rsp, 40
+            self.emissor.mov_reg_mem(Reg::Rdx, Reg::Rbp, 8); // ctx
+            self.emissor.mov_mem_reg(Reg::Rbp, -8, Reg::Rdx); // [rbp-8] = ctx
+            self.emissor.mov_reg_reg(Reg::Rdi, Reg::Rdx);
+            self.emissor.call_mem(Reg::Rdx, 8); // corpo(ctx)
+            // Concluído: encerra o filho (o join recolhe com wait4).
+            self.emissor.mov_reg_imm32(Reg::Rax, 60); // SYS_exit
+            self.emissor.mov_reg_imm32(Reg::Rdi, 60);
+            self.emissor.syscall();
+            self.emissor.bytes(&[0x0F, 0x0B]); // ud2 (exit não retorna)
+        }
+    }
+
+    /// Limpeza após a conclusão do isolate (no join): decrementa a contagem
+    /// de isolates vivos (atômico) e recolhe a thread (`wait4` no ELF;
+    /// `pthread_join` no Mach-O). Clobbera registradores caller-saved; não
+    /// toca rbp. `slot_h` guarda o ctx (handle), `slot_st` o status de
+    /// saída do wait4.
+    fn emitir_join_limpar(&mut self, slot_h: usize, slot_st: usize) {
+        self.emitir_heap_global(Reg::R11, Self::HEAP_VIVOS);
+        self.emissor.lock_decq_mem64(Reg::R11, 0);
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::Rbp, desloc_slot(slot_h)); // ctx
+        self.emissor.mov_reg_mem(Reg::Rdi, Reg::Rax, 56); // tid/pid
+        if self.formato == FormatoObjeto::Macho64 {
+            self.emissor.xor_reg_reg(Reg::Rsi, Reg::Rsi);
+            self.emissor.call_alvo("__plt_pthread_join");
+        } else {
+            self.emissor.lea(Reg::Rsi, Reg::Rbp, desloc_slot(slot_st)); // &status
+            self.emissor.xor_reg_reg(Reg::Rdx, Reg::Rdx); // options
+            self.emissor.xor_reg_reg(Reg::R10, Reg::R10); // rusage
+            self.emissor.mov_reg_imm32(Reg::Rax, 61); // SYS_wait4
+            self.emissor.syscall();
+        }
     }
 
     /// Ajusta o valor de retorno em `rax`/`xmm0` após uma chamada, conforme
@@ -2825,7 +3348,16 @@ impl NativeCodegen {
     /// Offsets dos globais do heap dentro do BSS: [top, end].
     const HEAP_TOP: usize = 0;
     const HEAP_END: usize = 8;
-    const HEAP_TAM: usize = 16;
+    // Paralelismo real (v0.24.0): contagem de isolates vivos, spinlock global
+    // de canais/registr e registro de pilhas de isolates (máx 64, 24 bytes
+    // cada: {lo, hi, ctx}) — a detecção de "estou num isolate" compara o rsp
+    // corrente com esses intervalos.
+    const HEAP_VIVOS: usize = 16;
+    const HEAP_LOCK: usize = 24;
+    const HEAP_ISO_COUNT: usize = 32;
+    const HEAP_ISO_REGS: usize = 40;
+    const MAX_ISOLATES: usize = 64;
+    const HEAP_TAM: usize = 40 + Self::MAX_ISOLATES * 24;
     /// Tamanho da região mmap do heap (64 MiB).
     const HEAP_SIZE: u64 = 64 * 1024 * 1024;
 
@@ -2842,6 +3374,36 @@ impl NativeCodegen {
             self.bss_heap_base = Some(self.reservar_bss(Self::HEAP_TAM));
             self.usou_heap = true;
         }
+    }
+
+    // --------- Spinlock global de canais/isolates (v0.24.0) ---------
+
+    /// Adquire o spinlock global (seção crítica curta: operações de buffer
+    /// de canal e registro de isolates). Clobbera rax/r10/r11 — chamadores
+    /// guardam valores vivos antes. Nunca é segurado através de suspensão de
+    /// corrotina nem de `nanosleep` (o recv em polling solta entre tentativas).
+    fn emitir_lock_canais(&mut self) {
+        self.emitir_heap_global(Reg::R11, Self::HEAP_LOCK); // r11 = &lock
+        let rot_try = self.emissor.rotulo_unico("lock_try");
+        let rot_pause = self.emissor.rotulo_unico("lock_pause");
+        let rot_ok = self.emissor.rotulo_unico("lock_ok");
+        self.emissor.rotulo(&rot_try);
+        self.emissor.mov_reg_imm32(Reg::Rax, 1); // rax = novo valor
+        self.emissor.lock_xchg_mem64(Reg::R11, 0); // rax = valor antigo
+        self.emissor.test_reg_reg(Reg::Rax, Reg::Rax);
+        self.emissor.jcc_alvo(Cond::Ne, &rot_pause); // antigo != 0: ocupado
+        self.emissor.jmp_alvo(&rot_ok);
+        self.emissor.rotulo(&rot_pause);
+        self.emissor.pause();
+        self.emissor.jmp_alvo(&rot_try);
+        self.emissor.rotulo(&rot_ok);
+    }
+
+    /// Solta o spinlock global (store release — TSO do x86-64). Só clobbera
+    /// r11: o valor de retorno do receptor vive em rax no ponto do unlock.
+    fn emitir_unlock_canais(&mut self) {
+        self.emitir_heap_global(Reg::R11, Self::HEAP_LOCK);
+        self.emissor.mov_mem_imm32(Reg::R11, 0, 0); // [lock] = 0
     }
 
     /// Carrega em `reg` o endereço de um global do heap (BSS).
@@ -3185,10 +3747,16 @@ impl NativeCodegen {
             self.emitir_rotina_coro_trampolim();
             self.emitir_rotina_aguardar_todas();
         }
+        if self.usou_canais || self.usou_spawn {
+            self.emitir_rotina_is_current_isolate();
+        }
         if self.usou_canais {
             self.emitir_rotina_canal_novo();
             self.emitir_rotina_canal_enviar();
             self.emitir_rotina_canal_receber();
+        }
+        if self.usou_spawn {
+            self.emitir_stubs_isolates();
         }
         if self.usou_heap && self.formato == FormatoObjeto::Elf64 {
             self.emitir_rotina_heap_init();
@@ -3244,10 +3812,16 @@ impl NativeCodegen {
             self.emitir_rotina_coro_trampolim();
             self.emitir_rotina_aguardar_todas();
         }
+        if self.usou_canais || self.usou_spawn {
+            self.emitir_rotina_is_current_isolate();
+        }
         if self.usou_canais {
             self.emitir_rotina_canal_novo();
             self.emitir_rotina_canal_enviar();
             self.emitir_rotina_canal_receber();
+        }
+        if self.usou_spawn {
+            self.emitir_stubs_isolates();
         }
         if self.usou_heap {
             self.emitir_rotina_fib_alloc();
@@ -3705,6 +4279,8 @@ impl NativeCodegen {
         let rot_next = self.emissor.rotulo_unico("err_next");
         let rot_propagar = self.emissor.rotulo_unico("err_propagar");
         let rot_abort = self.emissor.rotulo_unico("err_abort");
+        // v0.24.0: caminho de erro de isolate (só emitido com spawn).
+        let rot_iso_err = self.emissor.rotulo_unico("err_iso");
 
         self.emissor.rotulo(&rot_procurar);
         // r8 = VA do registro; r9 = offset em bytes; r10 = tamanho total.
@@ -3742,6 +4318,14 @@ impl NativeCodegen {
         // rax = [rbp] = rbp do chamador; 0 encerra a cadeia (main/`_start`/
         // fronteira de corrotina) → erro não capturado.
         self.emissor.mov_reg_mem(Reg::Rax, Reg::Rbp, 0);
+        // v0.24.0: MAGIC do quadro de entrada de isolate → o erro pertence a
+        // um isolate: registra no contexto (status 2 + "isolate: <msg>") e
+        // encerra a thread; o join recupera no site do join.
+        if self.usou_spawn {
+            self.emissor.mov_reg_imm64(Reg::Rcx, MAGIC_ISO);
+            self.emissor.cmp_reg_reg(Reg::Rax, Reg::Rcx);
+            self.emissor.jcc_alvo(Cond::E, &rot_iso_err);
+        }
         self.emissor.test_reg_reg(Reg::Rax, Reg::Rax);
         self.emissor.jcc_alvo(Cond::E, &rot_abort);
         // rcx = [rbp+8] = endereço de retorno no chamador (ponto de captura).
@@ -3754,6 +4338,60 @@ impl NativeCodegen {
         self.emissor.rotulo(&rot_abort);
         // rdi ainda é a mensagem: cauda em _fib_abort.
         self.emissor.jmp_alvo("_fib_abort");
+
+        // Erro dentro de isolate (v0.24.0): rdi = msg; rbp = quadro de
+        // entrada; ctx = [rbp-8]. Formata "isolate: <msg>" no heap, grava no
+        // contexto (status 2) e encerra a thread (pthread_exit no Mach-O;
+        // exit no ELF). O join lê o contexto no site do join.
+        if self.usou_spawn {
+            self.emissor.rotulo(&rot_iso_err);
+            self.emissor.bytes(&[0x48, 0x83, 0xEC, 0x20]); // sub rsp, 32
+            // Slots: [rsp] = msg, [rsp+8] = ctx, [rsp+16] = len.
+            self.emissor.mov_mem_reg(Reg::Rsp, 0, Reg::Rdi);
+            self.emissor.mov_reg_mem(Reg::Rdx, Reg::Rbp, -8); // ctx
+            self.emissor.mov_mem_reg(Reg::Rsp, 8, Reg::Rdx);
+            // strlen(msg) → r8.
+            self.emissor.xor_reg_reg(Reg::R8, Reg::R8);
+            let rot_iso_len = self.emissor.rotulo_unico("err_iso_len");
+            let rot_iso_len_fim = self.emissor.rotulo_unico("err_iso_len_fim");
+            self.emissor.rotulo(&rot_iso_len);
+            self.emissor.cmp_mem8_sib_imm8(Reg::Rdi, Reg::R8, 0);
+            self.emissor.jcc_alvo(Cond::E, &rot_iso_len_fim);
+            self.emissor.inc_reg(Reg::R8);
+            self.emissor.jmp_alvo(&rot_iso_len);
+            self.emissor.rotulo(&rot_iso_len_fim);
+            self.emissor.mov_mem_reg(Reg::Rsp, 16, Reg::R8);
+            // buf = _fib_alloc(len + 40) ("isolate:" + " " + msg + NUL).
+            self.emissor.mov_reg_reg(Reg::Rdi, Reg::R8);
+            self.emissor.add_reg_imm32(Reg::Rdi, 40);
+            self.emissor.call_alvo("_fib_alloc"); // rax = buf
+            // "isolate:" → [buf]; " " → [buf+8] (qword: espaço + 7 zeros).
+            self.emissor.mov_reg_imm64(Reg::Rdx, 0x3A65_7461_6C6F_7369);
+            self.emissor.mov_mem_reg(Reg::Rax, 0, Reg::Rdx);
+            self.emissor.mov_mem_imm32(Reg::Rax, 8, 0x20);
+            // Copia a msg: rep movsb (rdi = buf+9, rsi = msg, rcx = len).
+            self.emissor.lea(Reg::Rdi, Reg::Rax, 9);
+            self.emissor.mov_reg_mem(Reg::Rsi, Reg::Rsp, 0);
+            self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rsp, 16);
+            self.emissor.bytes(&[0xF3, 0xA4]); // rep movsb
+            // Termina com NUL (rdi avançou até buf+9+len pelo rep movsb).
+            self.emissor.mov_mem_imm32(Reg::Rdi, 0, 0);
+            // ctx->erro_msg = buf; ctx->status = 2.
+            self.emissor.mov_reg_mem(Reg::Rdx, Reg::Rsp, 8); // ctx
+            self.emissor.mov_mem_reg(Reg::Rdx, 48, Reg::Rax);
+            self.emissor.mov_mem_imm32(Reg::Rdx, 32, 2);
+            // Encerra a thread do isolate (não retorna).
+            if self.formato == FormatoObjeto::Macho64 {
+                self.garantir_externo("pthread_exit");
+                self.emissor.xor_reg_reg(Reg::Rdi, Reg::Rdi);
+                self.emissor.call_alvo("__plt_pthread_exit");
+            } else {
+                self.emissor.mov_reg_imm32(Reg::Rax, 60); // SYS_exit
+                self.emissor.mov_reg_imm32(Reg::Rdi, 60);
+                self.emissor.syscall();
+                self.emissor.bytes(&[0x0F, 0x0B]); // ud2 (exit não retorna)
+            }
+        }
     }
 
     /// Emite o registro global de blocos `try` (`__registro_tries`) no fim do
@@ -4157,6 +4795,43 @@ impl NativeCodegen {
 
     /// `_fib_canal_novo() -> rax = canal`: aloca {buf, len, cap, esperando,
     /// entregue} (40 bytes) zerado.
+    /// `_fib_is_current_isolate() -> rax`: 1 se o rsp corrente está dentro
+    /// de uma pilha de isolate registrada (registry no BSS do heap), 0 se não.
+    /// Isolates NUNCA suspendem corrotinas (o escalonador usa BSS
+    /// compartilhado — limitação v0.24.0): dentro de isolate, recv em canal
+    /// vazio faz polling (nanosleep), não suspensão.
+    /// `_fib_is_current_isolate() -> rax`: 1 se o quadro corrente pertence a
+    /// um isolate, 0 caso contrário (v0.24.0). Percorre a cadeia de `rbp`
+    /// procurando o MAGIC do quadro de entrada do isolate — funciona nos
+    /// dois formatos (no Mach-O a pilha é alocada pela libSystem e o
+    /// intervalo seria desconhecido). A cadeia encerra em `rbp == 0`
+    /// (main/`_start`/fronteira de corrotina via `xor rbp` do trampolim) →
+    /// não é isolate. Corrotinas DENTRO de isolates não são suportadas
+    /// (limitação documentada): o `xor rbp` do trampolim encerraria a
+    /// cadeia antes do MAGIC.
+    fn emitir_rotina_is_current_isolate(&mut self) {
+        self.rotulo_auxiliar("_fib_is_current_isolate");
+        self.emissor.mov_reg_reg(Reg::Rdx, Reg::Rbp); // rdx = quadro corrente
+        let rot_iso_anda = self.emissor.rotulo_unico("iso_anda");
+        let rot_iso_sim = self.emissor.rotulo_unico("iso_sim");
+        let rot_iso_nao = self.emissor.rotulo_unico("iso_nao");
+        self.emissor.rotulo(&rot_iso_anda);
+        self.emissor.test_reg_reg(Reg::Rdx, Reg::Rdx);
+        self.emissor.jcc_alvo(Cond::E, &rot_iso_nao); // fim da cadeia
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::Rdx, 0); // [quadro] = rbp salvo
+        self.emissor.mov_reg_imm64(Reg::Rcx, MAGIC_ISO);
+        self.emissor.cmp_reg_reg(Reg::Rax, Reg::Rcx);
+        self.emissor.jcc_alvo(Cond::E, &rot_iso_sim);
+        self.emissor.mov_reg_reg(Reg::Rdx, Reg::Rax); // sobe na cadeia
+        self.emissor.jmp_alvo(&rot_iso_anda);
+        self.emissor.rotulo(&rot_iso_sim);
+        self.emissor.mov_reg_imm32(Reg::Rax, 1);
+        self.emissor.ret();
+        self.emissor.rotulo(&rot_iso_nao);
+        self.emissor.xor_reg_reg(Reg::Rax, Reg::Rax);
+        self.emissor.ret();
+    }
+
     fn emitir_rotina_canal_novo(&mut self) {
         self.rotulo_auxiliar("_fib_canal_novo");
         self.emissor.push(Reg::Rbp);
@@ -4175,26 +4850,45 @@ impl NativeCodegen {
         self.rotulo_auxiliar("_fib_canal_enviar");
         self.emissor.push(Reg::Rbp);
         self.emissor.mov_reg_reg(Reg::Rbp, Reg::Rsp);
-        self.emissor.bytes(&[0x48, 0x83, 0xEC, 0x20]); // sub rsp, 32
-        // Slots: -8 canal, -16 valor, -24 novo buffer, -32 nova capacidade.
+        self.emissor.bytes(&[0x48, 0x83, 0xEC, 0x30]); // sub rsp, 48
+        // Slots: -8 canal, -16 valor, -24 é_isolante, -32 novo buffer,
+        // -40 nova capacidade.
         self.emissor.mov_mem_reg(Reg::Rbp, -8, Reg::Rdi); // canal
         self.emissor.mov_mem_reg(Reg::Rbp, -16, Reg::Rsi); // valor
 
-        // Receptor suspenso? → entrega direta e acorda.
-        self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rdi, 24);
+        // v0.24.0: dentro de isolate NÃO há rendezvous — acordar corrotina
+        // toca as filas BSS do escalonador (compartilhadas com o main); a
+        // mensagem vai só ao buffer, onde quem a consumir (isolate em
+        // polling ou main) a encontra. O heap já está inicializado antes de
+        // qualquer alocação sob lock (canal_novo/spawn alocam sem lock).
+        self.emissor.call_alvo("_fib_is_current_isolate");
+        self.emissor.mov_mem_reg(Reg::Rbp, -24, Reg::Rax);
+
+        self.emitir_lock_canais();
+
+        // Receptor suspenso (só para emissor main)? → entrega direta e acorda.
+        self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rbp, -24); // é_isolante
         self.emissor.test_reg_reg(Reg::Rcx, Reg::Rcx);
         let rot_buf = self.emissor.rotulo_unico("can_buf");
-        let rot_fim = self.emissor.rotulo_unico("can_fim");
+        let rot_ret = self.emissor.rotulo_unico("can_ret");
+        self.emissor.jcc_alvo(Cond::Ne, &rot_buf); // isolate → só buffer
+        self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rdi, 24); // esperando
+        self.emissor.test_reg_reg(Reg::Rcx, Reg::Rcx);
         self.emissor.jcc_alvo(Cond::E, &rot_buf);
+        // Rendezvous (main → corrotina local): entregue = valor; esperando =
+        // 0; solta o lock antes de acordar (enfileirar toca filas do
+        // escalonador — fora do lock).
         self.emissor.mov_mem_reg(Reg::Rdi, 32, Reg::Rsi); // entregue = valor
-        self.emissor.mov_reg_reg(Reg::Rdi, Reg::Rcx);
-        self.emissor.call_alvo("_fib_enfileirar");
-        self.emissor.mov_reg_mem(Reg::Rdi, Reg::Rbp, -8);
+        self.emissor.mov_reg_reg(Reg::Rdx, Reg::Rcx); // coro receptora
+        self.emissor.mov_reg_mem(Reg::Rdi, Reg::Rbp, -8); // canal
         self.emissor.mov_reg_imm64(Reg::Rcx, 0);
         self.emissor.mov_mem_reg(Reg::Rdi, 24, Reg::Rcx); // esperando = 0
-        self.emissor.jmp_alvo(&rot_fim);
+        self.emitir_unlock_canais();
+        self.emissor.mov_reg_reg(Reg::Rdi, Reg::Rdx);
+        self.emissor.call_alvo("_fib_enfileirar");
+        self.emissor.jmp_alvo(&rot_ret);
 
-        // Bufferiza, crescendo o buffer se necessário.
+        // Bufferiza, crescendo o buffer se necessário (sob lock).
         self.emissor.rotulo(&rot_buf);
         self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rbp, -8); // canal
         self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rcx, 8); // len
@@ -4214,16 +4908,16 @@ impl NativeCodegen {
         self.emissor.rotulo(&rot_cap2);
         self.emissor.add_reg_reg(Reg::R8, Reg::R8); // cap * 2
         self.emissor.rotulo(&rot_espaco);
-        self.emissor.mov_mem_reg(Reg::Rbp, -32, Reg::R8); // nova capacidade
+        self.emissor.mov_mem_reg(Reg::Rbp, -40, Reg::R8); // nova capacidade
         self.emissor.mov_reg_reg(Reg::Rdi, Reg::R8);
         self.emissor.shl_reg_imm8(Reg::Rdi, 3);
         self.emissor.and_reg_imm32(Reg::Rsp, -16i32);
-        self.emissor.call_alvo("_fib_alloc"); // rax = novo buffer
-        self.emissor.mov_mem_reg(Reg::Rbp, -24, Reg::Rax);
+        self.emissor.call_alvo("_fib_alloc"); // rax = novo buffer (CAS atômico)
+        self.emissor.mov_mem_reg(Reg::Rbp, -32, Reg::Rax);
         // copia `len` elementos do buffer antigo para o novo
         self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rbp, -8); // canal
         self.emissor.mov_reg_mem(Reg::Rsi, Reg::Rcx, 0); // src = buf antigo
-        self.emissor.mov_reg_mem(Reg::Rdi, Reg::Rbp, -24); // dest = novo
+        self.emissor.mov_reg_mem(Reg::Rdi, Reg::Rbp, -32); // dest = novo
         self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rcx, 8); // len
         let rot_cp = self.emissor.rotulo_unico("can_cp");
         let rot_cp_fim = self.emissor.rotulo_unico("can_cp_fim");
@@ -4239,9 +4933,9 @@ impl NativeCodegen {
         self.emissor.rotulo(&rot_cp_fim);
         // canal->buf = novo; canal->cap = nova capacidade; buf[len] = valor; len++
         self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rbp, -8); // canal
-        self.emissor.mov_reg_mem(Reg::Rdx, Reg::Rbp, -24); // novo buffer
+        self.emissor.mov_reg_mem(Reg::Rdx, Reg::Rbp, -32); // novo buffer
         self.emissor.mov_mem_reg(Reg::Rcx, 0, Reg::Rdx);
-        self.emissor.mov_reg_mem(Reg::Rdx, Reg::Rbp, -32); // nova cap
+        self.emissor.mov_reg_mem(Reg::Rdx, Reg::Rbp, -40); // nova cap
         self.emissor.mov_mem_reg(Reg::Rcx, 16, Reg::Rdx);
         self.emissor.mov_reg_mem(Reg::Rdx, Reg::Rcx, 0); // buf
         self.emissor.mov_reg_mem(Reg::R8, Reg::Rcx, 8); // len
@@ -4252,7 +4946,8 @@ impl NativeCodegen {
         self.emissor.mov_mem_reg(Reg::Rdx, 0, Reg::Rsi); // buf[len] = valor
         self.emissor.inc_reg(Reg::R8);
         self.emissor.mov_mem_reg(Reg::Rcx, 8, Reg::R8); // len++
-        self.emissor.rotulo(&rot_fim);
+        self.emitir_unlock_canais();
+        self.emissor.rotulo(&rot_ret);
         self.emissor.leave();
         self.emissor.ret();
     }
@@ -4263,17 +4958,25 @@ impl NativeCodegen {
         self.rotulo_auxiliar("_fib_canal_receber");
         self.emissor.push(Reg::Rbp);
         self.emissor.mov_reg_reg(Reg::Rbp, Reg::Rsp);
-        self.emissor.bytes(&[0x48, 0x83, 0xEC, 0x10]); // sub rsp, 16
+        self.emissor.bytes(&[0x48, 0x83, 0xEC, 0x40]); // sub rsp, 64
+        // Slots: -8 canal, -16 é_isolante, -24 tv_sec, -32 tv_nsec.
         self.emissor.mov_mem_reg(Reg::Rbp, -8, Reg::Rdi); // canal
+        self.emissor.call_alvo("_fib_is_current_isolate");
+        self.emissor.mov_mem_reg(Reg::Rbp, -16, Reg::Rax);
 
-        self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rdi, 8); // len
-        self.emissor.test_reg_reg(Reg::Rcx, Reg::Rcx);
+        let rot_topo = self.emissor.rotulo_unico("can_rec_topo");
+        let rot_vazio = self.emissor.rotulo_unico("can_rec_vazio");
+        let rot_poll = self.emissor.rotulo_unico("can_rec_poll");
         let rot_susp = self.emissor.rotulo_unico("can_rec_susp");
-        let rot_cp = self.emissor.rotulo_unico("can_rec_cp");
-        let rot_cp_fim = self.emissor.rotulo_unico("can_rec_cp_fim");
         let rot_fim = self.emissor.rotulo_unico("can_rec_fim");
-        self.emissor.jcc_alvo(Cond::E, &rot_susp);
-        // Buffer não vazio: v = buf[0]; desloca os demais; len--.
+
+        self.emissor.rotulo(&rot_topo);
+        self.emitir_lock_canais();
+        self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rbp, -8); // canal
+        self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rcx, 8); // len
+        self.emissor.test_reg_reg(Reg::Rcx, Reg::Rcx);
+        self.emissor.jcc_alvo(Cond::E, &rot_vazio);
+        // Buffer não vazio: v = buf[0]; desloca os demais; len--. (sob lock)
         self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rdi, 0); // buf
         self.emissor.mov_reg_mem(Reg::Rax, Reg::Rcx, 0); // v = buf[0]
         self.emissor.mov_reg_mem(Reg::R8, Reg::Rdi, 8); // len
@@ -4281,6 +4984,8 @@ impl NativeCodegen {
         self.emissor.mov_reg_reg(Reg::Rsi, Reg::Rcx);
         self.emissor.add_reg_imm32(Reg::Rsi, 8); // src = buf + 1
         self.emissor.mov_reg_reg(Reg::Rdi, Reg::Rcx); // dest = buf
+        let rot_cp = self.emissor.rotulo_unico("can_rec_cp");
+        let rot_cp_fim = self.emissor.rotulo_unico("can_rec_cp_fim");
         self.emissor.rotulo(&rot_cp);
         self.emissor.test_reg_reg(Reg::R8, Reg::R8);
         self.emissor.jcc_alvo(Cond::E, &rot_cp_fim);
@@ -4295,9 +5000,53 @@ impl NativeCodegen {
         self.emissor.mov_reg_mem(Reg::Rdx, Reg::Rcx, 8); // len
         self.emissor.dec_reg(Reg::Rdx);
         self.emissor.mov_mem_reg(Reg::Rcx, 8, Reg::Rdx); // len--
+        self.emitir_unlock_canais();
         self.emissor.jmp_alvo(&rot_fim);
-        // Suspenso: canal->esperando = coro_atual; troca para o agendador.
+
+        // Vazio: solta o lock e decide a espera.
+        self.emissor.rotulo(&rot_vazio);
+        self.emitir_unlock_canais();
+        // Isolante: polling (nunca suspende corrotina — o escalonador BSS é
+        // do main; limitação v0.24.0 documentada).
+        self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rbp, -16);
+        self.emissor.test_reg_reg(Reg::Rcx, Reg::Rcx);
+        self.emissor.jcc_alvo(Cond::Ne, &rot_poll);
+        // Main com corrotina local rodável: suspende (rendezvous CSP local —
+        // comportamento existente).
+        self.emitir_global(Reg::Rcx, Self::G_FILA_TAM);
+        self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rcx, 0);
+        self.emissor.test_reg_reg(Reg::Rcx, Reg::Rcx);
+        self.emissor.jcc_alvo(Cond::Ne, &rot_susp);
+        // Sem corrotina rodável: com isolates vivos → polling (a mensagem
+        // pode vir de outro isolate); senão → suspende (legado).
+        self.emitir_heap_global(Reg::Rcx, Self::HEAP_VIVOS);
+        self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rcx, 0);
+        self.emissor.test_reg_reg(Reg::Rcx, Reg::Rcx);
+        self.emissor.jcc_alvo(Cond::Ne, &rot_poll);
+        self.emissor.jmp_alvo(&rot_susp);
+
+        // Polling: nanosleep(100µs) + recheck sob lock (sem lock durante o
+        // sono — outra thread precisa poder entregar).
+        self.emissor.rotulo(&rot_poll);
+        self.emissor.mov_reg_imm32(Reg::Rax, 0);
+        self.emissor.mov_mem_reg(Reg::Rbp, -24, Reg::Rax); // tv_sec = 0
+        self.emissor.mov_reg_imm32(Reg::Rax, 100000);
+        self.emissor.mov_mem_reg(Reg::Rbp, -32, Reg::Rax); // tv_nsec = 100µs
+        self.emissor.lea(Reg::Rdi, Reg::Rbp, -24);
+        self.emissor.xor_reg_reg(Reg::Rsi, Reg::Rsi);
+        if self.formato == FormatoObjeto::Macho64 {
+            self.garantir_externo("nanosleep");
+            self.emissor.call_alvo("__plt_nanosleep");
+        } else {
+            self.emissor.mov_reg_imm32(Reg::Rax, 35); // SYS_nanosleep
+            self.emissor.syscall();
+        }
+        self.emissor.jmp_alvo(&rot_topo);
+
+        // Suspenso (main, corrotina): canal->esperando = coro_atual; troca
+        // para o agendador. Retomado: o valor entregue está em canal->entregue.
         self.emissor.rotulo(&rot_susp);
+        self.emissor.mov_reg_mem(Reg::Rdi, Reg::Rbp, -8); // canal (recarrega)
         self.emitir_global(Reg::Rcx, Self::G_CORO_ATUAL);
         self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rcx, 0);
         self.emissor.mov_mem_reg(Reg::Rdi, 24, Reg::Rcx);
@@ -4355,36 +5104,56 @@ impl NativeCodegen {
             return;
         }
         self.rotulo_auxiliar("_fib_alloc");
-        // rax = align16(rdi)
-        self.emissor.lea(Reg::Rax, Reg::Rdi, 15);
-        self.emissor.and_reg_imm32(Reg::Rax, -16i32);
-        // inicializa o heap na primeira alocação. `_fib_heap_init` destrói
-        // rax (retorno do mmap), então preservamos o tamanho na pilha
-        // (na entrada rsp ≡ 8 mod 16; após o push, ≡ 0 — alinhado para a
-        // chamada aninhada).
-        self.emitir_heap_global(Reg::Rcx, Self::HEAP_TOP);
-        self.emissor.mov_reg_mem(Reg::Rdx, Reg::Rcx, 0);
+        // v0.24.0: bump atômico (CAS) — isolates concorrentes alocam sem
+        // lock: `lock cmpxchg` em g_heap_top com retry. (macOS delega para
+        // o malloc do libSystem, que já é thread-safe.)
+        //
+        // Inicializa o heap na primeira alocação (sob o spinlock — evita
+        // mmap duplo; o rdi/tamanho é preservado na pilha pois
+        // _fib_heap_init o clobbera).
+        self.emitir_heap_global(Reg::R11, Self::HEAP_TOP);
+        self.emissor.mov_reg_mem(Reg::Rdx, Reg::R11, 0);
         self.emissor.test_reg_reg(Reg::Rdx, Reg::Rdx);
-        let rot_init = self.emissor.rotulo_unico("alloc_noinit");
-        self.emissor.jcc_alvo(Cond::Ne, &rot_init);
-        self.emissor.push(Reg::Rax);
+        let rot_noinit = self.emissor.rotulo_unico("alloc_noinit");
+        self.emissor.jcc_alvo(Cond::Ne, &rot_noinit);
+        self.emitir_lock_canais();
+        self.emissor.mov_reg_mem(Reg::Rdx, Reg::R11, 0); // recheck sob lock
+        self.emissor.test_reg_reg(Reg::Rdx, Reg::Rdx);
+        let rot_recheck = self.emissor.rotulo_unico("alloc_recheck");
+        self.emissor.jcc_alvo(Cond::Ne, &rot_recheck);
+        self.emissor.add_reg_imm32(Reg::Rsp, -16);
+        self.emissor.mov_mem_reg(Reg::Rsp, 0, Reg::Rdi);
         self.emissor.call_alvo("_fib_heap_init");
-        self.emissor.pop(Reg::Rax);
-        self.emissor.rotulo(&rot_init);
-        // novo_top = top + rax; se novo_top > end → OOM
-        self.emitir_heap_global(Reg::Rcx, Self::HEAP_TOP);
-        self.emissor.mov_reg_mem(Reg::R8, Reg::Rcx, 0); // r8 = top
-        self.emitir_heap_global(Reg::Rcx, Self::HEAP_END);
-        self.emissor.mov_reg_mem(Reg::R9, Reg::Rcx, 0); // r9 = end
-        self.emissor.mov_reg_reg(Reg::Rdx, Reg::R8);
-        self.emissor.add_reg_reg(Reg::Rdx, Reg::Rax); // rdx = novo top
-        self.emissor.cmp_reg_reg(Reg::Rdx, Reg::R9);
+        self.emissor.mov_reg_mem(Reg::Rdi, Reg::Rsp, 0);
+        self.emissor.add_reg_imm32(Reg::Rsp, 16);
+        self.emissor.rotulo(&rot_recheck);
+        self.emitir_unlock_canais();
+        self.emissor.rotulo(&rot_noinit);
+
+        // r11 = &top; r9 = end (carregados uma vez — estáveis após o init).
+        self.emitir_heap_global(Reg::R11, Self::HEAP_TOP);
+        self.emitir_heap_global(Reg::R10, Self::HEAP_END);
+        self.emissor.mov_reg_mem(Reg::R9, Reg::R10, 0);
+
+        let rot_cas = self.emissor.rotulo_unico("alloc_cas");
+        let rot_retry = self.emissor.rotulo_unico("alloc_retry");
         let rot_oom = self.emissor.rotulo_unico("alloc_oom");
-        self.emissor.jcc_alvo(Cond::A, &rot_oom); // novo_top > end
-        self.emitir_heap_global(Reg::Rcx, Self::HEAP_TOP);
-        self.emissor.mov_mem_reg(Reg::Rcx, 0, Reg::Rdx); // g_heap_top = novo_top
-        self.emissor.mov_reg_reg(Reg::Rax, Reg::R8); // retorna o top antigo
-        self.emissor.ret();
+        self.emissor.rotulo(&rot_cas);
+        // rax = esperado = top atual; r8 = novo top = align16(top + size).
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::R11, 0);
+        self.emissor.mov_reg_reg(Reg::R8, Reg::Rax);
+        self.emissor.add_reg_reg(Reg::R8, Reg::Rdi);
+        self.emissor.and_reg_imm32(Reg::R8, -16i32);
+        self.emissor.cmp_reg_reg(Reg::R8, Reg::R9);
+        self.emissor.jcc_alvo(Cond::A, &rot_oom); // novo top > end → OOM
+        // CAS: [top] == rax → [top] = r8 (ZF=1, sucesso); senão rax = [top]
+        // (ZF=0, outro isolate moveu o top → retry).
+        self.emissor.lock_cmpxchg_mem64(Reg::R11, 0, Reg::R8);
+        self.emissor.jcc_alvo(Cond::Ne, &rot_retry);
+        self.emissor.ret(); // rax = top antigo = região alocada
+        self.emissor.rotulo(&rot_retry);
+        self.emissor.pause();
+        self.emissor.jmp_alvo(&rot_cas);
         self.emissor.rotulo(&rot_oom);
         self.emitir_string_ptr(Reg::Rdi, "fib: heap esgotado\n");
         self.precisa_abort = true;

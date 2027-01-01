@@ -658,7 +658,7 @@ verificador, mas o valor em runtime é o que foi enviado).
 | `await fora de função async` | Usar `await` em `fn` normal | Declare `async fn` |
 | `canal bloqueado` | `recv` em canal vazio sem remetente | Garanta que alguém faça `send` antes |
 
-### Paralelismo real (isolates — v0.23.0)
+### Paralelismo real (isolates — v0.23.0 na VM, v0.24.0 no nativo)
 
 Corrotinas são cooperativas (uma roda por vez). Para paralelismo de verdade
 (múltiplos núcleos), a linguagem tem **isolates**: `spawn nome(args)` roda a
@@ -689,11 +689,22 @@ fn main(): Unit {
   capturável com `try/handle`.
 - **Argumentos portáveis**: escalares, texto, array/struct de portáveis e
   canais. Closures/células/futuros pertencem ao isolate de origem (erro
-  claro). `join` devolve tipo dinâmico (o verificador não conhece o tipo de
-  retorno do isolate).
+  claro). Na VM `join` devolve tipo dinâmico (o verificador não conhece o
+  tipo de retorno do isolate); no nativo o join é tipado estaticamente como
+  inteiro.
 - **Interleaving não é determinístico** — use `join`/rendezvous de canal
   para saída determinística.
-- **Limitações**: disponíveis na **VM** (`fib run`) — o backend nativo ainda
-  não tem threads (erro de compilação claro; fase futura: clone/pthread +
-  canais com sincronização). Isolates podem criar isolates (aninhado), mas
-  `spawn` referencia função nomeada (não closures).
+- **Nos dois backends** (v0.24.0): a VM roda o isolate em uma thread com
+  instância própria de VM; o nativo roda em uma thread do SO (`clone` no
+  Linux, `pthread_create` no macOS) com pilha de 1 MiB — canais
+  compartilhados nos dois (na VM via registro `Arc<Mutex>` + Condvar; no
+  nativo via buffer sob spinlock). Isolates podem criar isolates (aninhado),
+  mas `spawn` referencia função nomeada (não closures).
+- **Limitações do nativo** (erro de compilação claro quando violadas): o
+  retorno do alvo deve ser escalar inteiro ou Unit (`join` é tipado como
+  Inteiro — retorno flutuante/string não é recuperável); no máximo 6
+  argumentos inteiros/ponteiro + 8 flutuantes; alvo não pode ser
+  `async`/externa/variádica; Windows (PE) ainda não suportado. Corrotinas
+  dentro de isolate não são suportadas (o escalonador de corrotinas é do
+  processo principal). Pilhas de isolate não são devolvidas ao término e
+  `join` com handle inválido é comportamento indefinido.

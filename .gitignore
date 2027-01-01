@@ -14,6 +14,9 @@ build/
 dist/
 *.o
 
+# Binários nativos gerados pelos testes de conformidade (diretório de trabalho)
+fib_conformidade_native_*
+
 # Sistema
 .DS_Store
 Thumbs.db

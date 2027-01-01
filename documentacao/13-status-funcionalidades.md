@@ -171,7 +171,7 @@ fn main(): Unit {
 | Concatenação de float no nativo | **Gerada desde a v0.14.0** (`_float_para_string`: arredonda 10 casas + trim, como `formatar_float` da VM) |
 | `time::agora(): i64` | **Implementado desde a v0.18.0** — primeiro built-in com namespace (`time::agora` na tabela genérica; `modulos.rs` resolve `time::agora` → built-in, sem alterar imports de usuário). VM: `SystemTime`; nativo: `gettimeofday` (syscall 96 no Linux/ELF freestanding; libSystem via PLT no macOS). Conformidade via invariantes (valor absoluto difere entre execuções) |
 | `fs::ler_arquivo`/`fs::escrever_arquivo`/`fs::existe` | **Implementados na VM desde a v0.19.0** (Fase 2, `std::fs`): falha de I/O = erro de execução capturável com `try/handle`; `fs::existe` nunca falha. **Nativo**: erro de compilação claro apontando para a VM (`fib run`) — sem conformidade estrita para estes built-ins |
-| Paralelismo real (`spawn`/`join`) | **Implementado na VM desde a v0.23.0**: isolates (thread + instância própria de VM — modelo Erlang/Web Workers, sem compartilhamento de memória); registro de canais compartilhado (`Arc<Mutex>` + `Condvar` — recv entre isolates bloqueia a thread); `Valor: Send` (`Rc`→`Arc` em `Texto`/`Celula` com `Mutex`); erro dentro do isolate vira erro capturável no `join`; spawn aninhado funciona. `join` devolve tipo dinâmico. **Nativo**: erro de compilação claro (threads + canais com sincronização são fase futura) |
+| Paralelismo real (`spawn`/`join`) | **Implementado na VM desde a v0.23.0** e **no nativo desde a v0.24.0**: isolates = threads do SO (VM: thread + instância própria de VM; nativo: `clone` no ELF / `pthread_create` no Mach-O, pilha de 1 MiB) — modelo Erlang/Web Workers. Canais atravessam isolates nos dois (VM: `Arc<Mutex>` + `Condvar`; nativo: buffer compartilhado sob spinlock, `recv` em polling com `nanosleep`); erro dentro do isolate vira erro capturável no `join` ("isolate: \<msg\>"); spawn aninhado funciona; conformidade estrita: 5 testes (escalar, canal entre isolates, erro capturado, aninhado, múltiplos). Na VM `join` devolve tipo dinâmico; **no nativo o retorno do alvo deve ser escalar inteiro ou Unit** (join tipado estaticamente como Inteiro) e argumentos são escalares/texto/ponteiros (canais) — máx. 6 inteiros/ponteiro + 8 flutuantes; closures não portáveis (erro claro); corrotinas dentro de isolate não suportadas (escalonador BSS é do main) |
 | `time::dormir(ms)` (coroutine-aware) | **Aguardando definição de semântica** — dormir dentro de `async` deve suspender a corrotina (não bloquear a thread); requer deadlines no escalonador. A decidir antes de implementar |
 | `dormir(ms)`/sleep | **Implementado desde a v0.16.0** (VM: `thread::sleep`; nativo: `nanosleep` com `timespec` em slots do frame; pausa o programa inteiro — modelo cooperativo) |
 | Heap nativo sem libc | **Desde a v0.17.0**: Linux usa bump allocator sobre `mmap` (64 MiB, sem `free`/GC — laços que alocam muito podem esgotá-lo, abortando com "fib: heap esgotado"); macOS delega para `malloc`/`calloc` do libSystem |
@@ -235,14 +235,14 @@ Estado real, sem mito de "precisa de GC" e sem vazamento silencioso:
   atravessam as limpezas sem serem coletados por engano. Programa-peso de
   smoke: 5000 iterações com canal + corrotina em ~1.6 MB de RSS.
 
-## 📊 Resumo de testes (v0.23.0)
+## 📊 Resumo de testes (v0.24.0)
 
-**Total: 143 testes automatizados, todos passando** (`cargo test --release`)
+**Total: 151 testes automatizados, todos passando** (`cargo test --release`)
 
 | Arquivo | Testes | Cobertura |
 |---------|--------|-----------|
-| unitários (`src/*.rs`) | 16 | gc (3), formatter (2), package_manager (1), memória da VM (4), tabela de built-ins (6, v0.17.1: unicidade de nomes/ids, aridade, ids estáveis) |
-| `conformidade_integracao.rs` | 38 | 38 conformidade estrita VM/nativo — TODOS executam o binário e comparam stdout + código de saída |
+| unitários (`src/*.rs`) | 21 | gc (3), formatter (2), package_manager (1), memória da VM (8), paralelismo da VM (1 — `Valor: Send`), tabela de built-ins (6, v0.17.1: unicidade de nomes/ids, aridade, ids estáveis) |
+| `conformidade_integracao.rs` | 43 | 43 conformidade estrita VM/nativo — TODOS executam o binário e comparam stdout + código de saída (inclui spawn/join e canal entre isolates desde a v0.24.0) |
 | `ffi_integracao.rs` | 3 | dlopen/dlsym, rand() |
 | `floats_integracao.rs` | 6 | aritmética, promoção, formatação limpa |
 | `arrays_structs_integracao.rs` | 7 | arrays, structs, acesso a campos |
@@ -252,7 +252,7 @@ Estado real, sem mito de "precisa de GC" e sem vazamento silencioso:
 | `traits_integracao.rs` | 4 | traits + impl + `self` + dispatch em runtime (nova na v0.9.0) |
 | `testes_memoria` (vm) | 4 | pressão de memória do GC: arrays/structs em laço longo (v0.9.1) |
 | `modulos_integracao.rs` | 9 | imports, alias, visibilidade, ciclos, constantes, cache incremental, conformidade VM/nativo (v0.10.0) |
-| `paralelismo_integracao.rs` | 10 | spawn/join na VM: escalar, texto, canal entre isolates, erro capturável, múltiplos isolates, aninhado, argumento não portável, join inválido, cache incremental, erro claro do nativo (v0.23.0) |
+| `paralelismo_integracao.rs` | 13 | spawn/join na VM: escalar, texto, canal entre isolates, erro capturável, múltiplos isolates, aninhado, argumento não portável, join inválido, cache incremental (v0.23.0) + nativo: spawn/join executa, canal entre isolates, retorno flutuante e closure dão erro claro (v0.24.0) |
 | `closures_integracao.rs` | 14 | lambdas na VM: contador compartilhado, fábrica (sobrevive ao frame), ordem superior, captura de parâmetro, aninhamento/re-exporto, sombra, laço, erro capturado, erro claro do nativo, cache incremental (v0.21.0) |
 | `fs_integracao.rs` | 7 | `fs::ler_arquivo`/`escrever_arquivo`/`existe` na VM: round-trip, sobrescrita, existe, erros capturáveis e erro claro do nativo (v0.19.0) |
 
@@ -288,9 +288,26 @@ Estado real, sem mito de "precisa de GC" e sem vazamento silencioso:
 - **Desde a v0.14.0** o nativo gera dispatch de traits/`impl`
   (`obj.metodo(args)` — métodos viram funções `"Tipo.metodo"`, despacho
   estático), campos float em structs e concatenação de float
-- **Desde a v0.23.0** o nativo dá **erro de compilação claro** para `spawn`
-  (paralelismo real — VM-only): isolates exigem threads (clone/pthread) e
-  canais com sincronização (futex/Condvar equivalentes) — fase futura
+- **Desde a v0.24.0** o nativo tem **paralelismo real**: `spawn nome(args)`
+  cria um isolate (thread do SO — `clone` com pilha de 1 MiB mmap no ELF;
+  `pthread_create` no Mach-O); o handle é o ponteiro do contexto do isolate
+  (Inteiro — nunca impresso em testes). `join(h)` faz polling do status
+  (`nanosleep` de 100µs), recolhe a thread (`wait4`/`pthread_join`) e
+  devolve o resultado; erro dentro do isolate é gravado no contexto pelo
+  `_fib_error` (quadro de entrada com valor mágico `MAGIC_ISO` na cadeia de
+  `rbp`) e relançado no join como erro capturável ("isolate: \<msg\>").
+  Canais entre isolates: buffer compartilhado sob **spinlock global**
+  (`lock xchg`), heap com bump **atômico** (`lock cmpxchg` — isolates
+  alocam sem lock), `recv` em polling quando há isolates vivos. Detecção de
+  "estou num isolate" pela cadeia de `rbp` (valor mágico no quadro de
+  entrada). Limitações: retorno do alvo deve ser escalar inteiro ou Unit
+  (join tipado estaticamente como Inteiro; flutuante/string dão erro
+  claro); args máx. 6 inteiros/ponteiro + 8 flutuantes; closures não
+  portáveis; corrotinas dentro de isolate não suportadas (o escalonador BSS
+  é do main — limitação documentada); pilhas de isolate não são devolvidas
+  ao término (leak documentado); join com handle inválido é UB (sem guarda);
+  runtime Linux não verificado em sandbox (clone/mmap validados por
+  desmontagem)
 - **Desde a v0.22.0** closures também no **nativo**: objeto `{código, env}`
   no heap, células de captura compartilhadas, chamada indireta (`call *rax`
   com env em r10), corpo diferido (rótulo `<fechamento_N>`), promoção de
