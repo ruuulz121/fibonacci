@@ -888,6 +888,88 @@ impl VM {
                             Err(_) => 0, // relógio antes do epoch (impraticável)
                         };
                         self.pilha.push(Valor::Inteiro(ms));
+                    } else if id == builtins::ID_FS_LER_ARQUIVO as usize {
+                        // Built-in fs::ler_arquivo(caminho): lê o arquivo
+                        // como string UTF-8. Falha (arquivo inexistente,
+                        // UTF-8 inválido, permissão) vira erro de execução
+                        // — capturável com try/handle.
+                        if args.len() != 1 {
+                            return Err(ErroExecucao::novo(
+                                "fs::ler_arquivo espera 1 argumento",
+                            ));
+                        }
+                        let caminho = match &args[0] {
+                            Valor::Texto(s) => s.to_string(),
+                            _ => {
+                                return Err(ErroExecucao::novo(
+                                    "fs::ler_arquivo espera uma string (caminho)",
+                                ))
+                            }
+                        };
+                        match std::fs::read_to_string(&caminho) {
+                            Ok(conteudo) => {
+                                self.pilha.push(Valor::Texto(Rc::new(conteudo)))
+                            }
+                            Err(e) => {
+                                return Err(ErroExecucao::novo(&format!(
+                                    "fs::ler_arquivo('{}'): {}",
+                                    caminho, e
+                                )))
+                            }
+                        }
+                    } else if id == builtins::ID_FS_ESCREVER_ARQUIVO as usize {
+                        // Built-in fs::escrever_arquivo(caminho, conteudo):
+                        // cria/sobrescreve o arquivo. Falha (permissão,
+                        // diretório inexistente) vira erro de execução —
+                        // capturável com try/handle.
+                        if args.len() != 2 {
+                            return Err(ErroExecucao::novo(
+                                "fs::escrever_arquivo espera 2 argumentos",
+                            ));
+                        }
+                        let caminho = match &args[0] {
+                            Valor::Texto(s) => s.to_string(),
+                            _ => {
+                                return Err(ErroExecucao::novo(
+                                    "fs::escrever_arquivo espera uma string (caminho)",
+                                ))
+                            }
+                        };
+                        let conteudo = match &args[1] {
+                            Valor::Texto(s) => s.as_ref().clone(),
+                            _ => {
+                                return Err(ErroExecucao::novo(
+                                    "fs::escrever_arquivo espera uma string (conteudo)",
+                                ))
+                            }
+                        };
+                        match std::fs::write(&caminho, conteudo) {
+                            Ok(()) => self.pilha.push(Valor::Unidade),
+                            Err(e) => {
+                                return Err(ErroExecucao::novo(&format!(
+                                    "fs::escrever_arquivo('{}'): {}",
+                                    caminho, e
+                                )))
+                            }
+                        }
+                    } else if id == builtins::ID_FS_EXISTE as usize {
+                        // Built-in fs::existe(caminho): true se o caminho
+                        // existe. Nunca falha — qualquer erro vira false.
+                        if args.len() != 1 {
+                            return Err(ErroExecucao::novo(
+                                "fs::existe espera 1 argumento",
+                            ));
+                        }
+                        let caminho = match &args[0] {
+                            Valor::Texto(s) => s.to_string(),
+                            _ => {
+                                return Err(ErroExecucao::novo(
+                                    "fs::existe espera uma string (caminho)",
+                                ))
+                            }
+                        };
+                        let existe = std::path::Path::new(&caminho).exists();
+                        self.pilha.push(Valor::Booleano(existe));
                     } else {
                         return Err(ErroExecucao::novo(&format!(
                             "Função nativa desconhecida (id {})",

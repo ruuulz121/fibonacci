@@ -52,11 +52,31 @@ O projeto segue versionamento semântico simplificado (`MAJOR.MINOR.PATCH`):
 - **MINOR**: novos recursos retrocompatíveis.
 - **PATCH**: correções de bugs retrocompatíveis.
 
-Versão atual: **0.18.0** (pré-lançamento, API instável).
+Versão atual: **0.19.0** (pré-lançamento, API instável).
 
 ## 12.4 Changelog
 
-### v0.18.0 (atual) — Fase 1 (time): `time::agora()`
+### v0.19.0 (atual) — Fase 2: módulo `fs` na VM
+
+- **`fs::ler_arquivo(caminho: string): string`**, **`fs::escrever_arquivo(caminho,
+  conteudo: string): Unit`** e **`fs::existe(caminho: string): bool`** —
+  implementação na VM com `std::fs` (ids nativos 9–11 na tabela genérica;
+  resolução `fs::` reaproveita o registro da Fase 0, sem `import`).
+- Semântica de erro (substitui a spec planejada antiga com `Result`): falha
+  de I/O é **erro de execução** — capturável com `try/handle` (mensagem com
+  o caminho e o detalhe do sistema); `fs::existe` nunca falha (erro vira
+  `false`). Leitura exige UTF-8 válido (inválido = erro capturável).
+- **Backend nativo**: erro de compilação claro ("disponível apenas na VM —
+  execute com `fib run`") para `fs::*` e também para `ler_linha`/
+  `string_para_inteiro`/`inteiro_para_string` (antes: "função não
+  declarada"). Sem conformidade estrita para built-ins VM-only.
+- Testes: `tests/fs_integracao.rs` (7) — round-trip, sobrescrita, existe
+  antes/depois, erro de leitura, captura via `try/handle`, diretório
+  inexistente e erro claro do nativo. Suíte: **104 testes**.
+
+## 12.4 Changelog
+
+### v0.18.0 (entregue) — Fase 1 (time): `time::agora()`
 
 - **`time::agora(): i64`** — milissegundos desde o epoch Unix. **Primeiro
   built-in com namespace**: exercita de ponta a ponta o registro genérico da

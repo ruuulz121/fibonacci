@@ -5,15 +5,19 @@
 > **O que existe de verdade** (built-ins globais, testados em `cargo test --release`):
 > `print`, `println`, `ler_linha`, `string_para_inteiro`, `inteiro_para_string`,
 > `array_tamanho`, `array_empurrar`, `canal_novo`, `send`, `recv`, `dormir`, e
-> corrotinas `async fn`/`await`. **Built-ins com namespace** (desde a v0.18.0):
-> `time::agora()`. Exemplos executáveis em `fibonacci-compiler/exemplos/`.
+> corrotinas `async fn`/`await`. **Built-ins com namespace**: `time::agora()`
+> (v0.18.0, VM e nativo) e `fs::ler_arquivo`/`fs::escrever_arquivo`/
+> `fs::existe` (v0.19.0, **somente VM** — nativo dá erro claro). Exemplos
+> executáveis em `fibonacci-compiler/exemplos/`.
 >
 > **O que este documento descreve como projeto** (sintaxe com `import` e
 > `módulo::função` — `io::`, `json::`, `net::`, `fs::`, `time::`, `test::`,
-> `collections::`, `string::`): **não está implementado** no compilador/VM.
-> As seções abaixo são a especificação planejada da biblioteca; use os
-> built-ins globais acima até a implementação. O status verificado de cada
-> recurso está em [`13-status-funcionalidades.md`](13-status-funcionalidades.md).
+> `collections::`, `string::`): em sua maioria **não está implementado**.
+> Já implementados: `time::agora` (v0.18.0, VM e nativo) e o módulo `fs` —
+> `ler_arquivo`/`escrever_arquivo`/`existe` (v0.19.0, **VM**; nativo dá erro
+> claro). As demais seções são a especificação planejada; use os built-ins
+> globais acima até a implementação. O status verificado de cada recurso
+> está em [`13-status-funcionalidades.md`](13-status-funcionalidades.md).
 
 A biblioteca padrão de fibonacci é enxuta e cobre tarefas comuns de aplicações de grande porte. Os módulos são importados com `import nomedomodulo;` ou `from nomedomodulo import { funcao };`.
 
@@ -157,23 +161,37 @@ try {
 
 Sistema de arquivos.
 
-### `fs::ler_arquivo(caminho: string): Result<string, string>`
-Lê o conteúdo de um arquivo.
+> **⚠️ Status (v0.19.0, Fase 2)**: `fs::ler_arquivo`, `fs::escrever_arquivo`
+> e `fs::existe` estão **implementados na VM** (`fib run`, via `std::fs`).
+> O backend nativo ainda não os suporta — `fib build-native` dá erro de
+> compilação claro apontando para a VM. Não precisam de `import fs;`
+> (built-ins com namespace, resolvidos pelo registro genérico de
+> built-ins). A spec antiga abaixo (retornar `Result` e usar `?`) foi
+> **substituída**: o modelo de erro real da linguagem é erro de execução
+> capturável com `try/handle`.
+
+### `fs::ler_arquivo(caminho: string): string`
+Lê o conteúdo de um arquivo como string UTF-8. Falha (arquivo inexistente,
+UTF-8 inválido, permissão) vira **erro de execução** — capturável com
+`try/handle`.
 
 ```fibonacci
-import fs;
-
 try {
-    let conteudo = fs::ler_arquivo("config.txt")?;
-    io::print(conteudo);
-} handle Err(e) => {
-    io::print("Não foi possível ler o arquivo: ");
-    io::print(e);
+    let conteudo = fs::ler_arquivo("config.txt");
+    print(conteudo);
+} handle e => {
+    print("Não foi possível ler o arquivo: ");
+    print(e);
+    print("\n");
 }
 ```
 
-### `fs::escrever_arquivo(caminho: string, conteudo: string): Result<Unit, string>`
-Escreve conteúdo em um arquivo.
+### `fs::escrever_arquivo(caminho: string, conteudo: string): Unit`
+Cria/sobrescreve o arquivo com o conteúdo. Falha (permissão, diretório
+inexistente) vira erro de execução capturável.
+
+### `fs::existe(caminho: string): bool`
+`true` se o caminho existe. Nunca falha — qualquer erro vira `false`.
 
 ## 6.5 Módulo `time`
 

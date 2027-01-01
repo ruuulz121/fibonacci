@@ -94,6 +94,10 @@ pub const ID_ARRAY_EMPURRAR: u8 = 6;
 pub const ID_DORMIR: u8 = 7;
 /// Primeiro built-in com namespace (v0.18.0): `time::agora()`.
 pub const ID_TIME_AGORA: u8 = 8;
+// Fase 2 (fs) — disponíveis na VM; o backend nativo dá erro claro.
+pub const ID_FS_LER_ARQUIVO: u8 = 9;
+pub const ID_FS_ESCREVER_ARQUIVO: u8 = 10;
+pub const ID_FS_EXISTE: u8 = 11;
 
 // ---------------------------------------------------------------------------
 // Tabela
@@ -118,6 +122,9 @@ fn t_vetor_unidade() -> Tipo {
 }
 fn t_canal_unidade() -> Tipo {
     Tipo::Canal(Box::new(t_unidade()))
+}
+fn t_bool() -> Tipo {
+    Tipo::Primitivo(TipoPrimitivo::Bool)
 }
 
 /// Tabela completa de built-ins. Inicialização preguiçosa: `Tipo` usa
@@ -212,6 +219,28 @@ pub fn todos() -> &'static [Builtin] {
                     retorno: RetornoBuiltin::Fixo(t_i64()),
                     execucao: ExecucaoBuiltin::Nativa(ID_TIME_AGORA),
                 },
+                // --- Fase 2: fs (VM via std::fs; nativo dá erro claro) ---
+                Builtin {
+                    nome: "fs.ler_arquivo",
+                    aridade: 1,
+                    parametros: vec![t_string()],
+                    retorno: RetornoBuiltin::Fixo(t_string()),
+                    execucao: ExecucaoBuiltin::Nativa(ID_FS_LER_ARQUIVO),
+                },
+                Builtin {
+                    nome: "fs.escrever_arquivo",
+                    aridade: 2,
+                    parametros: vec![t_string(), t_string()],
+                    retorno: RetornoBuiltin::Fixo(t_unidade()),
+                    execucao: ExecucaoBuiltin::Nativa(ID_FS_ESCREVER_ARQUIVO),
+                },
+                Builtin {
+                    nome: "fs.existe",
+                    aridade: 1,
+                    parametros: vec![t_string()],
+                    retorno: RetornoBuiltin::Fixo(t_bool()),
+                    execucao: ExecucaoBuiltin::Nativa(ID_FS_EXISTE),
+                },
             ]
         })
         .as_slice()
@@ -250,7 +279,7 @@ mod testes {
         for b in todos() {
             if let ExecucaoBuiltin::Nativa(id) = b.execucao {
                 assert!(vistos.insert(id), "id nativo duplicado: {}", id);
-                assert!(id <= ID_TIME_AGORA, "id {} fora do intervalo conhecido", id);
+                assert!(id <= ID_FS_EXISTE, "id {} fora do intervalo conhecido", id);
             }
         }
         // Compatibilidade de bytecode: os ids históricos não podem mudar.
@@ -263,6 +292,9 @@ mod testes {
         assert_eq!(ID_ARRAY_EMPURRAR, 6);
         assert_eq!(ID_DORMIR, 7);
         assert_eq!(ID_TIME_AGORA, 8);
+        assert_eq!(ID_FS_LER_ARQUIVO, 9);
+        assert_eq!(ID_FS_ESCREVER_ARQUIVO, 10);
+        assert_eq!(ID_FS_EXISTE, 11);
     }
 
     #[test]
@@ -283,10 +315,13 @@ mod testes {
         assert!(buscar("dormir").is_some());
         assert!(buscar("canal_novo").is_some());
         assert!(buscar("nao_existe").is_none());
-        // Convenção de namespace: `time.agora` registrado na v0.18.0
-        // (primeiro built-in com namespace); demais bibliotecas ainda não.
+        // Convenção de namespace: `time.agora` (v0.18.0) e o módulo `fs`
+        // (v0.19.0, Fase 2) registrados; demais bibliotecas ainda não.
         assert!(buscar("time.agora").is_some());
-        assert!(buscar("fs.ler_arquivo").is_none());
+        assert!(buscar("fs.ler_arquivo").is_some());
+        assert!(buscar("fs.escrever_arquivo").is_some());
+        assert!(buscar("fs.existe").is_some());
+        assert!(buscar("net.conectar").is_none());
     }
 
     #[test]

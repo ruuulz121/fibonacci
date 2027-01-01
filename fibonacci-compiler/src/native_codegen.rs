@@ -19,6 +19,7 @@
 //! Structs, enums, arrays, canais, closures e globais não são suportados.
 
 use crate::ast::*;
+use crate::builtins;
 use crate::native_asm::{Cond, Emissor, Fixup, Reg};
 use std::collections::HashMap;
 use std::fs;
@@ -1341,6 +1342,17 @@ impl NativeCodegen {
             self.emissor.call_alvo("_array_empurrar");
             self.slot_atual = marca;
             return Ok(Categoria::Ponteiro);
+        }
+
+        // Built-ins da tabela genérica que este backend ainda não implementa
+        // (ex: fs::*, ler_linha, string_para_inteiro): erro claro apontando
+        // para a VM (referência de comportamento), em vez de "não declarada".
+        if builtins::buscar(nome).is_some() {
+            return Err(format!(
+                "built-in '{}' ainda não é suportado no backend nativo \
+                 (disponível apenas na VM) — execute com 'fib run'",
+                nome
+            ));
         }
 
         let assinatura = self
