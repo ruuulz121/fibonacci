@@ -160,6 +160,9 @@ pub struct NativeCodegen {
     precisa_abort: bool,
     /// Marcado quando `array_empurrar` é usado (exige a rotina `_array_empurrar`).
     usou_array_empurrar: bool,
+    /// Marcado quando a conversão de float para texto é usada (exige
+    /// `_float_para_string` e `_frac_para_string`).
+    usou_float_para_string: bool,
 }
 
 impl NativeCodegen {
@@ -193,6 +196,7 @@ impl NativeCodegen {
             pilha_tries: Vec::new(),
             precisa_abort: false,
             usou_array_empurrar: false,
+            usou_float_para_string: false,
         }
     }
 
@@ -278,12 +282,6 @@ impl NativeCodegen {
                 let mut layout = Vec::with_capacity(campos.len());
                 for (campo, tipo) in campos {
                     let cat = categoria_do_tipo(tipo)?;
-                    if cat.eh_float() {
-                        return Err(format!(
-                            "struct '{}': campos float ainda não suportados em código nativo",
-                            nome
-                        ));
-                    }
                     layout.push((campo.clone(), cat));
                 }
                 self.structs.insert(nome.clone(), layout);
@@ -369,21 +367,54 @@ impl NativeCodegen {
                     let mut layout = Vec::with_capacity(campos.len());
                     for (campo, tipo) in campos {
                         let cat = categoria_do_tipo(tipo)?;
-                        if cat.eh_float() {
-                            return Err(format!(
-                                "struct '{}': campos float ainda não suportados em código nativo",
-                                nome
-                            ));
-                        }
                         layout.push((campo.clone(), cat));
                     }
                     self.structs.insert(nome.clone(), layout);
                 }
+                Declaracao::Impl { tipo_alvo, metodos, .. } => {
+                    // Métodos de `impl` são funções com nome "Tipo.metodo";
+                    // `self` é tipado com o próprio tipo alvo.
+                    for m in metodos {
+                        let nome_fn = format!("{}.{}", tipo_alvo, m.nome);
+                        let tipo_ret = m
+                            .retorno
+                            .clone()
+                            .unwrap_or(Tipo::Primitivo(TipoPrimitivo::Unidade));
+                        self.categoria_de_tipo(&tipo_ret)?;
+                        for (n, t) in &m.parametros {
+                            if n == "self" {
+                                self.categoria_de_tipo(&Tipo::Nomeado(tipo_alvo.clone()))?;
+                            } else {
+                                self.categoria_de_tipo(t)?;
+                            }
+                        }
+                        let params = m
+                            .parametros
+                            .iter()
+                            .map(|(n, t)| {
+                                let tt = if n == "self" {
+                                    Tipo::Nomeado(tipo_alvo.clone())
+                                } else {
+                                    t.clone()
+                                };
+                                tt
+                            })
+                            .collect();
+                        self.funcoes.insert(
+                            nome_fn,
+                            Assinatura {
+                                params,
+                                retorno: tipo_ret,
+                                variadica: false,
+                                externa: false,
+                            },
+                        );
+                    }
+                }
                 Declaracao::Importacao { .. }
                 | Declaracao::Enumeracao { .. }
                 | Declaracao::TipoAlias { .. }
-                | Declaracao::Trait { .. }
-                | Declaracao::Impl { .. } => {
+                | Declaracao::Trait { .. } => {
                     // Sem efeito no código nativo; tipos não escalares falham
                     // ao ser usados em assinaturas/expressões.
                 }
@@ -440,13 +471,29 @@ impl NativeCodegen {
             }
         }
 
-        // Segunda passagem: compila o corpo das funções internas.
+        // Segunda passagem: compila o corpo das funções internas e dos métodos
+        // de `impl` (nome "Tipo.metodo", `self` como primeiro parâmetro).
         for decl in declaracoes {
-            if let Declaracao::Funcao { nome, parametros, corpo, retorno, .. } = decl {
-                if self.funcoes_definidas.iter().any(|n| n == nome) {
-                    return Err(format!("função '{}' declarada mais de uma vez", nome));
+            match decl {
+                Declaracao::Funcao { nome, parametros, corpo, retorno, .. } => {
+                    if self.funcoes_definidas.iter().any(|n| n == nome) {
+                        return Err(format!("função '{}' declarada mais de uma vez", nome));
+                    }
+                    self.compilar_funcao(nome, parametros, corpo, retorno.as_ref())?;
                 }
-                self.compilar_funcao(nome, parametros, corpo, retorno.as_ref())?;
+                Declaracao::Impl { tipo_alvo, metodos, .. } => {
+                    for m in metodos {
+                        let nome_fn = format!("{}.{}", tipo_alvo, m.nome);
+                        let mut parametros = m.parametros.clone();
+                        for p in parametros.iter_mut() {
+                            if p.0 == "self" {
+                                p.1 = Tipo::Nomeado(tipo_alvo.clone());
+                            }
+                        }
+                        self.compilar_funcao(&nome_fn, &parametros, &m.corpo, m.retorno.as_ref())?;
+                    }
+                }
+                _ => {}
             }
         }
 
@@ -854,6 +901,43 @@ impl NativeCodegen {
                 }
                 Ok(cat)
             }
+            Expressao::Metodo { objeto, metodo, argumentos } => {
+                // Dispatch estático de traits/impl: o receptor tem tipo de
+                // struct conhecido (VarLocal.structa), então chamamos direto a
+                // função "Tipo.metodo" com `self` como primeiro argumento —
+                // semântica idêntica ao `ChamarMetodo` da VM (o tipo do struct
+                // é sempre o estático; não há subtipagem na linguagem).
+                let nome_fn = match objeto.as_ref() {
+                    Expressao::Identificador(n) => {
+                        let var = self
+                            .resolver_variavel(n)
+                            .ok_or_else(|| format!("variável '{}' não declarada", n))?;
+                        let s = var.structa.clone().ok_or_else(|| {
+                            format!(
+                                "método '{}' chamado em '{}', que não é uma struct em código nativo",
+                                metodo, n
+                            )
+                        })?;
+                        format!("{}.{}", s, metodo)
+                    }
+                    _ => {
+                        return Err(
+                            "método sobre expressão composta não suportado em código nativo"
+                                .to_string(),
+                        )
+                    }
+                };
+                if !self.funcoes.contains_key(&nome_fn) {
+                    return Err(format!(
+                        "método '{}' não implementado para o tipo (nativo)",
+                        metodo
+                    ));
+                }
+                let mut args_com_self = Vec::with_capacity(argumentos.len() + 1);
+                args_com_self.push((**objeto).clone());
+                args_com_self.extend(argumentos.iter().cloned());
+                self.compilar_chamada(&nome_fn, &args_com_self)
+            }
             Expressao::ConstrucaoEstrutura { nome, campos } => {
                 self.compilar_construcao_struct(nome, campos)
             }
@@ -1259,8 +1343,12 @@ impl NativeCodegen {
         {
             self.garantir_externo("malloc");
             let slot_dir = self.novo_slot();
-            // A direita está em rax; preserva em um slot (a conversão clobbers rax).
-            self.emissor.mov_mem_reg(Reg::Rbp, desloc_slot(slot_dir), Reg::Rax);
+            // A direita está em rax (ou xmm0, se float); preserva em um slot.
+            if cat_d.eh_float() {
+                self.emissor.movsd_mem_xmm(Reg::Rbp, desloc_slot(slot_dir), 0);
+            } else {
+                self.emissor.mov_mem_reg(Reg::Rbp, desloc_slot(slot_dir), Reg::Rax);
+            }
 
             if cat_e == Categoria::Texto && cat_d == Categoria::Texto {
                 self.emissor.mov_reg_mem(Reg::Rdi, Reg::Rbp, desloc_slot(slot));
@@ -1641,9 +1729,13 @@ impl NativeCodegen {
                     nome, campo_nome, cat, cat_v
                 ));
             }
-            // [buf + i*8] = rax
+            // [buf + i*8] = valor (rax para inteiros, xmm0 para floats)
             self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rbp, desloc_slot(slot));
-            self.emissor.mov_mem_reg(Reg::Rcx, (i * 8) as i32, Reg::Rax);
+            if cat.eh_float() {
+                self.emissor.movsd_mem_xmm(Reg::Rcx, (i * 8) as i32, 0);
+            } else {
+                self.emissor.mov_mem_reg(Reg::Rcx, (i * 8) as i32, Reg::Rax);
+            }
         }
 
         // resultado = buf
@@ -1683,8 +1775,12 @@ impl NativeCodegen {
             .position(|(n, _)| n == campo)
             .ok_or_else(|| format!("struct '{}': campo '{}' inexistente", structa, campo))?;
         let cat = layout[offset].1;
-        // rax = [rax + offset*8]
-        self.emissor.mov_reg_mem(Reg::Rax, Reg::Rax, (offset * 8) as i32);
+        // Valor do campo: rax (inteiro) ou xmm0 (float).
+        if cat.eh_float() {
+            self.emissor.movsd_xmm_mem(0, Reg::Rax, (offset * 8) as i32);
+        } else {
+            self.emissor.mov_reg_mem(Reg::Rax, Reg::Rax, (offset * 8) as i32);
+        }
         Ok(cat)
     }
 
@@ -1872,9 +1968,13 @@ impl NativeCodegen {
                 self.emitir_string_ptr(Reg::Rax, "null");
                 Ok(())
             }
-            Categoria::Flutuante => Err(
-                "concatenação de float com texto ainda não suportada em código nativo".to_string(),
-            ),
+            Categoria::Flutuante => {
+                // O valor está em xmm0; _float_para_string devolve a string em rax.
+                self.garantir_externo("malloc");
+                self.usou_float_para_string = true;
+                self.emissor.call_alvo("_float_para_string");
+                Ok(())
+            }
             Categoria::Unidade => Err(
                 "concatenação de Unit com texto não suportada em código nativo".to_string(),
             ),
@@ -2082,6 +2182,10 @@ impl NativeCodegen {
         if self.usou_array_empurrar {
             self.emitir_rotina_array_empurrar();
         }
+        if self.usou_float_para_string {
+            self.emitir_rotina_float_para_string();
+            self.emitir_rotina_frac_para_string();
+        }
         if self.precisa_abort {
             self.emitir_rotina_fib_abort();
         }
@@ -2111,6 +2215,10 @@ impl NativeCodegen {
         }
         if self.usou_array_empurrar {
             self.emitir_rotina_array_empurrar();
+        }
+        if self.usou_float_para_string {
+            self.emitir_rotina_float_para_string();
+            self.emitir_rotina_frac_para_string();
         }
         if self.precisa_abort {
             self.emitir_rotina_fib_abort();
@@ -2644,6 +2752,228 @@ impl NativeCodegen {
         self.emissor.mov_mem_reg(Reg::Rax, 16, Reg::Rcx);
 
         self.emissor.mov_reg_mem(Reg::Rax, Reg::Rbp, -40);
+        self.emissor.leave();
+        self.emissor.ret();
+    }
+
+    /// `_frac_para_string(rdi = frac) -> rax = *char`: imprime a parte
+    /// fracionária com exatamente 10 dígitos (zeros à esquerda) e remove os
+    /// zeros à direita — o mesmo trim de `formatar_float` da VM. `frac` deve
+    /// ser != 0 (o chamador trata o caso de fração nula).
+    fn emitir_rotina_frac_para_string(&mut self) {
+        self.rotulo_auxiliar("_frac_para_string");
+        self.emissor.push(Reg::Rbp);
+        self.emissor.mov_reg_reg(Reg::Rbp, Reg::Rsp);
+        self.emissor.bytes(&[0x48, 0x83, 0xEC, 0x30]); // sub rsp, 48
+        // Slots: -8..-17 dígitos (10 bytes, LSB-first), -32 buf, -40 frac.
+        self.emissor.mov_mem_reg(Reg::Rbp, -40, Reg::Rdi); // salva frac
+
+        // buf = malloc(11)
+        self.emissor.mov_reg_imm32(Reg::Rdi, 11);
+        self.emissor.and_reg_imm32(Reg::Rsp, -16i32);
+        self.emissor.call_alvo("__plt_malloc");
+        self.emissor.mov_mem_reg(Reg::Rbp, -32, Reg::Rax);
+
+        // 10 dígitos LSB-first: temp[0] em [rbp-8], ..., temp[9] em [rbp-17].
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::Rbp, -40);
+        self.emissor.mov_reg_imm32(Reg::R10, 10);
+        self.emissor.lea(Reg::Rsi, Reg::Rbp, -7); // escreve com dec antes do store
+        self.emissor.mov_reg_imm32(Reg::Rcx, 10);
+        let rot_d = self.emissor.rotulo_unico("frc_dig");
+        self.emissor.rotulo(&rot_d);
+        self.emissor.xor_reg_reg(Reg::Rdx, Reg::Rdx);
+        self.emissor.div_reg(Reg::R10);
+        self.emissor.add_reg8_imm8(Reg::Rdx, b'0');
+        self.emissor.dec_reg(Reg::Rsi);
+        self.emissor.mov_mem8_reg(Reg::Rsi, 0, Reg::Rdx);
+        self.emissor.dec_reg(Reg::Rcx);
+        self.emissor.jcc_alvo(Cond::Ne, &rot_d);
+
+        // Acha o primeiro dígito não-zero do LSB para o MSB (rsi = temp[0] em
+        // [rbp-8], andando para trás): tudo abaixo desse índice é zero e é o
+        // que o trim remove.
+        let rot_scan = self.emissor.rotulo_unico("frc_scan");
+        let rot_scan_fim = self.emissor.rotulo_unico("frc_scan_fim");
+        self.emissor.mov_reg_imm32(Reg::Rcx, 10);
+        self.emissor.lea(Reg::Rsi, Reg::Rbp, -8);
+        self.emissor.rotulo(&rot_scan);
+        self.emissor.movzx8_reg_mem(Reg::Rax, Reg::Rsi, 0);
+        self.emissor.cmp_reg_imm32(Reg::Rax, b'0' as i32);
+        self.emissor.jcc_alvo(Cond::Ne, &rot_scan_fim);
+        self.emissor.dec_reg(Reg::Rsi);
+        self.emissor.dec_reg(Reg::Rcx);
+        self.emissor.jcc_alvo(Cond::Ne, &rot_scan);
+        self.emissor.rotulo(&rot_scan_fim);
+
+        // m = (rbp-8) - rsi; len = 10 - m; início da cópia = temp[9] ([rbp-17]).
+        let rot_cp = self.emissor.rotulo_unico("frc_cp");
+        let rot_cp_fim = self.emissor.rotulo_unico("frc_cp_fim");
+        self.emissor.lea(Reg::Rcx, Reg::Rbp, -8);
+        self.emissor.sub_reg_reg(Reg::Rcx, Reg::Rsi); // rcx = m
+        self.emissor.mov_reg_imm32(Reg::Rdx, 10);
+        self.emissor.sub_reg_reg(Reg::Rdx, Reg::Rcx); // rdx = len = 10 - m
+        self.emissor.lea(Reg::Rsi, Reg::Rbp, -17);    // rsi = temp[9] (MSB)
+        self.emissor.mov_reg_reg(Reg::Rcx, Reg::Rdx); // rcx = len
+        self.emissor.mov_reg_mem(Reg::R8, Reg::Rbp, -32); // r8 = buf
+        self.emissor.rotulo(&rot_cp);
+        self.emissor.test_reg_reg(Reg::Rcx, Reg::Rcx);
+        self.emissor.jcc_alvo(Cond::E, &rot_cp_fim);
+        self.emissor.movzx8_reg_mem(Reg::Rax, Reg::Rsi, 0);
+        self.emissor.mov_mem8_reg(Reg::R8, 0, Reg::Rax);
+        self.emissor.inc_reg(Reg::Rsi);
+        self.emissor.inc_reg(Reg::R8);
+        self.emissor.dec_reg(Reg::Rcx);
+        self.emissor.jmp_alvo(&rot_cp);
+        self.emissor.rotulo(&rot_cp_fim);
+        // NUL após os dígitos (r8 = buf + len).
+        self.emissor.mov_mem8_imm(Reg::R8, 0, 0);
+
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::Rbp, -32);
+        self.emissor.leave();
+        self.emissor.ret();
+    }
+
+    /// `_float_para_string(xmm0 = f64) -> rax = *char`: formatação limpa
+    /// (arredonda para 10 casas, remove zeros à direita), mesma matemática de
+    /// `formatar_float` da VM. NaN → "NaN", infinito → "inf"/"-inf".
+    fn emitir_rotina_float_para_string(&mut self) {
+        self.rotulo_auxiliar("_float_para_string");
+        self.emissor.push(Reg::Rbp);
+        self.emissor.mov_reg_reg(Reg::Rbp, Reg::Rsp);
+        self.emissor.bytes(&[0x48, 0x83, 0xEC, 0x30]); // sub rsp, 48
+        // Slots: -8 scaled, -16 sinal (byte), -24 resultado, -32 frac_str, -40 frac.
+
+        let rot_finito = self.emissor.rotulo_unico("fp_finito");
+        let rot_nan = self.emissor.rotulo_unico("fp_nan");
+        let rot_inf_pos = self.emissor.rotulo_unico("fp_inf_pos");
+        let rot_ret = self.emissor.rotulo_unico("fp_ret");
+        const BITS_1E10: u64 = 1e10f64.to_bits();
+        const BITS_0_5: u64 = 0.5f64.to_bits();
+        const DIV_1E10: u64 = 10_000_000_000;
+
+        // NaN / infinito (expoente todo 1).
+        self.emissor.movq_reg_xmm(Reg::Rax, 0);
+        self.emissor.mov_reg_reg(Reg::Rcx, Reg::Rax);
+        self.emissor.shr_reg_imm8(Reg::Rcx, 52);
+        self.emissor.and_reg_imm32(Reg::Rcx, 0x7FF);
+        self.emissor.cmp_reg_imm32(Reg::Rcx, 0x7FF);
+        self.emissor.jcc_alvo(Cond::Ne, &rot_finito);
+        self.emissor.mov_reg_reg(Reg::Rcx, Reg::Rax);
+        self.emissor.shl_reg_imm8(Reg::Rcx, 12);
+        self.emissor.test_reg_reg(Reg::Rcx, Reg::Rcx);
+        self.emissor.jcc_alvo(Cond::Ne, &rot_nan);
+        self.emissor.test_reg_reg(Reg::Rax, Reg::Rax);
+        self.emissor.jcc_alvo(Cond::Ns, &rot_inf_pos);
+        self.emitir_string_ptr(Reg::Rax, "-inf");
+        self.emissor.jmp_alvo(&rot_ret);
+        self.emissor.rotulo(&rot_inf_pos);
+        self.emitir_string_ptr(Reg::Rax, "inf");
+        self.emissor.jmp_alvo(&rot_ret);
+        self.emissor.rotulo(&rot_nan);
+        self.emitir_string_ptr(Reg::Rax, "NaN");
+        self.emissor.jmp_alvo(&rot_ret);
+
+        // Finito: t = f * 1e10; scaled = round(t) (metade para longe de zero).
+        self.emissor.rotulo(&rot_finito);
+        self.emissor.mov_reg_imm64(Reg::Rcx, BITS_1E10);
+        self.emissor.movq_xmm_reg(1, Reg::Rcx);
+        self.emissor.mulsd(0, 1);
+        self.emissor.movq_reg_xmm(Reg::Rax, 0);
+        self.emissor.test_reg_reg(Reg::Rax, Reg::Rax);
+        let rot_neg_t = self.emissor.rotulo_unico("fp_neg_t");
+        let rot_st = self.emissor.rotulo_unico("fp_st");
+        self.emissor.jcc_alvo(Cond::S, &rot_neg_t);
+        self.emissor.mov_reg_imm64(Reg::Rcx, BITS_0_5);
+        self.emissor.movq_xmm_reg(1, Reg::Rcx);
+        self.emissor.addsd(0, 1);
+        self.emissor.cvttsd2si(Reg::Rax, 0);
+        self.emissor.jmp_alvo(&rot_st);
+        self.emissor.rotulo(&rot_neg_t);
+        self.emissor.mov_reg_imm64(Reg::Rcx, BITS_0_5);
+        self.emissor.movq_xmm_reg(1, Reg::Rcx);
+        self.emissor.subsd(0, 1);
+        self.emissor.cvttsd2si(Reg::Rax, 0);
+        self.emissor.rotulo(&rot_st);
+        self.emissor.mov_mem_reg(Reg::Rbp, -8, Reg::Rax); // scaled
+
+        // Sinal.
+        let rot_pos_s = self.emissor.rotulo_unico("fp_pos_s");
+        let rot_sgn_done = self.emissor.rotulo_unico("fp_sgn_done");
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::Rbp, -8);
+        self.emissor.test_reg_reg(Reg::Rax, Reg::Rax);
+        self.emissor.jcc_alvo(Cond::Ns, &rot_pos_s);
+        self.emissor.mov_mem8_imm(Reg::Rbp, -16, 1);
+        self.emissor.jmp_alvo(&rot_sgn_done);
+        self.emissor.rotulo(&rot_pos_s);
+        self.emissor.mov_mem8_imm(Reg::Rbp, -16, 0);
+        self.emissor.rotulo(&rot_sgn_done);
+
+        // abs(scaled); int_part = abs / 1e10; frac = abs % 1e10.
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::Rbp, -8);
+        self.emissor.test_reg_reg(Reg::Rax, Reg::Rax);
+        let rot_abs_ok = self.emissor.rotulo_unico("fp_abs_ok");
+        self.emissor.jcc_alvo(Cond::Ns, &rot_abs_ok);
+        self.emissor.neg_reg(Reg::Rax);
+        self.emissor.rotulo(&rot_abs_ok);
+        self.emissor.mov_reg_imm64(Reg::R10, DIV_1E10);
+        self.emissor.xor_reg_reg(Reg::Rdx, Reg::Rdx);
+        self.emissor.div_reg(Reg::R10);
+        self.emissor.mov_mem_reg(Reg::Rbp, -40, Reg::Rdx); // frac
+
+        // int_str = _int_para_string(int_part)
+        self.emissor.mov_reg_reg(Reg::Rdi, Reg::Rax);
+        self.emissor.and_reg_imm32(Reg::Rsp, -16i32);
+        self.emissor.call_alvo("_int_para_string");
+        self.emissor.mov_mem_reg(Reg::Rbp, -24, Reg::Rax); // int_str
+
+        // Sem fração: resultado = (sinal ? "-" + int_str : int_str).
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::Rbp, -40);
+        self.emissor.test_reg_reg(Reg::Rax, Reg::Rax);
+        let rot_tem_frac = self.emissor.rotulo_unico("fp_tem_frac");
+        let rot_sem_frac_ret = self.emissor.rotulo_unico("fp_nsf_ret");
+        self.emissor.jcc_alvo(Cond::Ne, &rot_tem_frac);
+        self.emissor.movzx8_reg_mem(Reg::Rax, Reg::Rbp, -16);
+        self.emissor.test_reg_reg(Reg::Rax, Reg::Rax);
+        self.emissor.jcc_alvo(Cond::E, &rot_sem_frac_ret);
+        self.emitir_string_ptr(Reg::Rax, "-");
+        self.emissor.mov_reg_reg(Reg::Rdi, Reg::Rax);
+        self.emissor.mov_reg_mem(Reg::Rsi, Reg::Rbp, -24);
+        self.emissor.and_reg_imm32(Reg::Rsp, -16i32);
+        self.emissor.call_alvo("_str_concat");
+        self.emissor.mov_mem_reg(Reg::Rbp, -24, Reg::Rax);
+        self.emissor.rotulo(&rot_sem_frac_ret);
+        self.emissor.jmp_alvo(&rot_ret);
+
+        // Com fração: int_str + "." + frac_str (+ "-" na frente).
+        self.emissor.rotulo(&rot_tem_frac);
+        self.emissor.mov_reg_mem(Reg::Rdi, Reg::Rbp, -40);
+        self.emissor.and_reg_imm32(Reg::Rsp, -16i32);
+        self.emissor.call_alvo("_frac_para_string");
+        self.emissor.mov_mem_reg(Reg::Rbp, -32, Reg::Rax); // frac_str
+        self.emitir_string_ptr(Reg::Rax, ".");
+        self.emissor.mov_reg_reg(Reg::Rsi, Reg::Rax);
+        self.emissor.mov_reg_mem(Reg::Rdi, Reg::Rbp, -24);
+        self.emissor.and_reg_imm32(Reg::Rsp, -16i32);
+        self.emissor.call_alvo("_str_concat");
+        self.emissor.mov_reg_reg(Reg::Rdi, Reg::Rax);
+        self.emissor.mov_reg_mem(Reg::Rsi, Reg::Rbp, -32);
+        self.emissor.and_reg_imm32(Reg::Rsp, -16i32);
+        self.emissor.call_alvo("_str_concat");
+        self.emissor.mov_mem_reg(Reg::Rbp, -24, Reg::Rax);
+        self.emissor.movzx8_reg_mem(Reg::Rax, Reg::Rbp, -16);
+        self.emissor.test_reg_reg(Reg::Rax, Reg::Rax);
+        let rot_sem_sinal3 = self.emissor.rotulo_unico("fp_ss3");
+        self.emissor.jcc_alvo(Cond::E, &rot_sem_sinal3);
+        self.emitir_string_ptr(Reg::Rax, "-");
+        self.emissor.mov_reg_reg(Reg::Rdi, Reg::Rax);
+        self.emissor.mov_reg_mem(Reg::Rsi, Reg::Rbp, -24);
+        self.emissor.and_reg_imm32(Reg::Rsp, -16i32);
+        self.emissor.call_alvo("_str_concat");
+        self.emissor.mov_mem_reg(Reg::Rbp, -24, Reg::Rax);
+        self.emissor.rotulo(&rot_sem_sinal3);
+
+        self.emissor.rotulo(&rot_ret);
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::Rbp, -24);
         self.emissor.leave();
         self.emissor.ret();
     }

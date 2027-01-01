@@ -402,6 +402,25 @@ fn main(): Unit {
 "#
 );
 
+teste_conformidade!(
+    concatenacao_texto_float,
+    r#"
+package t;
+fn main(): Unit {
+    print("x=" + (0.1 + 0.2));
+    print("\n");
+    print("y=" + (3.14 + 2.0));
+    print("\n");
+    print("z=" + 2.0);
+    print("\n");
+    print("w=" + -2.5);
+    print("\n");
+    print("t=" + (1.0 / 3.0));
+    print("\n");
+}
+"#
+);
+
 // ===== Match =====
 
 teste_conformidade!(
@@ -516,6 +535,45 @@ fn main(): Unit {
     print(tam(pares()));
     print("\n");
     print(tam([7, 8, 9, 10]));
+    print("\n");
+}
+"#
+);
+
+teste_conformidade!(
+    traits_e_impl_dispatch,
+    r#"
+package t;
+trait Area {
+    fn calcular_area(self): i32;
+}
+struct Quadrado { lado: i32 };
+impl Area for Quadrado {
+    fn calcular_area(self): i32 {
+        return self.lado * self.lado;
+    }
+}
+struct Retangulo { largura: i32, altura: i32 };
+impl Area for Retangulo {
+    fn calcular_area(self): i32 {
+        return self.largura * self.altura;
+    }
+}
+struct Ponto { x: i32, y: i32 };
+impl Ponto {
+    fn deslocar(self, dx: i32, dy: i32): i32 {
+        return self.x + dx + self.y + dy;
+    }
+}
+fn main(): Unit {
+    let q = Quadrado { lado: 5 };
+    print(q.calcular_area());
+    print("\n");
+    let r = Retangulo { largura: 3, altura: 4 };
+    print(r.calcular_area());
+    print("\n");
+    let p = Ponto { x: 1, y: 2 };
+    print(p.deslocar(3, 4));
     print("\n");
 }
 "#

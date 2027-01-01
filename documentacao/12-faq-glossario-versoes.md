@@ -52,11 +52,31 @@ O projeto segue versionamento semântico simplificado (`MAJOR.MINOR.PATCH`):
 - **MINOR**: novos recursos retrocompatíveis.
 - **PATCH**: correções de bugs retrocompatíveis.
 
-Versão atual: **0.13.0** (pré-lançamento, API instável).
+Versão atual: **0.14.0** (pré-lançamento, API instável).
 
 ## 12.4 Changelog
 
-### v0.13.0 (atual) — built-ins de array e structs/arrays como parâmetro/retorno no nativo
+### v0.14.0 (atual) — dispatch de traits e concatenação de float no nativo
+
+- **Dispatch de traits/`impl` no nativo** (`obj.metodo(args)`): compila cada
+  método de `impl` como função `"Tipo.metodo"` (com `self` tipado pelo tipo
+  alvo) e o nativo despacha **estaticamente** pelo tipo do receptor — semântica
+  idêntica ao `ChamarMetodo` da VM (não há subtipagem na linguagem; o tipo do
+  struct é sempre o estático). Funciona com múltiplos `impl` da mesma trait,
+  métodos com argumentos e `impl` inerente (`impl Ponto { ... }`).
+- **Campos float em structs no nativo**: blocos de 8 bytes por campo; float
+  armazenado como f64 (mesma promoção de F32→F64 dos parâmetros).
+- **Concatenação de float no nativo** (`"x=" + (0.1 + 0.2)` → `"x=0.3"`):
+  `_float_para_string` + `_frac_para_string` (10 dígitos com zeros à esquerda,
+  trim de zeros à direita), mesma matemática de `formatar_float` da VM
+  (arredonda para 10 casas, metade para longe de zero); NaN → `"NaN"`,
+  infinito → `"inf"`/`"-inf"`.
+- **Conformidade estrita ampliada**: `concatenacao_texto_float` e
+  `traits_e_impl_dispatch` (19 estritos + 3 com diagnóstico limpo); 88 testes.
+- **Ainda não gerado no nativo (erro claro)**: canais e `async/await` — exigem
+  o escalonador de corrotinas, o último grande bloco do runtime.
+
+### v0.13.0 (entregue) — built-ins de array e structs/arrays como parâmetro/retorno no nativo
 
 Itens menores do runtime nativo, com paridade estrita à VM:
 

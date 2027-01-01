@@ -1,9 +1,9 @@
-# 13. Status das Funcionalidades (auditoria v0.13.0)
+# 13. Status das Funcionalidades (auditoria v0.14.0)
 
 Este documento confirma, **com testes automatizados e programas de exemplo
 executados**, o status de implementação das construções da linguagem fibonacci
-na versão **0.13.0**. Nada aqui é especulação: cada item marcado com ✅ foi
-verificado nesta versão rodando `cargo test --release` (86 testes) ou
+na versão **0.14.0**. Nada aqui é especulação: cada item marcado com ✅ foi
+verificado nesta versão rodando `cargo test --release` (88 testes) ou
 executando os programas de `exemplos/`.
 
 ## ✅ Funcionalidades completas e testadas
@@ -161,9 +161,9 @@ fn main(): Unit {
 | `try/handle` e `?` em código nativo | **Gerados desde a v0.12.0** (unwinding em tempo de compilação; captura divisão por zero, OOB e `?` em nulo) |
 | `async`/`await` em código nativo | Não gerado; erro claro do compilador |
 | Canais em código nativo | Não gerados; erro claro do compilador |
-| Dispatch de traits (`impl`) em código nativo | Não gerado; declaração aceita, chamada de método falha |
+| Dispatch de traits (`impl`) em código nativo | **Gerado desde a v0.14.0**: métodos viram funções `"Tipo.metodo"`, despacho estático pelo tipo do receptor (sem subtipagem na linguagem) |
 | `array_tamanho`/`array_empurrar`, structs/arrays como parâmetro/retorno | **Gerados no nativo desde a v0.13.0** (conformidade estrita) |
-| Concatenação de float no nativo | Pendente: VM usa *shortest round-trip* do Rust; exige algoritmo tipo Ryu/Grisu para paridade exata |
+| Concatenação de float no nativo | **Gerada desde a v0.14.0** (`_float_para_string`: arredonda 10 casas + trim, como `formatar_float` da VM) |
 | `dormir()`/sleep | Inexistente (a antiga guia promocionava; removido da documentação) |
 | `Chan<T>::new()` e blocos `async {}` | **Não existem** — sintaxe antiga removida da guia (v0.8.0) |
 | Captura de erros entre frames | Não traversa frames: função chamada dentro de `try` propaga como erro de execução |
@@ -225,14 +225,14 @@ Estado real, sem mito de "precisa de GC" e sem vazamento silencioso:
   atravessam as limpezas sem serem coletados por engano. Programa-peso de
   smoke: 5000 iterações com canal + corrotina em ~1.6 MB de RSS.
 
-## 📊 Resumo de testes (v0.13.0)
+## 📊 Resumo de testes (v0.14.0)
 
-**Total: 86 testes automatizados, todos passando** (`cargo test --release`)
+**Total: 88 testes automatizados, todos passando** (`cargo test --release`)
 
 | Arquivo | Testes | Cobertura |
 |---------|--------|-----------|
 | unitários (`src/main.rs`) | 10 | gc (3), formatter (2), package_manager (1), memória da VM (4) |
-| `conformidade_integracao.rs` | 20 | 17 conformidade estrita VM/nativo + 3 VM real com erro nativo limpo |
+| `conformidade_integracao.rs` | 22 | 19 conformidade estrita VM/nativo + 3 VM real com erro nativo limpo |
 | `ffi_integracao.rs` | 3 | dlopen/dlsym, rand() |
 | `floats_integracao.rs` | 6 | aritmética, promoção, formatação limpa |
 | `arrays_structs_integracao.rs` | 7 | arrays, structs, acesso a campos |
@@ -263,8 +263,11 @@ Estado real, sem mito de "precisa de GC" e sem vazamento silencioso:
 - **Desde a v0.13.0** o nativo gera `array_tamanho`/`array_empurrar` (este
   último com semântica de valor, como na VM) e structs/arrays (`Vec<T>`) como
   parâmetro/retorno
-- Canais, `async/await`, dispatch de traits e concatenação de float **ainda
-  não** são gerados em nativo (erro claro do compilador)
+- **Desde a v0.14.0** o nativo gera dispatch de traits/`impl`
+  (`obj.metodo(args)` — métodos viram funções `"Tipo.metodo"`, despacho
+  estático), campos float em structs e concatenação de float
+- Canais e `async/await` **ainda não** são gerados em nativo (erro claro do
+  compilador) — exigem o escalonador de corrotinas
 
 ## 📝 Metodologia da auditoria
 
