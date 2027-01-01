@@ -52,11 +52,41 @@ O projeto segue versionamento semântico simplificado (`MAJOR.MINOR.PATCH`):
 - **MINOR**: novos recursos retrocompatíveis.
 - **PATCH**: correções de bugs retrocompatíveis.
 
-Versão atual: **0.14.0** (pré-lançamento, API instável).
+Versão atual: **0.15.0** (pré-lançamento, API instável).
 
 ## 12.4 Changelog
 
-### v0.14.0 (atual) — dispatch de traits e concatenação de float no nativo
+### v0.15.0 (atual) — escalonador de corotinas: canais e async/await no nativo
+
+O último grande bloco do runtime nativo, com paridade estrita à VM (todos os
+22 testes de conformidade agora executam o binário e comparam stdout e código
+de saída):
+
+- **Troca de contexto manual** (`_fib_trocar_contexto`): salva/restaura os
+  registradores callee-saved + rsp + rip — funciona idêntico em Linux (ELF64)
+  e macOS (Mach-O), sem depender de `ucontext`.
+- **Escalonador de corotinas**: fila circular de corotinas prontas (globals no
+  BSS, acessados via novo fixup `BssImm`), contexto próprio do agendador com
+  pilha dedicada; `await` suspende a corotina atual e o agendador executa a
+  próxima pronta; corotina concluída acorda quem aguarda seu futuro
+  (rendezvous de futuro); fire-and-forget no epílogo da main.
+- **`async fn` no nativo**: a chamada cria corotina (pilha de 256 KiB via
+  `malloc`) + futuro, salva os argumentos da ABI nos registradores e devolve o
+  id do futuro; o trampolim da corotina restaura os registradores, executa a
+  função, grava o valor no futuro e devolve o controle ao agendador.
+- **Canais CSP no nativo**: `canal_novo()` aloca `{buf, len, cap, esperando,
+  entregue}`; `send` entrega direta ao receptor suspenso (rendezvous) ou
+  bufferiza com crescimento automático; `recv` lê do buffer ou suspende a
+  corotina até um `send` entregá-la.
+- **Infraestrutura**: novos fixups `BssImm` (endereço de global no BSS) e
+  `CodeImm` (endereço absoluto de rótulo) nos três formatos (ELF64, Mach-O,
+  PE32+); o backend PE32+ passou a aplicar fixups (antes gerava chamadas sem
+  relocação).
+- **Conformidade estrita completa**: 23 testes — TODOS executam o binário
+  nativo e comparam stdout e código de saída com a VM (`canal_envio_recebimento`
+  e novo `canal_produtor_consumidor` incluídos); 89 testes no total.
+
+### v0.14.0 (entregue) — dispatch de traits e concatenação de float no nativo
 
 - **Dispatch de traits/`impl` no nativo** (`obj.metodo(args)`): compila cada
   método de `impl` como função `"Tipo.metodo"` (com `self` tipado pelo tipo

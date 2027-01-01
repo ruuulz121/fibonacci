@@ -102,6 +102,8 @@ struct Assinatura {
     retorno: Tipo,
     variadica: bool,
     externa: bool,
+    /// `async fn`: a chamada cria corotina + futuro e devolve o id do futuro.
+    assincrona: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -116,6 +118,9 @@ struct VarLocal {
     /// Quando a variável é uma instância de struct, o nome do tipo (para
     /// resolver offsets de campo em `obj.campo`).
     structa: Option<String>,
+    /// Quando a variável guarda o futuro de uma chamada `async`, a categoria
+    /// do valor final (para `await` saber carregar rax ou xmm0).
+    futuro_cat: Option<Categoria>,
 }
 
 /// Contexto de um `try` ativo durante a compilação do seu bloco. Erros
@@ -163,6 +168,12 @@ pub struct NativeCodegen {
     /// Marcado quando a conversão de float para texto é usada (exige
     /// `_float_para_string` e `_frac_para_string`).
     usou_float_para_string: bool,
+    /// Marcado quando `async`/`await` é usado (exige o runtime de corotinas).
+    usou_async: bool,
+    /// Marcado quando canais são usados (exige `_fib_canal_*`).
+    usou_canais: bool,
+    /// Base dos globais de corotinas/canais no BSS (alocada na primeira vez).
+    bss_async_base: Option<usize>,
 }
 
 impl NativeCodegen {
@@ -197,6 +208,9 @@ impl NativeCodegen {
             precisa_abort: false,
             usou_array_empurrar: false,
             usou_float_para_string: false,
+            usou_async: false,
+            usou_canais: false,
+            bss_async_base: None,
         }
     }
 
@@ -288,10 +302,22 @@ impl NativeCodegen {
             }
         }
 
+        // Pré-varredura: se o programa tem funções async, prepara o runtime
+        // de corotinas (a main precisa do fire-and-forget no epílogo).
+        if declaracoes
+            .iter()
+            .any(|d| matches!(d, Declaracao::Funcao { assincrono: true, .. }))
+        {
+            self.usou_async = true;
+            self.garantir_globais_async();
+            self.garantir_externo("malloc");
+            self.garantir_externo("calloc");
+        }
+
         // Primeira passagem: assinaturas de funções internas e externas.
         for decl in declaracoes {
             match decl {
-                Declaracao::Funcao { nome, parametros, retorno, .. } => {
+                Declaracao::Funcao { nome, assincrono, parametros, retorno, .. } => {
                     Self::validar_nome_funcao(nome)?;
                     let tipo_ret = retorno
                         .clone()
@@ -307,6 +333,7 @@ impl NativeCodegen {
                             retorno: tipo_ret,
                             variadica: false,
                             externa: false,
+                            assincrona: *assincrono,
                         },
                     );
                 }
@@ -342,6 +369,7 @@ impl NativeCodegen {
                             retorno: tipo_ret,
                             variadica: *variadica,
                             externa: true,
+                            assincrona: false,
                         },
                     );
                 }
@@ -407,6 +435,7 @@ impl NativeCodegen {
                                 retorno: tipo_ret,
                                 variadica: false,
                                 externa: false,
+                                assincrona: false,
                             },
                         );
                     }
@@ -450,6 +479,7 @@ impl NativeCodegen {
                         retorno: Tipo::Primitivo(TipoPrimitivo::I32),
                         variadica: false,
                         externa: true,
+                        assincrona: false,
                     },
                 );
             }
@@ -466,6 +496,7 @@ impl NativeCodegen {
                         retorno: Tipo::Primitivo(TipoPrimitivo::Nulo),
                         variadica: false,
                         externa: true,
+                        assincrona: false,
                     },
                 );
             }
@@ -642,7 +673,7 @@ impl NativeCodegen {
             };
             self.escopos.last_mut().unwrap().insert(
                 nome_param.clone(),
-                VarLocal { slot, categoria: cat, structa: structa_param },
+                VarLocal { slot, categoria: cat, structa: structa_param, futuro_cat: None },
             );
         }
 
@@ -655,6 +686,14 @@ impl NativeCodegen {
             self.emissor.xor_reg_reg(Reg::Rax, Reg::Rax);
         }
         self.emissor.rotulo(&rotulo_ret);
+        // Fire-and-forget: no fim da main, executa as corotinas pendentes.
+        if nome == "main" && self.usou_async {
+            self.emissor.push(Reg::Rax);
+            self.emissor.bytes(&[0x48, 0x83, 0xEC, 0x08]); // sub rsp, 8 (alinhamento)
+            self.emissor.call_alvo("_fib_aguardar_todas");
+            self.emissor.add_reg_imm32(Reg::Rsp, 8);
+            self.emissor.pop(Reg::Rax);
+        }
         if matches!(tipo_ret, Tipo::Primitivo(TipoPrimitivo::F32)) {
             // Convenção interna usa f64 em XMM; na saída converte para f32
             // (o chamador faz cvtss2sd ao receber o retorno).
@@ -714,6 +753,19 @@ impl NativeCodegen {
                         }
                     }
                 }
+                // Se o valor é uma chamada `async`, a variável guarda um futuro:
+                // registra a categoria do valor final para o `await`.
+                let futuro_cat = match valor {
+                    Expressao::Chamada { funcao, .. } => match funcao.as_ref() {
+                        Expressao::Identificador(n) => {
+                            self.funcoes.get(n).filter(|a| a.assincrona).and_then(|a| {
+                                self.categoria_de_tipo(&a.retorno).ok()
+                            })
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                };
                 let categoria_final = if structa.is_some() {
                     Categoria::Ponteiro
                 } else if let Some(t) = tipo {
@@ -734,7 +786,7 @@ impl NativeCodegen {
                     .ok_or_else(|| "escopo local ausente".to_string())?
                     .insert(
                         nome.clone(),
-                        VarLocal { slot, categoria: categoria_final, structa },
+                        VarLocal { slot, categoria: categoria_final, structa, futuro_cat },
                     );
                 Ok(categoria_final)
             }
@@ -847,7 +899,13 @@ impl NativeCodegen {
             Expressao::Binario { esquerda, operador, direita } => {
                 self.compilar_binario(esquerda, *operador, direita)
             }
-            Expressao::Unario { operador, operando } => self.compilar_unario(*operador, operando),
+            Expressao::Unario { operador, operando } => {
+                if matches!(operador, OperadorUnario::Esperar) {
+                    // `await expr` (operador unário) — mesma semântica.
+                    return self.emitir_await(operando);
+                }
+                self.compilar_unario(*operador, operando)
+            }
             Expressao::Atribuicao { alvo, valor } => {
                 let var = self
                     .resolver_variavel(alvo)
@@ -888,6 +946,7 @@ impl NativeCodegen {
             Expressao::Try { bloco, tratamentos, senao } => {
                 self.compilar_try(bloco, tratamentos, senao)
             }
+            Expressao::Esperar(inner) => self.emitir_await(inner),
             Expressao::PropagarErro(inner) => {
                 let cat = self.compilar_expressao(inner)?;
                 // `?`: Nulo é representado como ponteiro 0; levanta erro
@@ -1065,6 +1124,64 @@ impl NativeCodegen {
             return Ok(Categoria::Unidade);
         }
 
+        // Built-in canal_novo(): aloca {buf, len, cap, esperando, entregue}.
+        if nome == "canal_novo" {
+            self.usou_canais = true;
+            self.usou_async = true;
+            self.garantir_globais_async();
+            self.garantir_externo("calloc");
+            self.emissor.and_reg_imm32(Reg::Rsp, -16i32);
+            self.emissor.call_alvo("_fib_canal_novo");
+            return Ok(Categoria::Ponteiro);
+        }
+        // Built-in send(canal, valor): entrega direta ao receptor suspenso ou
+        // bufferiza (o buffer cresce conforme o necessário).
+        if nome == "send" {
+            if args.len() != 2 {
+                return Err("send espera 2 argumentos".to_string());
+            }
+            self.usou_canais = true;
+            self.usou_async = true;
+            self.garantir_globais_async();
+            self.garantir_externo("calloc");
+            self.garantir_externo("malloc");
+            let marca = self.slot_atual;
+            let slot_c = self.novo_slot();
+            let cat_c = self.compilar_expressao(&args[0])?;
+            if cat_c != Categoria::Ponteiro {
+                return Err("send espera um canal".to_string());
+            }
+            self.emissor.mov_mem_reg(Reg::Rbp, desloc_slot(slot_c), Reg::Rax);
+            let slot_v = self.novo_slot();
+            let cat_v = self.compilar_expressao(&args[1])?;
+            if cat_v.eh_float() {
+                return Err("canais de float ainda não suportados em código nativo".to_string());
+            }
+            self.emissor.mov_mem_reg(Reg::Rbp, desloc_slot(slot_v), Reg::Rax);
+            self.emissor.mov_reg_mem(Reg::Rdi, Reg::Rbp, desloc_slot(slot_c));
+            self.emissor.mov_reg_mem(Reg::Rsi, Reg::Rbp, desloc_slot(slot_v));
+            self.emissor.call_alvo("_fib_canal_enviar");
+            self.slot_atual = marca;
+            return Ok(Categoria::Unidade);
+        }
+        // Built-in recv(canal): lê do buffer ou suspende a corotina até um send.
+        if nome == "recv" {
+            if args.len() != 1 {
+                return Err("recv espera 1 argumento".to_string());
+            }
+            self.usou_canais = true;
+            self.usou_async = true;
+            self.garantir_globais_async();
+            self.garantir_externo("calloc");
+            let cat_c = self.compilar_expressao(&args[0])?;
+            if cat_c != Categoria::Ponteiro {
+                return Err("recv espera um canal".to_string());
+            }
+            self.emissor.mov_reg_reg(Reg::Rdi, Reg::Rax);
+            self.emissor.call_alvo("_fib_canal_receber");
+            return Ok(Categoria::Inteiro);
+        }
+
         // Built-in array_tamanho(arr): lê o campo `len` do cabeçalho do array.
         if nome == "array_tamanho" {
             if args.len() != 1 {
@@ -1194,6 +1311,18 @@ impl NativeCodegen {
             // chamadas variádicas.
             self.emissor.mov_reg_imm32(Reg::Rax, ix as u32);
         }
+        // Chamada `async`: cria corotina + futuro e devolve o id do futuro.
+        if assinatura.assincrona {
+            self.usou_async = true;
+            self.garantir_globais_async();
+            self.garantir_externo("calloc");
+            self.emitir_endereco_rotulo(Reg::Rax, nome);
+            self.emitir_global(Reg::Rcx, Self::G_FN_PEND);
+            self.emissor.mov_mem_reg(Reg::Rcx, 0, Reg::Rax);
+            self.emissor.call_alvo("_fib_nova_corotina");
+            self.slot_atual = marca;
+            return Ok(Categoria::Inteiro);
+        }
         let alvo = if assinatura.externa {
             format!("__plt_{}", nome)
         } else {
@@ -1247,9 +1376,7 @@ impl NativeCodegen {
         match t {
             Tipo::Nomeado(n) if self.structs.contains_key(n) => Ok(Categoria::Ponteiro),
             Tipo::Vetor(_) => Ok(Categoria::Ponteiro),
-            Tipo::Canal(_) => Err(
-                "canais não suportados em código nativo".to_string(),
-            ),
+            Tipo::Canal(_) => Ok(Categoria::Ponteiro),
             _ => categoria_do_tipo(t),
         }
     }
@@ -1595,7 +1722,7 @@ impl NativeCodegen {
                     self.escopos
                         .last_mut()
                         .ok_or_else(|| "escopo local ausente".to_string())?
-                        .insert(nome.clone(), VarLocal { slot, categoria: cat_sujeito, structa: None });
+                        .insert(nome.clone(), VarLocal { slot, categoria: cat_sujeito, structa: None, futuro_cat: None });
                     // Ramo corresponde se o valor for verdadeiro (não zero).
                     self.emissor.test_reg_reg(Reg::Rax, Reg::Rax);
                     self.emissor.jcc_alvo(Cond::E, &rot_prox);
@@ -1670,7 +1797,7 @@ impl NativeCodegen {
                     .ok_or_else(|| "escopo local ausente".to_string())?
                     .insert(
                         nome.clone(),
-                        VarLocal { slot: msg_slot, categoria: Categoria::Texto, structa: None },
+                        VarLocal { slot: msg_slot, categoria: Categoria::Texto, structa: None, futuro_cat: None },
                     );
                 let cat_h = self.compilar_bloco(handler_bloco)?;
                 self.escopos.pop();
@@ -1901,6 +2028,80 @@ impl NativeCodegen {
         let idx = self.externas.len();
         self.externas.push(ExternoNativo { nome: nome.to_string() });
         self.externas_indice.insert(nome.to_string(), idx);
+    }
+
+    // --------- Globais do runtime de corotinas/canais (no BSS) ---------
+
+    /// Layout dos globais (offsets relativos à base reservada no BSS).
+    const G_FUTUROS: usize = 0; // 1024 × 32: {valor_int, valor_float, done, aguardador}
+    const G_FUTUROS_TAM: usize = Self::G_FUTUROS + 1024 * 32;
+    const G_FILA: usize = Self::G_FUTUROS_TAM + 8; // 256 × 8 (coro ptrs)
+    const G_FILA_INI: usize = Self::G_FILA + 256 * 8;
+    const G_FILA_TAM: usize = Self::G_FILA_INI + 8;
+    const G_CORO_ATUAL: usize = Self::G_FILA_TAM + 8;
+    const G_CTX_AGEND: usize = Self::G_CORO_ATUAL + 8; // 64 bytes (Contexto)
+    const G_VIVAS: usize = Self::G_CTX_AGEND + 64;
+    const G_CORO_PRINC: usize = Self::G_VIVAS + 8;
+    const G_FN_PEND: usize = Self::G_CORO_PRINC + 8;
+    const G_INICIALIZADO: usize = Self::G_FN_PEND + 8;
+    const BSS_ASYNC_TAM: usize = Self::G_INICIALIZADO + 8;
+
+    /// Tamanho do contexto salvo (8 registradores callee-saved + rsp + rip).
+    const CTX_TAM: usize = 64;
+
+    /// Garante a área de globais no BSS (alocada uma única vez).
+    fn garantir_globais_async(&mut self) {
+        if self.bss_async_base.is_none() {
+            let base = self.tamanho_bss as usize;
+            self.tamanho_bss = (base + Self::BSS_ASYNC_TAM + 16) as u64;
+            self.bss_async_base = Some(base);
+        }
+    }
+
+    /// Carrega em `reg` o endereço absoluto de um global do runtime.
+    fn emitir_global(&mut self, reg: Reg, offset_const: usize) {
+        let base = self
+            .bss_async_base
+            .expect("globais de corotinas não alocadas");
+        let pos = self.emissor.mov_reg_imm64_placeholder(reg);
+        self.emissor
+            .fixups
+            .push(Fixup::BssImm { pos, offset: base + offset_const });
+    }
+
+    /// Carrega em `reg` o endereço absoluto de um rótulo de código.
+    fn emitir_endereco_rotulo(&mut self, reg: Reg, alvo: &str) {
+        let pos = self.emissor.mov_reg_imm64_placeholder(reg);
+        self.emissor
+            .fixups
+            .push(Fixup::CodeImm { pos, alvo: alvo.to_string() });
+    }
+
+    /// `await futuro`: suspende a corotina até o futuro concluir e devolve o
+    /// valor (mesma semântica do `Suspender` da VM).
+    fn emitir_await(&mut self, inner: &Expressao) -> Result<Categoria, String> {
+        self.usou_async = true;
+        self.garantir_globais_async();
+        self.garantir_externo("calloc");
+        let cat = match inner {
+            Expressao::Identificador(n) => {
+                self.resolver_variavel(n).and_then(|v| v.futuro_cat)
+            }
+            Expressao::Chamada { funcao, .. } => match funcao.as_ref() {
+                Expressao::Identificador(n) => self
+                    .funcoes
+                    .get(n)
+                    .filter(|a| a.assincrona)
+                    .and_then(|a| self.categoria_de_tipo(&a.retorno).ok()),
+                _ => None,
+            },
+            _ => None,
+        }
+        .unwrap_or(Categoria::Inteiro);
+        let _ = self.compilar_expressao(inner)?; // id do futuro em rax
+        self.emissor.mov_reg_reg(Reg::Rdi, Reg::Rax);
+        self.emissor.call_alvo("_fib_await");
+        Ok(cat)
     }
 
     /// Levanta um erro capturável com a mensagem `msg` (iguais às mensagens da
@@ -2186,6 +2387,21 @@ impl NativeCodegen {
             self.emitir_rotina_float_para_string();
             self.emitir_rotina_frac_para_string();
         }
+        if self.usou_async {
+            self.emitir_rotina_trocar_contexto();
+            self.emitir_rotina_enfileirar();
+            self.emitir_rotina_inicializar_agendador();
+            self.emitir_rotina_loop_agendador();
+            self.emitir_rotina_await();
+            self.emitir_rotina_nova_corotina();
+            self.emitir_rotina_coro_trampolim();
+            self.emitir_rotina_aguardar_todas();
+        }
+        if self.usou_canais {
+            self.emitir_rotina_canal_novo();
+            self.emitir_rotina_canal_enviar();
+            self.emitir_rotina_canal_receber();
+        }
         if self.precisa_abort {
             self.emitir_rotina_fib_abort();
         }
@@ -2219,6 +2435,21 @@ impl NativeCodegen {
         if self.usou_float_para_string {
             self.emitir_rotina_float_para_string();
             self.emitir_rotina_frac_para_string();
+        }
+        if self.usou_async {
+            self.emitir_rotina_trocar_contexto();
+            self.emitir_rotina_enfileirar();
+            self.emitir_rotina_inicializar_agendador();
+            self.emitir_rotina_loop_agendador();
+            self.emitir_rotina_await();
+            self.emitir_rotina_nova_corotina();
+            self.emitir_rotina_coro_trampolim();
+            self.emitir_rotina_aguardar_todas();
+        }
+        if self.usou_canais {
+            self.emitir_rotina_canal_novo();
+            self.emitir_rotina_canal_enviar();
+            self.emitir_rotina_canal_receber();
         }
         if self.precisa_abort {
             self.emitir_rotina_fib_abort();
@@ -2677,6 +2908,516 @@ impl NativeCodegen {
             self.emissor.mov_reg_imm32(Reg::Rdi, 1);
             self.emissor.syscall();
         }
+        self.emissor.leave();
+        self.emissor.ret();
+    }
+
+    // --------- Runtime de corotinas (async/await e canais) ---------
+
+    /// `_fib_trocar_contexto(rdi = de, rsi = para)`: salva os registradores
+    /// callee-saved + rsp + rip no contexto `de` e restaura os de `para`.
+    fn emitir_rotina_trocar_contexto(&mut self) {
+        self.rotulo_auxiliar("_fib_trocar_contexto");
+        // Salva o contexto atual.
+        self.emissor.mov_mem_reg(Reg::Rdi, 0, Reg::Rbx);
+        self.emissor.mov_mem_reg(Reg::Rdi, 8, Reg::Rbp);
+        self.emissor.mov_mem_reg(Reg::Rdi, 16, Reg::R12);
+        self.emissor.mov_mem_reg(Reg::Rdi, 24, Reg::R13);
+        self.emissor.mov_mem_reg(Reg::Rdi, 32, Reg::R14);
+        self.emissor.mov_mem_reg(Reg::Rdi, 40, Reg::R15);
+        self.emissor.mov_mem_reg(Reg::Rdi, 48, Reg::Rsp);
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::Rsp, 0); // endereço de retorno
+        self.emissor.mov_mem_reg(Reg::Rdi, 56, Reg::Rax);
+        // Restaura o contexto alvo.
+        self.emissor.mov_reg_mem(Reg::Rbx, Reg::Rsi, 0);
+        self.emissor.mov_reg_mem(Reg::Rbp, Reg::Rsi, 8);
+        self.emissor.mov_reg_mem(Reg::R12, Reg::Rsi, 16);
+        self.emissor.mov_reg_mem(Reg::R13, Reg::Rsi, 24);
+        self.emissor.mov_reg_mem(Reg::R14, Reg::Rsi, 32);
+        self.emissor.mov_reg_mem(Reg::R15, Reg::Rsi, 40);
+        self.emissor.mov_reg_mem(Reg::Rsp, Reg::Rsi, 48);
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::Rsi, 56);
+        self.emissor.jmp_reg(Reg::Rax);
+    }
+
+    /// `_fib_enfileirar(rdi = coro)`: adiciona a corotina à fila de prontas.
+    fn emitir_rotina_enfileirar(&mut self) {
+        self.rotulo_auxiliar("_fib_enfileirar");
+        self.emissor.push(Reg::Rbp);
+        self.emissor.mov_reg_reg(Reg::Rbp, Reg::Rsp);
+        // idx = (fila_ini + fila_tam) % 256
+        self.emitir_global(Reg::Rax, Self::G_FILA_INI);
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::Rax, 0);
+        self.emitir_global(Reg::Rcx, Self::G_FILA_TAM);
+        self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rcx, 0);
+        self.emissor.add_reg_reg(Reg::Rax, Reg::Rcx);
+        self.emissor.and_reg_imm32(Reg::Rax, 255);
+        // fila[idx] = coro
+        self.emissor.mov_reg_reg(Reg::Rcx, Reg::Rax);
+        self.emissor.shl_reg_imm8(Reg::Rcx, 3);
+        self.emitir_global(Reg::Rdx, Self::G_FILA);
+        self.emissor.add_reg_reg(Reg::Rcx, Reg::Rdx);
+        self.emissor.mov_mem_reg(Reg::Rcx, 0, Reg::Rdi);
+        // fila_tam++
+        self.emitir_global(Reg::Rax, Self::G_FILA_TAM);
+        self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rax, 0);
+        self.emissor.inc_reg(Reg::Rcx);
+        self.emissor.mov_mem_reg(Reg::Rax, 0, Reg::Rcx);
+        self.emissor.leave();
+        self.emissor.ret();
+    }
+
+    /// `_fib_inicializar_agendador()`: cria o coro da main, a pilha do
+    /// agendador e o contexto dele (uma única vez).
+    fn emitir_rotina_inicializar_agendador(&mut self) {
+        self.rotulo_auxiliar("_fib_inicializar_agendador");
+        self.emissor.push(Reg::Rbp);
+        self.emissor.mov_reg_reg(Reg::Rbp, Reg::Rsp);
+        self.emissor.bytes(&[0x48, 0x83, 0xEC, 0x20]); // sub rsp, 32 (slots -8/-16)
+        // Já inicializado?
+        let rot_fim = self.emissor.rotulo_unico("ag_inic_fim");
+        self.emitir_global(Reg::Rax, Self::G_INICIALIZADO);
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::Rax, 0);
+        self.emissor.test_reg_reg(Reg::Rax, Reg::Rax);
+        self.emissor.jcc_alvo(Cond::Ne, &rot_fim);
+        // Marca inicializado.
+        self.emitir_global(Reg::Rcx, Self::G_INICIALIZADO);
+        self.emissor.mov_reg_imm64(Reg::Rdx, 1);
+        self.emissor.mov_mem_reg(Reg::Rcx, 0, Reg::Rdx);
+        // Pilha do agendador: malloc(65536).
+        self.emissor.mov_reg_imm32(Reg::Rdi, 65536);
+        self.emissor.and_reg_imm32(Reg::Rsp, -16i32);
+        self.emissor.call_alvo("__plt_malloc");
+        self.emissor.mov_mem_reg(Reg::Rbp, -8, Reg::Rax);
+        // coro da main: calloc(1, 208).
+        self.emissor.mov_reg_imm32(Reg::Rdi, 1);
+        self.emissor.mov_reg_imm32(Reg::Rsi, 208);
+        self.emissor.and_reg_imm32(Reg::Rsp, -16i32);
+        self.emissor.call_alvo("__plt_calloc");
+        self.emissor.mov_mem_reg(Reg::Rbp, -16, Reg::Rax);
+        // coro_principal = coro; coro_atual = coro.
+        self.emitir_global(Reg::Rcx, Self::G_CORO_PRINC);
+        self.emissor.mov_mem_reg(Reg::Rcx, 0, Reg::Rax);
+        self.emitir_global(Reg::Rcx, Self::G_CORO_ATUAL);
+        self.emissor.mov_mem_reg(Reg::Rcx, 0, Reg::Rax);
+        // Contexto do agendador: rsp = pilha + 65536, rip = _fib_loop_agendador.
+        self.emitir_global(Reg::Rcx, Self::G_CTX_AGEND);
+        self.emissor.mov_reg_mem(Reg::Rdx, Reg::Rbp, -8);
+        self.emissor.add_reg_imm32(Reg::Rdx, 65536);
+        self.emissor.mov_mem_reg(Reg::Rcx, 48, Reg::Rdx); // rsp
+        {
+            let pos = self.emissor.mov_reg_imm64_placeholder(Reg::Rax);
+            self.emissor
+                .fixups
+                .push(Fixup::CodeImm { pos, alvo: "_fib_loop_agendador".to_string() });
+        }
+        self.emissor.mov_mem_reg(Reg::Rcx, 56, Reg::Rax); // rip
+        self.emissor.rotulo(&rot_fim);
+        self.emissor.leave();
+        self.emissor.ret();
+    }
+
+    /// `_fib_loop_agendador`: roda no contexto do agendador; desenfileira e
+    /// executa corotinas até a fila esvaziar e todas concluírem.
+    fn emitir_rotina_loop_agendador(&mut self) {
+        self.rotulo_auxiliar("_fib_loop_agendador");
+        self.emissor.push(Reg::Rbp);
+        self.emissor.mov_reg_reg(Reg::Rbp, Reg::Rsp);
+        let rot_loop = self.emissor.rotulo_unico("ag_loop");
+        let rot_vazia = self.emissor.rotulo_unico("ag_vazia");
+        let rot_concluidas = self.emissor.rotulo_unico("ag_concluidas");
+        self.emissor.rotulo(&rot_loop);
+        // fila vazia?
+        self.emitir_global(Reg::Rax, Self::G_FILA_TAM);
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::Rax, 0);
+        self.emissor.test_reg_reg(Reg::Rax, Reg::Rax);
+        self.emissor.jcc_alvo(Cond::E, &rot_vazia);
+        // dequeue: coro = fila[ini]; ini = (ini+1)%256; tam--
+        self.emitir_global(Reg::Rcx, Self::G_FILA_INI);
+        self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rcx, 0);
+        self.emitir_global(Reg::Rdx, Self::G_FILA);
+        self.emissor.mov_reg_reg(Reg::R8, Reg::Rcx);
+        self.emissor.shl_reg_imm8(Reg::R8, 3);
+        self.emissor.add_reg_reg(Reg::R8, Reg::Rdx);
+        self.emissor.mov_reg_mem(Reg::R8, Reg::R8, 0); // r8 = coro
+        self.emissor.inc_reg(Reg::Rcx);
+        self.emissor.and_reg_imm32(Reg::Rcx, 255);
+        self.emitir_global(Reg::Rdx, Self::G_FILA_INI);
+        self.emissor.mov_mem_reg(Reg::Rdx, 0, Reg::Rcx);
+        self.emitir_global(Reg::Rdx, Self::G_FILA_TAM);
+        self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rdx, 0);
+        self.emissor.dec_reg(Reg::Rcx);
+        self.emitir_global(Reg::Rdx, Self::G_FILA_TAM);
+        self.emissor.mov_mem_reg(Reg::Rdx, 0, Reg::Rcx);
+        // coro_atual = coro
+        self.emitir_global(Reg::Rcx, Self::G_CORO_ATUAL);
+        self.emissor.mov_mem_reg(Reg::Rcx, 0, Reg::R8);
+        // trocar(&ctx_agend, &coro->ctx) — coro->ctx no offset 0
+        self.emitir_global(Reg::Rdi, Self::G_CTX_AGEND);
+        self.emissor.mov_reg_reg(Reg::Rsi, Reg::R8);
+        self.emissor.call_alvo("_fib_trocar_contexto");
+        self.emissor.jmp_alvo(&rot_loop);
+        // Fila vazia: se vivas == 0, tudo concluído — volta para a main.
+        self.emissor.rotulo(&rot_vazia);
+        self.emitir_global(Reg::Rax, Self::G_VIVAS);
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::Rax, 0);
+        self.emissor.test_reg_reg(Reg::Rax, Reg::Rax);
+        self.emissor.jcc_alvo(Cond::Ne, &rot_loop); // deadlock: segue girando
+        self.emissor.rotulo(&rot_concluidas);
+        self.emitir_global(Reg::Rdi, Self::G_CTX_AGEND);
+        self.emitir_global(Reg::Rax, Self::G_CORO_PRINC);
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::Rax, 0);
+        self.emissor.mov_reg_reg(Reg::Rsi, Reg::Rax);
+        self.emissor.call_alvo("_fib_trocar_contexto");
+        self.emissor.leave();
+        self.emissor.ret();
+    }
+
+    /// `_fib_await(rdi = id do futuro) -> rax = valor (int) / xmm0 = valor (float)`.
+    /// Se o futuro não concluiu, suspende a corotina atual até ser acordada.
+    fn emitir_rotina_await(&mut self) {
+        self.rotulo_auxiliar("_fib_await");
+        self.emissor.push(Reg::Rbp);
+        self.emissor.mov_reg_reg(Reg::Rbp, Reg::Rsp);
+        self.emissor.bytes(&[0x48, 0x83, 0xEC, 0x20]); // sub rsp, 32
+        self.emissor.mov_mem_reg(Reg::Rbp, -8, Reg::Rdi); // id
+        // fut = G_FUTUROS + id*32
+        self.emissor.mov_reg_reg(Reg::Rax, Reg::Rdi);
+        self.emissor.mov_reg_imm64(Reg::Rcx, 32);
+        self.emissor.imul_reg_reg(Reg::Rax, Reg::Rcx);
+        self.emitir_global(Reg::Rcx, Self::G_FUTUROS);
+        self.emissor.add_reg_reg(Reg::Rax, Reg::Rcx);
+        self.emissor.mov_mem_reg(Reg::Rbp, -16, Reg::Rax); // &fut
+        
+        self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rax, 16);
+        self.emissor.test_reg_reg(Reg::Rcx, Reg::Rcx);
+        let rot_susp = self.emissor.rotulo_unico("await_susp");
+        let rot_pronto = self.emissor.rotulo_unico("await_pronto");
+        self.emissor.jcc_alvo(Cond::E, &rot_susp);
+        self.emissor.jmp_alvo(&rot_pronto);
+        // Suspende: fut->aguardador = coro_atual; troca para o agendador.
+        self.emissor.rotulo(&rot_susp);
+        self.emitir_global(Reg::Rcx, Self::G_CORO_ATUAL);
+        self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rcx, 0);
+        self.emissor.mov_mem_reg(Reg::Rax, 24, Reg::Rcx);
+        self.emissor.mov_reg_reg(Reg::Rdi, Reg::Rcx);
+        self.emitir_global(Reg::Rsi, Self::G_CTX_AGEND);
+        self.emissor.call_alvo("_fib_trocar_contexto");
+        // Retomado: futuro concluído.
+        self.emissor.rotulo(&rot_pronto);
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::Rbp, -16);
+        self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rax, 0); // valor_int
+        self.emissor.movsd_xmm_mem(0, Reg::Rax, 8); // valor_float
+        self.emissor.mov_reg_reg(Reg::Rax, Reg::Rcx);
+        self.emissor.leave();
+        self.emissor.ret();
+    }
+
+    /// `_fib_nova_corotina() -> rax = id do futuro`: os argumentos já estão nos
+    /// registradores da ABI e `G_FN_PEND` guarda o endereço da função async.
+    /// Aloca coro + pilha, salva os registradores e enfileira.
+    fn emitir_rotina_nova_corotina(&mut self) {
+        self.rotulo_auxiliar("_fib_nova_corotina");
+        self.emissor.push(Reg::Rbp);
+        self.emissor.mov_reg_reg(Reg::Rbp, Reg::Rsp);
+        // Salva os argumentos (registradores) na pilha antes de qualquer call.
+        self.emissor.push(Reg::Rdi);
+        self.emissor.push(Reg::Rsi);
+        self.emissor.push(Reg::Rdx);
+        self.emissor.push(Reg::Rcx);
+        self.emissor.push(Reg::R8);
+        self.emissor.push(Reg::R9);
+        self.emissor.bytes(&[0x48, 0x83, 0xEC, 0x60]); // sub rsp, 96
+        for i in 0..8 {
+            self.emissor.movsd_mem_xmm(Reg::Rsp, (i * 8) as i32, i as u8);
+        }
+        // rbp-16..-56: gpr; rbp-144..-88: fpr (rsp = rbp-144).
+        self.emissor.call_alvo("_fib_inicializar_agendador");
+        // stack = malloc(262144)
+        self.emissor.mov_reg_imm32(Reg::Rdi, 262144);
+        self.emissor.and_reg_imm32(Reg::Rsp, -16i32);
+        self.emissor.call_alvo("__plt_malloc");
+        self.emissor.mov_mem_reg(Reg::Rbp, -72, Reg::Rax);
+        // coro = calloc(1, 208)
+        self.emissor.mov_reg_imm32(Reg::Rdi, 1);
+        self.emissor.mov_reg_imm32(Reg::Rsi, 208);
+        self.emissor.and_reg_imm32(Reg::Rsp, -16i32);
+        self.emissor.call_alvo("__plt_calloc");
+        self.emissor.mov_mem_reg(Reg::Rbp, -64, Reg::Rax); // coro
+        // coro->fn = G_FN_PEND
+        self.emitir_global(Reg::Rcx, Self::G_FN_PEND);
+        self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rcx, 0);
+        self.emissor.mov_mem_reg(Reg::Rax, 64, Reg::Rcx);
+        // coro->gpr[i] = salvos (push rdi é o primeiro: rbp-8, -16, -24, ...)
+        for i in 0..6 {
+            self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rbp, -8 - (i * 8) as i32);
+            self.emissor.mov_mem_reg(Reg::Rax, (72 + i * 8) as i32, Reg::Rcx);
+        }
+        // coro->fpr[i] = xmm salvos
+        for i in 0..8 {
+            self.emissor.movsd_xmm_mem(i as u8, Reg::Rbp, -144 + (i * 8) as i32);
+            self.emissor.movsd_mem_xmm(Reg::Rax, (120 + i * 8) as i32, i as u8);
+        }
+        // coro->stack_ptr = stack
+        self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rbp, -72);
+        self.emissor.mov_mem_reg(Reg::Rax, 184, Reg::Rcx);
+        // coro->ctx: rsp = topo da pilha; r12 = próprio coro; rip = trampolim.
+        self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rax, 184); // stack_ptr
+        self.emissor.add_reg_imm32(Reg::Rcx, 262144);
+        self.emissor.mov_mem_reg(Reg::Rax, 48, Reg::Rcx); // ctx.rsp
+        self.emissor.mov_reg_reg(Reg::Rcx, Reg::Rax); // rdx temporário? não: rcx = coro
+        self.emissor.mov_mem_reg(Reg::Rax, 16, Reg::Rcx); // ctx.r12 = coro
+        {
+            let pos = self.emissor.mov_reg_imm64_placeholder(Reg::Rcx);
+            self.emissor
+                .fixups
+                .push(Fixup::CodeImm { pos, alvo: "_fib_coro_trampolim".to_string() });
+        }
+        self.emissor.mov_mem_reg(Reg::Rax, 56, Reg::Rcx); // ctx.rip
+        // coro->futuro_id = futuros_tam; futuros_tam++
+        self.emitir_global(Reg::Rcx, Self::G_FUTUROS_TAM);
+        self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rcx, 0);
+        self.emissor.mov_mem_reg(Reg::Rax, 200, Reg::Rcx);
+        self.emissor.mov_reg_reg(Reg::Rdx, Reg::Rcx); // id (retorno)
+        self.emissor.inc_reg(Reg::Rcx);
+        self.emitir_global(Reg::R8, Self::G_FUTUROS_TAM);
+        self.emissor.mov_mem_reg(Reg::R8, 0, Reg::Rcx);
+        // enfileira a corotina; vivas++ (rdx guarda o id — preservar!)
+        self.emissor.push(Reg::Rdx);
+        self.emissor.mov_reg_reg(Reg::Rdi, Reg::Rax);
+        self.emissor.call_alvo("_fib_enfileirar");
+        self.emitir_global(Reg::Rax, Self::G_VIVAS);
+        self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rax, 0);
+        self.emissor.inc_reg(Reg::Rcx);
+        self.emissor.mov_mem_reg(Reg::Rax, 0, Reg::Rcx);
+        self.emissor.pop(Reg::Rdx);
+        // retorno: rax = id do futuro
+        self.emissor.mov_reg_reg(Reg::Rax, Reg::Rdx);
+        self.emissor.leave();
+        self.emissor.ret();
+    }
+
+    /// `_fib_coro_trampolim` (r12 = coro): restaura os argumentos, executa a
+    /// função async, grava o valor no futuro, acorda o aguardador e devolve o
+    /// controle ao agendador (a corotina não volta mais).
+    fn emitir_rotina_coro_trampolim(&mut self) {
+        self.rotulo_auxiliar("_fib_coro_trampolim");
+        for i in 0..6 {
+            let regs = [Reg::Rdi, Reg::Rsi, Reg::Rdx, Reg::Rcx, Reg::R8, Reg::R9];
+            self.emissor.mov_reg_mem(regs[i], Reg::R12, (72 + i * 8) as i32);
+        }
+        for i in 0..8 {
+            self.emissor.movsd_xmm_mem(i as u8, Reg::R12, (120 + i * 8) as i32);
+        }
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::R12, 64);
+        self.emissor.call_reg(Reg::Rax);
+        // rax = valor int, xmm0 = valor float → grava no futuro.
+        self.emissor.mov_reg_reg(Reg::Rdx, Reg::Rax);
+        self.emissor.movq_reg_xmm(Reg::Rcx, 0);
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::R12, 200); // futuro_id
+        self.emissor.mov_reg_imm64(Reg::R8, 32);
+        self.emissor.imul_reg_reg(Reg::Rax, Reg::R8);
+        self.emitir_global(Reg::R9, Self::G_FUTUROS);
+        self.emissor.add_reg_reg(Reg::Rax, Reg::R9);
+        self.emissor.mov_mem_reg(Reg::Rax, 0, Reg::Rdx);
+        self.emissor.mov_mem_reg(Reg::Rax, 8, Reg::Rcx);
+        self.emissor.mov_reg_imm64(Reg::Rdx, 1);
+        self.emissor.mov_mem_reg(Reg::Rax, 16, Reg::Rdx); // done = 1
+        // acorda o aguardador, se houver.
+        self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rax, 24);
+        self.emissor.test_reg_reg(Reg::Rcx, Reg::Rcx);
+        let rot_sem_ag = self.emissor.rotulo_unico("tr_sem_ag");
+        self.emissor.jcc_alvo(Cond::E, &rot_sem_ag);
+        self.emissor.mov_reg_reg(Reg::Rdi, Reg::Rcx);
+        self.emissor.call_alvo("_fib_enfileirar");
+        self.emissor.rotulo(&rot_sem_ag);
+        // vivas--
+        self.emitir_global(Reg::Rax, Self::G_VIVAS);
+        self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rax, 0);
+        self.emissor.dec_reg(Reg::Rcx);
+        self.emissor.mov_mem_reg(Reg::Rax, 0, Reg::Rcx);
+        // devolve o controle ao agendador (a corotina concluiu).
+        self.emissor.mov_reg_reg(Reg::Rdi, Reg::R12);
+        self.emitir_global(Reg::Rsi, Self::G_CTX_AGEND);
+        self.emissor.call_alvo("_fib_trocar_contexto");
+    }
+
+    // --------- Canais CSP (canal_novo / send / recv) ---------
+
+    /// `_fib_canal_novo() -> rax = canal`: aloca {buf, len, cap, esperando,
+    /// entregue} (40 bytes) zerado.
+    fn emitir_rotina_canal_novo(&mut self) {
+        self.rotulo_auxiliar("_fib_canal_novo");
+        self.emissor.push(Reg::Rbp);
+        self.emissor.mov_reg_reg(Reg::Rbp, Reg::Rsp);
+        self.emissor.mov_reg_imm32(Reg::Rdi, 1);
+        self.emissor.mov_reg_imm32(Reg::Rsi, 40);
+        self.emissor.and_reg_imm32(Reg::Rsp, -16i32);
+        self.emissor.call_alvo("__plt_calloc");
+        self.emissor.leave();
+        self.emissor.ret();
+    }
+
+    /// `_fib_canal_enviar(rdi = canal, rsi = valor)`: se há receptor suspenso,
+    /// entrega direta (rendezvous) e o acorda; senão bufferiza (crescendo).
+    fn emitir_rotina_canal_enviar(&mut self) {
+        self.rotulo_auxiliar("_fib_canal_enviar");
+        self.emissor.push(Reg::Rbp);
+        self.emissor.mov_reg_reg(Reg::Rbp, Reg::Rsp);
+        self.emissor.bytes(&[0x48, 0x83, 0xEC, 0x20]); // sub rsp, 32
+        // Slots: -8 canal, -16 valor, -24 novo buffer, -32 nova capacidade.
+        self.emissor.mov_mem_reg(Reg::Rbp, -8, Reg::Rdi); // canal
+        self.emissor.mov_mem_reg(Reg::Rbp, -16, Reg::Rsi); // valor
+
+        // Receptor suspenso? → entrega direta e acorda.
+        self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rdi, 24);
+        self.emissor.test_reg_reg(Reg::Rcx, Reg::Rcx);
+        let rot_buf = self.emissor.rotulo_unico("can_buf");
+        let rot_fim = self.emissor.rotulo_unico("can_fim");
+        self.emissor.jcc_alvo(Cond::E, &rot_buf);
+        self.emissor.mov_mem_reg(Reg::Rdi, 32, Reg::Rsi); // entregue = valor
+        self.emissor.mov_reg_reg(Reg::Rdi, Reg::Rcx);
+        self.emissor.call_alvo("_fib_enfileirar");
+        self.emissor.mov_reg_mem(Reg::Rdi, Reg::Rbp, -8);
+        self.emissor.mov_reg_imm64(Reg::Rcx, 0);
+        self.emissor.mov_mem_reg(Reg::Rdi, 24, Reg::Rcx); // esperando = 0
+        self.emissor.jmp_alvo(&rot_fim);
+
+        // Bufferiza, crescendo o buffer se necessário.
+        self.emissor.rotulo(&rot_buf);
+        self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rbp, -8); // canal
+        self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rcx, 8); // len
+        self.emissor.mov_reg_mem(Reg::Rdx, Reg::Rbp, -8); // canal
+        self.emissor.mov_reg_mem(Reg::Rdx, Reg::Rdx, 16); // cap
+        self.emissor.cmp_reg_reg(Reg::Rcx, Reg::Rdx);
+        let rot_espaco = self.emissor.rotulo_unico("can_esp");
+        self.emissor.jcc_alvo(Cond::L, &rot_espaco);
+        // cresce: newcap = (cap == 0 ? 8 : cap * 2); newbuf = malloc(newcap * 8)
+        self.emissor.mov_reg_mem(Reg::R8, Reg::Rbp, -8);
+        self.emissor.mov_reg_mem(Reg::R8, Reg::R8, 16); // cap
+        self.emissor.test_reg_reg(Reg::R8, Reg::R8);
+        let rot_cap2 = self.emissor.rotulo_unico("can_cap2");
+        self.emissor.jcc_alvo(Cond::Ne, &rot_cap2);
+        self.emissor.mov_reg_imm32(Reg::R8, 8);
+        self.emissor.jmp_alvo(&rot_espaco);
+        self.emissor.rotulo(&rot_cap2);
+        self.emissor.add_reg_reg(Reg::R8, Reg::R8); // cap * 2
+        self.emissor.rotulo(&rot_espaco);
+        self.emissor.mov_mem_reg(Reg::Rbp, -32, Reg::R8); // nova capacidade
+        self.emissor.mov_reg_reg(Reg::Rdi, Reg::R8);
+        self.emissor.shl_reg_imm8(Reg::Rdi, 3);
+        self.emissor.and_reg_imm32(Reg::Rsp, -16i32);
+        self.emissor.call_alvo("__plt_malloc"); // rax = novo buffer
+        self.emissor.mov_mem_reg(Reg::Rbp, -24, Reg::Rax);
+        // copia `len` elementos do buffer antigo para o novo
+        self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rbp, -8); // canal
+        self.emissor.mov_reg_mem(Reg::Rsi, Reg::Rcx, 0); // src = buf antigo
+        self.emissor.mov_reg_mem(Reg::Rdi, Reg::Rbp, -24); // dest = novo
+        self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rcx, 8); // len
+        let rot_cp = self.emissor.rotulo_unico("can_cp");
+        let rot_cp_fim = self.emissor.rotulo_unico("can_cp_fim");
+        self.emissor.rotulo(&rot_cp);
+        self.emissor.test_reg_reg(Reg::Rcx, Reg::Rcx);
+        self.emissor.jcc_alvo(Cond::E, &rot_cp_fim);
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::Rsi, 0);
+        self.emissor.mov_mem_reg(Reg::Rdi, 0, Reg::Rax);
+        self.emissor.add_reg_imm32(Reg::Rsi, 8);
+        self.emissor.add_reg_imm32(Reg::Rdi, 8);
+        self.emissor.dec_reg(Reg::Rcx);
+        self.emissor.jmp_alvo(&rot_cp);
+        self.emissor.rotulo(&rot_cp_fim);
+        // canal->buf = novo; canal->cap = nova capacidade; buf[len] = valor; len++
+        self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rbp, -8); // canal
+        self.emissor.mov_reg_mem(Reg::Rdx, Reg::Rbp, -24); // novo buffer
+        self.emissor.mov_mem_reg(Reg::Rcx, 0, Reg::Rdx);
+        self.emissor.mov_reg_mem(Reg::Rdx, Reg::Rbp, -32); // nova cap
+        self.emissor.mov_mem_reg(Reg::Rcx, 16, Reg::Rdx);
+        self.emissor.mov_reg_mem(Reg::Rdx, Reg::Rcx, 0); // buf
+        self.emissor.mov_reg_mem(Reg::R8, Reg::Rcx, 8); // len
+        self.emissor.mov_reg_mem(Reg::Rsi, Reg::Rbp, -16); // valor
+        self.emissor.mov_reg_reg(Reg::R9, Reg::R8);
+        self.emissor.shl_reg_imm8(Reg::R9, 3);
+        self.emissor.add_reg_reg(Reg::Rdx, Reg::R9);
+        self.emissor.mov_mem_reg(Reg::Rdx, 0, Reg::Rsi); // buf[len] = valor
+        self.emissor.inc_reg(Reg::R8);
+        self.emissor.mov_mem_reg(Reg::Rcx, 8, Reg::R8); // len++
+        self.emissor.rotulo(&rot_fim);
+        self.emissor.leave();
+        self.emissor.ret();
+    }
+
+    /// `_fib_canal_receber(rdi = canal) -> rax = valor`: lê o primeiro elemento
+    /// do buffer; se vazio, suspende a corotina até um `send` entregá-lo.
+    fn emitir_rotina_canal_receber(&mut self) {
+        self.rotulo_auxiliar("_fib_canal_receber");
+        self.emissor.push(Reg::Rbp);
+        self.emissor.mov_reg_reg(Reg::Rbp, Reg::Rsp);
+        self.emissor.bytes(&[0x48, 0x83, 0xEC, 0x10]); // sub rsp, 16
+        self.emissor.mov_mem_reg(Reg::Rbp, -8, Reg::Rdi); // canal
+
+        self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rdi, 8); // len
+        self.emissor.test_reg_reg(Reg::Rcx, Reg::Rcx);
+        let rot_susp = self.emissor.rotulo_unico("can_rec_susp");
+        let rot_cp = self.emissor.rotulo_unico("can_rec_cp");
+        let rot_cp_fim = self.emissor.rotulo_unico("can_rec_cp_fim");
+        let rot_fim = self.emissor.rotulo_unico("can_rec_fim");
+        self.emissor.jcc_alvo(Cond::E, &rot_susp);
+        // Buffer não vazio: v = buf[0]; desloca os demais; len--.
+        self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rdi, 0); // buf
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::Rcx, 0); // v = buf[0]
+        self.emissor.mov_reg_mem(Reg::R8, Reg::Rdi, 8); // len
+        self.emissor.dec_reg(Reg::R8); // len - 1 iterações
+        self.emissor.mov_reg_reg(Reg::Rsi, Reg::Rcx);
+        self.emissor.add_reg_imm32(Reg::Rsi, 8); // src = buf + 1
+        self.emissor.mov_reg_reg(Reg::Rdi, Reg::Rcx); // dest = buf
+        self.emissor.rotulo(&rot_cp);
+        self.emissor.test_reg_reg(Reg::R8, Reg::R8);
+        self.emissor.jcc_alvo(Cond::E, &rot_cp_fim);
+        self.emissor.mov_reg_mem(Reg::Rdx, Reg::Rsi, 0);
+        self.emissor.mov_mem_reg(Reg::Rdi, 0, Reg::Rdx);
+        self.emissor.add_reg_imm32(Reg::Rsi, 8);
+        self.emissor.add_reg_imm32(Reg::Rdi, 8);
+        self.emissor.dec_reg(Reg::R8);
+        self.emissor.jmp_alvo(&rot_cp);
+        self.emissor.rotulo(&rot_cp_fim);
+        self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rbp, -8); // canal
+        self.emissor.mov_reg_mem(Reg::Rdx, Reg::Rcx, 8); // len
+        self.emissor.dec_reg(Reg::Rdx);
+        self.emissor.mov_mem_reg(Reg::Rcx, 8, Reg::Rdx); // len--
+        self.emissor.jmp_alvo(&rot_fim);
+        // Suspenso: canal->esperando = coro_atual; troca para o agendador.
+        self.emissor.rotulo(&rot_susp);
+        self.emitir_global(Reg::Rcx, Self::G_CORO_ATUAL);
+        self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rcx, 0);
+        self.emissor.mov_mem_reg(Reg::Rdi, 24, Reg::Rcx);
+        self.emissor.mov_reg_reg(Reg::Rdi, Reg::Rcx);
+        self.emitir_global(Reg::Rsi, Self::G_CTX_AGEND);
+        self.emissor.call_alvo("_fib_trocar_contexto");
+        // Retomado: o valor entregue está em canal->entregue.
+        self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rbp, -8); // canal
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::Rcx, 32); // entregue
+        self.emissor.rotulo(&rot_fim);
+        self.emissor.leave();
+        self.emissor.ret();
+    }
+
+    /// `_fib_aguardar_todas()`: chamada no fim da main — entrega o controle ao
+    /// agendador até todas as corotinas concluírem (fire-and-forget).
+    fn emitir_rotina_aguardar_todas(&mut self) {
+        self.rotulo_auxiliar("_fib_aguardar_todas");
+        self.emissor.push(Reg::Rbp);
+        self.emissor.mov_reg_reg(Reg::Rbp, Reg::Rsp);
+        let rot_fim = self.emissor.rotulo_unico("ag_todas_fim");
+        self.emitir_global(Reg::Rax, Self::G_VIVAS);
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::Rax, 0);
+        self.emissor.test_reg_reg(Reg::Rax, Reg::Rax);
+        self.emissor.jcc_alvo(Cond::E, &rot_fim);
+        self.emitir_global(Reg::Rax, Self::G_CORO_PRINC);
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::Rax, 0);
+        self.emissor.mov_reg_reg(Reg::Rdi, Reg::Rax);
+        self.emitir_global(Reg::Rsi, Self::G_CTX_AGEND);
+        self.emissor.call_alvo("_fib_trocar_contexto");
+        self.emissor.rotulo(&rot_fim);
         self.emissor.leave();
         self.emissor.ret();
     }

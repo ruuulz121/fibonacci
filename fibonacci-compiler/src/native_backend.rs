@@ -347,6 +347,22 @@ fn montar_elf64(codegen: &NativeCodegen, _entrada: &str) -> Result<Vec<u8>, Stri
                 let endereco = va_rodata + *offset as u64;
                 texto[*pos..*pos + 8].copy_from_slice(&endereco.to_le_bytes());
             }
+            crate::native_asm::Fixup::BssImm { pos, offset } => {
+                if *pos + 8 > texto.len() {
+                    return Err("fixup de global fora do código".to_string());
+                }
+                let endereco = va(off_bss) + *offset as u64;
+                texto[*pos..*pos + 8].copy_from_slice(&endereco.to_le_bytes());
+            }
+            crate::native_asm::Fixup::CodeImm { pos, alvo } => {
+                if *pos + 8 > texto.len() {
+                    return Err("fixup de rótulo fora do código".to_string());
+                }
+                let off = *codegen.codigo_rotulos().get(alvo)
+                    .ok_or_else(|| format!("rótulo '{}' não definido", alvo))?;
+                let endereco = va(0) + off as u64;
+                texto[*pos..*pos + 8].copy_from_slice(&endereco.to_le_bytes());
+            }
         }
     }
 
@@ -609,6 +625,22 @@ fn montar_macho64(codegen: &NativeCodegen, _entrada: &str) -> Result<Vec<u8>, St
                     return Err("fixup de string fora do código".to_string());
                 }
                 let endereco = virtext(off_cstring) + *offset as u64;
+                texto[*pos..*pos + 8].copy_from_slice(&endereco.to_le_bytes());
+            }
+            crate::native_asm::Fixup::BssImm { pos, offset } => {
+                if *pos + 8 > texto.len() {
+                    return Err("fixup de global fora do código".to_string());
+                }
+                let endereco = base_data + off_bss as u64 + *offset as u64;
+                texto[*pos..*pos + 8].copy_from_slice(&endereco.to_le_bytes());
+            }
+            crate::native_asm::Fixup::CodeImm { pos, alvo } => {
+                if *pos + 8 > texto.len() {
+                    return Err("fixup de rótulo fora do código".to_string());
+                }
+                let off = *codegen.codigo_rotulos().get(alvo)
+                    .ok_or_else(|| format!("rótulo '{}' não definido", alvo))?;
+                let endereco = virtext(off) ;
                 texto[*pos..*pos + 8].copy_from_slice(&endereco.to_le_bytes());
             }
         }
@@ -983,7 +1015,7 @@ fn montar_pe64(codegen: &NativeCodegen, _entrada: &str) -> Result<Vec<u8>, Strin
         return Err("gerador nativo não finalizado".to_string());
     }
 
-    let texto = codegen.codigo_bytes();
+    let mut texto = codegen.codigo_bytes().to_vec();
     let rodata = codegen.rodata_bytes();
     let dados = codegen.dados_bytes();
     let bss_size = codegen.tamanho_bss();
@@ -1016,6 +1048,58 @@ fn montar_pe64(codegen: &NativeCodegen, _entrada: &str) -> Result<Vec<u8>, Strin
     let rva_data = rva_rdata + vsize_rdata;
     let rva_bss = rva_data + vsize_data;
     let size_of_image = rva_bss + vsize_bss;
+
+    // Aplica os fixups (o PE é não-PIE: endereços absolutos com ImageBase fixo).
+    {
+        let va_text = BASE + rva_text;
+        let va_rdata = BASE + rva_rdata;
+        let va_bss = BASE + rva_bss;
+        let plt_off_map = codegen.rotulos_plt();
+        for fixup in codegen.codigo_fixups() {
+            match fixup {
+                crate::native_asm::Fixup::Rel32 { pos, alvo } => {
+                    let alvo_off = if let Some(off) = codegen.codigo_rotulos().get(alvo) {
+                        *off as i64
+                    } else if let Some(off) = plt_off_map.get(alvo) {
+                        (text_len + *off) as i64
+                    } else {
+                        return Err(format!("referência a rótulo não definido: '{}'", alvo));
+                    };
+                    let rel = alvo_off - (*pos as i64 + 4);
+                    if rel < i32::MIN as i64 || rel > i32::MAX as i64 {
+                        return Err(format!("salto relativo fora do alcance para '{}'", alvo));
+                    }
+                    if *pos + 4 > texto.len() {
+                        return Err("fixup de salto fora do código".to_string());
+                    }
+                    texto[*pos..*pos + 4].copy_from_slice(&(rel as i32).to_le_bytes());
+                }
+                crate::native_asm::Fixup::StringImm { pos, offset } => {
+                    if *pos + 8 > texto.len() {
+                        return Err("fixup de string fora do código".to_string());
+                    }
+                    let endereco = va_rdata + *offset as u64;
+                    texto[*pos..*pos + 8].copy_from_slice(&endereco.to_le_bytes());
+                }
+                crate::native_asm::Fixup::BssImm { pos, offset } => {
+                    if *pos + 8 > texto.len() {
+                        return Err("fixup de global fora do código".to_string());
+                    }
+                    let endereco = va_bss + *offset as u64;
+                    texto[*pos..*pos + 8].copy_from_slice(&endereco.to_le_bytes());
+                }
+                crate::native_asm::Fixup::CodeImm { pos, alvo } => {
+                    if *pos + 8 > texto.len() {
+                        return Err("fixup de rótulo fora do código".to_string());
+                    }
+                    let off = *codegen.codigo_rotulos().get(alvo)
+                        .ok_or_else(|| format!("rótulo '{}' não definido", alvo))?;
+                    let endereco = va_text + off as u64;
+                    texto[*pos..*pos + 8].copy_from_slice(&endereco.to_le_bytes());
+                }
+            }
+        }
+    }
 
     // Offsets no arquivo.
     let off_text = alinhar_arquivo(SEC_ALIGN as u64);
@@ -1114,7 +1198,7 @@ fn montar_pe64(codegen: &NativeCodegen, _entrada: &str) -> Result<Vec<u8>, Strin
     while saida.len() < off_text as usize {
         saida.push(0);
     }
-    saida.extend_from_slice(texto);
+    saida.extend_from_slice(&texto);
 
     // Padding até off_rdata.
     while saida.len() < off_rdata as usize {

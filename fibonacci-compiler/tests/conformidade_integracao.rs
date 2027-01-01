@@ -657,7 +657,7 @@ fn main(): Unit {
 
 // ===== Canais CSP =====
 
-teste_vm_com_nativo_nao_suportado!(
+teste_conformidade!(
     canal_envio_recebimento,
     r#"
 package t;
@@ -671,9 +671,39 @@ fn main(): Unit {
 "#
 );
 
+teste_conformidade!(
+    canal_produtor_consumidor,
+    r#"
+package t;
+async fn produtor(c: Chan<i32>): Unit {
+    send(c, 10);
+    send(c, 20);
+    send(c, 30);
+}
+fn main(): Unit {
+    let c = canal_novo();
+    let p = produtor(c);
+    let v1 = recv(c);
+    print("v1=");
+    print(v1);
+    print("\n");
+    let v2 = recv(c);
+    print("v2=");
+    print(v2);
+    print("\n");
+    let v3 = recv(c);
+    print("v3=");
+    print(v3);
+    print("\n");
+    let fim_p = await p;
+    print("produtor concluído\n");
+}
+"#
+);
+
 // ===== Async/Await =====
 
-teste_vm_com_nativo_nao_suportado!(
+teste_conformidade!(
     async_await_basico,
     r#"
 package t;
@@ -689,7 +719,7 @@ fn main(): Unit {
 "#
 );
 
-teste_vm_com_nativo_nao_suportado!(
+teste_conformidade!(
     async_multiplas,
     r#"
 package t;

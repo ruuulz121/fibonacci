@@ -1,6 +1,6 @@
 # fibonacci
 
-Linguagem de programação fibonacci e seu compilador `fib` (versão **0.14.0**), escritos em Rust usando apenas a biblioteca padrão (`std`).
+Linguagem de programação fibonacci e seu compilador `fib` (versão **0.15.0**), escritos em Rust usando apenas a biblioteca padrão (`std`).
 
 ## Recursos
 
@@ -62,6 +62,7 @@ Consulte `documentacao/01-introducao.md` e `fibonacci-compiler/FERRAMENTAS.md` p
 
 ## Changelog resumido
 
+- **v0.15.0** — **Escalonador de corotinas no nativo**: `async/await` (troca de contexto manual, pilha de 256 KiB por corotina, futuros com rendezvous, fire-and-forget) e **canais CSP** (`send`/`recv` com suspensão); TODOS os 23 testes de conformidade executam o binário nativo, 89 no total.
 - **v0.14.0** — Dispatch de **traits/`impl`** no **nativo** (`obj.metodo(args)`, despacho estático `Tipo.metodo`), campos float em structs e **concatenação de float** (`"x=" + 0.3`); conformidade estrita ampliada para 19 testes, 88 no total.
 - **v0.13.0** — `array_tamanho`/`array_empurrar` (semântica de valor, como na VM) e structs/arrays (`Vec<T>`) como **parâmetro/retorno** no **nativo**; conformidade estrita ampliada para 17 testes, 86 no total. Concatenação de float no nativo fica para o próximo passo (exige *shortest round-trip* para paridade exata).
 - **v0.12.0** — `try/handle` e `?` no **nativo** via unwinding em tempo de compilação (captura divisão por zero, índice fora dos limites e `?` em nulo; erro não capturado encerra com mensagem no stderr); conformidade estrita ampliada para 15 testes, 84 no total.
@@ -97,10 +98,10 @@ O projeto segue [Semantic Versioning](https://semver.org/): `MAJOR.MINOR.PATCH`
 | **MINOR** | `0.5.6` → `0.6.0` | Adiciona recurso novo sem quebrar nada (ex: `while`, `ler_linha`) |
 | **PATCH** | `0.5.6` → `0.5.7` | Apenas correção de bugs ou documentação (ex: consertar divisão por zero) |
 
-## Status real dos recursos (v0.14.0)
+## Status real dos recursos (v0.15.0)
 
 Auditoria completa com testes em [`documentacao/13-status-funcionalidades.md`](documentacao/13-status-funcionalidades.md).
-Resumo do que **funciona de verdade** (88 testes automatizados passando):
+Resumo do que **funciona de verdade** (89 testes automatizados passando):
 
 - ✅ Funções, `print`/`println`, `if/else if/else`, `while`, `loop`, **`break`/`continue`**
 - ✅ **`match`** com literais, curinga `_` e identificadores — na VM **e no nativo**
@@ -108,29 +109,29 @@ Resumo do que **funciona de verdade** (88 testes automatizados passando):
 - ✅ **Structs** (`struct`, criação, acesso a campos) na VM **e no nativo**
 - ✅ **`try/handle` com captura real de erros** — `handle e => { ... }` vincula a mensagem; na VM **e no nativo** (divisão por zero, índice fora dos limites, `?` em nulo)
 - ✅ **Operador `?`** — propaga `Null` como erro capturável; na VM **e no nativo**
-- ✅ **Corrotinas `async/await`** executando na VM (escalonador cooperativo)
-- ✅ **Canais CSP** (`canal_novo`, `send`, `recv`) com rendezvous real (na VM)
+- ✅ **Corrotinas `async/await`** executando na VM **e no nativo** (escalonador de corotinas com troca de contexto manual, futuros com rendezvous, fire-and-forget)
+- ✅ **Canais CSP** (`canal_novo`, `send`, `recv`) com rendezvous real na VM **e no nativo** (`recv` suspende a corotina até um `send`)
 - ✅ **Traits/`impl`** funcionais na VM (dispatch via `ChamarMetodo`) **e no nativo** (despacho estático `Tipo.metodo`)
 - ✅ **Módulos multi-arquivo** (`import`, `from ... import`, alias, `pub`, namespace `::`) e **compilação incremental** (cache de AST e de artefatos)
 - ✅ Concatenação de strings (`"Olá, " + nome`, `"v=" + 7`, `"b=" + true`, `"x=" + 0.3`) na VM **e no nativo**, `ler_linha()`, `string_para_inteiro`, `inteiro_para_string`
 - ✅ **FFI C real** (`extern "C"`) na VM (dlopen/dlsym) e no compilador nativo
 - ✅ Compilação nativa x86_64: Linux (ELF64), macOS (Mach-O), Windows (PE32+)
-- ✅ **Conformidade VM × nativo verificada por execução real**: os binários nativo **executam** e a suíte compara stdout **e** código de saída com a VM (funções, controle, aritmética, float, strings, `match`, arrays, structs, concatenação, `try/handle`, `?`, traits/`impl`, módulos)
+- ✅ **Conformidade VM × nativo verificada por execução real**: TODOS os 23 testes de conformidade executam o binário nativo e comparam stdout **e** código de saída com a VM (funções, controle, aritmética, float, strings, `match`, arrays, structs, concatenação, `try/handle`, `?`, traits/`impl`, `async/await`, canais, módulos)
 
 O que ainda é **parcial ou inexistente** (sem anúncio inflado):
 
-- ⚠️ **Nativo ainda não gera**: canais, `async/await` (exigem o escalonador de corrotinas — último grande bloco do runtime)
+- ⚠️ O runtime de corotinas nativas cobre o modelo cooperativo da VM (suspensão em `await`/`recv`); não há `dormir()`/sleep nem paralelismo real (uma corotina por vez, como na VM)
 - ⚠️ Sem `dormir()`/sleep nativo; interleaving de corrotinas só em pontos de bloqueio
 - ⚠️ Captura de erros não traversa frames (função chamada dentro de `try` propaga como erro de execução)
 - ⚠️ Closures/upvalues: opcodes registrados mas "não implementado" na VM
 - ⚠️ GC generacional acoplado aos valores não existe — e não é necessário: posse/`Rc` liberam os valores e os registros canais/futuros têm mark-and-sweep próprio; `gc.rs` é um heap experimental standalone
 - ⚠️ Traits/generics: parser e verificação de `impl Trait for Tipo` existem, mas generics não são verificados. JIT: não existe.
 
-## Limitações conhecidas da v0.14.0
+## Limitações conhecidas da v0.15.0
 
-- Desenvolvido e validado em **macOS x86_64** (o binário nativo macOS agora executa e passa na conformidade estrita). Os binários para Linux (ELF) e Windows (PE32+) são gerados no cross-compile, mas a execução só foi verificada por build; teste no destino antes de produção.
+- Desenvolvido e validado em **macOS x86_64** (o binário nativo macOS executa e passa na conformidade estrita completa). Os binários para Linux (ELF) e Windows (PE32+) são gerados no cross-compile; teste no destino antes de produção.
 - Binários nativos gerados em uma plataforma não rodam em outra; execute `fib run` para portabilidade ou compile no alvo desejado.
 - VM: sem mistura de argumentos inteiros/ponteiros e flutuantes na mesma chamada FFI variádica.
-- Nativo: sem argumentos na pilha, sem `argc`/`argv`, sem `enum`/globais/canais/`async`. `match`, arrays, structs (criação + campo) desde a v0.11.0, `try/handle`/`?` desde a v0.12.0, `array_tamanho`/`array_empurrar` + structs/arrays como parâmetro/retorno desde a v0.13.0 e dispatch de traits + concatenação de float desde a v0.14.0 são gerados.
+- Nativo: sem argumentos na pilha, sem `argc`/`argv`, sem `enum`/globais mutáveis. `match`, arrays, structs (criação + campo) desde a v0.11.0, `try/handle`/`?` desde a v0.12.0, `array_tamanho`/`array_empurrar` + structs/arrays como parâmetro/retorno desde a v0.13.0, dispatch de traits + concatenação de float desde a v0.14.0 e `async/await` + canais desde a v0.15.0 são gerados.
 - Canais: sempre síncronos (`canal_novo()` sem capacidade); `recv` tipado como `Unit`.
 - Módulos: `pub const` com valor literal é inlinado; constantes não literais e globais mutáveis entre módulos não são suportadas no nativo.

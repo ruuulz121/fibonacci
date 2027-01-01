@@ -67,6 +67,12 @@ pub enum Fixup {
     Rel32 { pos: usize, alvo: String },
     /// Imediato de 64 bits em `pos` que deve receber `va_rodata + offset`.
     StringImm { pos: usize, offset: usize },
+    /// Imediato de 64 bits em `pos` que deve receber o endereço virtual de um
+    /// global no BSS (`base_bss + offset`).
+    BssImm { pos: usize, offset: usize },
+    /// Imediato de 64 bits em `pos` que deve receber o endereço virtual
+    /// absoluto de um rótulo de código.
+    CodeImm { pos: usize, alvo: String },
 }
 
 /// Emissor de código com rótulos simbólicos e fixups.
