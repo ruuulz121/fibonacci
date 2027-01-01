@@ -1,6 +1,6 @@
 # fibonacci
 
-Linguagem de programação fibonacci e seu compilador `fib` (versão **0.19.0**), escritos em Rust usando apenas a biblioteca padrão (`std`).
+Linguagem de programação fibonacci e seu compilador `fib` (versão **0.20.0**), escritos em Rust usando apenas a biblioteca padrão (`std`).
 
 ## Recursos
 
@@ -68,6 +68,7 @@ Consulte `documentacao/01-introducao.md` e `fibonacci-compiler/FERRAMENTAS.md` p
 
 ## Changelog resumido
 
+- **v0.20.0** — **Captura de erros entre frames (unwinding)** nos dois backends: VM desempilha frames e propaga ao chamador (`chamador` no frame); nativo com `_fib_error` + registro global de blocos `try` percorrendo a cadeia de `rbp`; corrotinas são fronteiras (erro não capturado em corrotina = erro do programa). 6 testes estritos novos (31 estritos, 111 testes).
 - **v0.19.0** — **Fase 2: módulo `fs` na VM** (`ler_arquivo`/`escrever_arquivo`/`existe` via `std::fs`, erros capturáveis com `try/handle`; nativo dá erro claro); 104 testes.
 - **v0.18.0** — **Fase 1 (time): `time::agora(): i64`** — primeiro built-in com namespace (mecanismo da Fase 0 validado de ponta a ponta); VM (`SystemTime`) e nativo (`gettimeofday`: syscall 96 no ELF freestanding, libSystem via PLT no Mach-O); conformidade por invariantes (25 estritos, 97 testes). `time::dormir` aguarda definição de semântica (suspensão de corotina).
 - **v0.17.1** — **Fase 0: registro genérico de built-ins** (`src/builtins.rs`: tabela única consultada por type checker, compilador e VM; ids estáveis; resolução `modulo::funcao` → built-in `"modulo.funcao"` como fallback, sem alterar imports de usuário); 96 testes.
@@ -109,16 +110,16 @@ O projeto segue [Semantic Versioning](https://semver.org/): `MAJOR.MINOR.PATCH`
 | **MINOR** | `0.5.6` → `0.6.0` | Adiciona recurso novo sem quebrar nada (ex: `while`, `ler_linha`) |
 | **PATCH** | `0.5.6` → `0.5.7` | Apenas correção de bugs ou documentação (ex: consertar divisão por zero) |
 
-## Status real dos recursos (v0.19.0)
+## Status real dos recursos (v0.20.0)
 
 Auditoria completa com testes em [`documentacao/13-status-funcionalidades.md`](documentacao/13-status-funcionalidades.md).
-Resumo do que **funciona de verdade** (104 testes automatizados passando):
+Resumo do que **funciona de verdade** (111 testes automatizados passando):
 
 - ✅ Funções, `print`/`println`, `if/else if/else`, `while`, `loop`, **`break`/`continue`**
 - ✅ **`match`** com literais, curinga `_` e identificadores — na VM **e no nativo**
 - ✅ **Arrays** (`[...]`, `arr[i]`, `array_tamanho`, `array_empurrar`) na VM **e no nativo**; structs/arrays como parâmetro/retorno no nativo
 - ✅ **Structs** (`struct`, criação, acesso a campos) na VM **e no nativo**
-- ✅ **`try/handle` com captura real de erros** — `handle e => { ... }` vincula a mensagem; na VM **e no nativo** (divisão por zero, índice fora dos limites, `?` em nulo)
+- ✅ **`try/handle` com captura real de erros** — `handle e => { ... }` vincula a mensagem; na VM **e no nativo** (divisão por zero, índice fora dos limites, `?` em nulo); **desde a v0.20.0 a captura atravessa frames** (erro em função chamada dentro de `try` é capturado pelo chamador — unwinding nos dois backends; corrotinas são fronteiras: erro não capturado em corrotina encerra o programa)
 - ✅ **Operador `?`** — propaga `Null` como erro capturável; na VM **e no nativo**
 - ✅ **Corrotinas `async/await`** executando na VM **e no nativo** (escalonador de corotinas com troca de contexto manual, futuros com rendezvous, fire-and-forget)
 - ✅ **Canais CSP** (`canal_novo`, `send`, `recv`) com rendezvous real na VM **e no nativo** (`recv` suspende a corotina até um `send`)
@@ -130,17 +131,16 @@ Resumo do que **funciona de verdade** (104 testes automatizados passando):
 - ⚠️ `ler_linha()`, `string_para_inteiro`, `inteiro_para_string`: **na VM** — o backend nativo ainda não gera chamadas explícitas a essas três (lacuna pré-existente documentada em `13-status`); a conversão implícita via `+` funciona nos dois
 - ✅ **FFI C real** (`extern "C"`) na VM (dlopen/dlsym) e no compilador nativo
 - ✅ Compilação nativa x86_64: Linux (**ELF64 estático freestanding**), macOS (Mach-O), Windows (PE32+)
-- ✅ **Conformidade VM × nativo verificada por execução real**: TODOS os 24 testes de conformidade executam o binário nativo e comparam stdout **e** código de saída com a VM (funções, controle, aritmética, float, strings, `match`, arrays, structs, concatenação, `try/handle`, `?`, traits/`impl`, `async/await`, canais, `dormir`, módulos)
+- ✅ **Conformidade VM × nativo verificada por execução real**: TODOS os 31 testes de conformidade executam o binário nativo e comparam stdout **e** código de saída com a VM (funções, controle, aritmética, float, strings, `match`, arrays, structs, concatenação, `try/handle` com captura entre frames, `?`, traits/`impl`, `async/await`, canais, `dormir`, `time::agora`, módulos)
 
 O que ainda é **parcial ou inexistente** (sem anúncio inflado):
 
 - ⚠️ O runtime de corotinas cobre o modelo cooperativo (suspensão em `await`/`recv`/`dormir`); não há paralelismo real (threads) — uma corotina por vez, por decisão de design da linguagem
-- ⚠️ Captura de erros não traversa frames (função chamada dentro de `try` propaga como erro de execução)
 - ⚠️ Closures/upvalues: opcodes registrados mas "não implementado" na VM
 - ⚠️ GC generacional acoplado aos valores não existe — e não é necessário: posse/`Rc` liberam os valores e os registros canais/futuros têm mark-and-sweep próprio; `gc.rs` é um heap experimental standalone
 - ⚠️ Traits/generics: parser e verificação de `impl Trait for Tipo` existem, mas generics não são verificados. JIT: não existe.
 
-## Limitações conhecidas da v0.19.0
+## Limitações conhecidas da v0.20.0
 
 - Desenvolvido e validado em **macOS x86_64** (o binário nativo macOS executa e passa na conformidade estrita completa). Os binários para Linux (ELF estático) e Windows (PE32+) são gerados no cross-compile; o ELF foi validado estruturalmente (ET_EXEC, sem PT_INTERP/PT_DYNAMIC, desmontagem conferida) mas **não executado aqui** — teste no destino antes de produção.
 - Heap nativo (Linux) é **bump allocator sobre `mmap` (64 MiB), sem `free`/GC**: laços que alocam repetidamente (ex: `array_empurrar` em loop longo) podem esgotá-lo — o programa aborta com "fib: heap esgotado" em vez de corromper memória. A VM não tem esse limite (posse/`Rc` liberam valores).

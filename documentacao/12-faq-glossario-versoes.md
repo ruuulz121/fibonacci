@@ -52,11 +52,43 @@ O projeto segue versionamento semântico simplificado (`MAJOR.MINOR.PATCH`):
 - **MINOR**: novos recursos retrocompatíveis.
 - **PATCH**: correções de bugs retrocompatíveis.
 
-Versão atual: **0.19.0** (pré-lançamento, API instável).
+Versão atual: **0.20.0** (pré-lançamento, API instável).
 
 ## 12.4 Changelog
 
-### v0.19.0 (atual) — Fase 2: módulo `fs` na VM
+### v0.20.0 (atual) — captura de erros entre frames (unwinding)
+
+- **`try/handle` agora captura erros de função chamada dentro do bloco** —
+  a limitação "captura não traversa frames" (presente desde a v0.12.0) foi
+  eliminada nos dois backends, com paridade estrita:
+  - **VM**: o loop de execução desempilha frames e propaga o erro ao
+    chamador até um handler registrado; o campo `chamador` no `Frame` é
+    necessário porque corrotinas suspensas ficam intercaladas na pilha de
+    frames (o topo não é necessariamente o chamador). Handlers do frame
+    removido são limpos (mesmo critério do `RetornarFuncao`).
+  - **Nativo**: `_fib_error(rdi = msg)` percorre a cadeia de `rbp`
+    consultando `__registro_tries` (registro global no fim do código:
+    `{inicio, fim, handler, msg_off}` por bloco `try`, endereços absolutos
+    via fixups `CodeImm`). Sites de erro sem `try` no frame passam a chamar
+    `_fib_error` (antes: `_fib_abort` direto). `_fib_abort` é sempre
+    emitido (alvo final sem handler).
+  - **Corrotinas são fronteiras**: erro não capturado dentro de corrotina é
+    erro do programa (exit 1, mensagem no stderr) — o trampolim nativo
+    encerra a cadeia com `rbp = 0` (o rbp herdado da troca de contexto não
+    pertence à pilha da corrotina); a VM devolve o erro do `executar`.
+  - `return` dentro de `try`: handlers do frame são limpos no retorno
+    normal (VM já fazia; nativo não registra handlers em runtime).
+- Testes: 6 estritos novos (`captura_erro_entre_frames`,
+  `handler_mais_proximo_captura`, `try_com_retorno_dentro`,
+  `corrotina_captura_interna`, `erro_nao_capturado_encerra` e
+  `corrotina_erro_nao_capturado` — novo macro
+  `teste_conformidade_erro` compara stdout + exit code de programas que
+  falham) + `interrogacao_entre_frames` (VM-only, `?` via
+  `string_para_inteiro`). **31 estritos, 111 testes**.
+
+## 12.4 Changelog
+
+### v0.19.0 (entregue) — Fase 2: módulo `fs` na VM
 
 - **`fs::ler_arquivo(caminho: string): string`**, **`fs::escrever_arquivo(caminho,
   conteudo: string): Unit`** e **`fs::existe(caminho: string): bool`** —

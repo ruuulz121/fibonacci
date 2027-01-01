@@ -198,6 +198,41 @@ fn main(): Unit {
     assert!(stdout.contains("ok: 42"), "stdout: {}", stdout);
 }
 
+#[test]
+fn interrogacao_entre_frames() {
+    // `?` propaga Null como erro; com unwinding entre frames (v0.20.0) o
+    // erro levantado numa função chamada dentro de `try` é capturado pelo
+    // handler do frame chamador. VM-only: `string_para_inteiro` não existe
+    // no backend nativo (fonte de Null portável hoje).
+    let fonte = r#"
+package t;
+fn talvez(texto: string): i64 {
+    let n = string_para_inteiro(texto)?;
+    return n;
+}
+fn main(): Unit {
+    try {
+        print(talvez("abc"));
+        print("nunca chega\n");
+    } handle e => {
+        print("pegou: ");
+        print(e);
+        print("\n");
+    }
+    print("fim\n");
+}
+"#;
+    let (ok, stdout, stderr) = executar_fonte(fonte);
+    assert!(ok, "falhou: {}", stderr);
+    assert!(
+        stdout.contains("pegou: valor nulo propagado com '?'"),
+        "stdout: {}",
+        stdout
+    );
+    assert!(stdout.contains("fim"), "stdout: {}", stdout);
+    assert!(!stdout.contains("nunca chega"), "stdout: {}", stdout);
+}
+
 // ===== break / continue =====
 
 #[test]

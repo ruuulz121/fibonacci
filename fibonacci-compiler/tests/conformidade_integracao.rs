@@ -216,6 +216,36 @@ Nativo: {:?}",
     };
 }
 
+/// Conformidade estrita para programas que TERMINAM COM ERRO: VM e nativo
+/// devem falhar (código de saída ≠ 0), com o MESMO stdout e o MESMO código
+/// de saída. Usada para erros não capturados (unwinding entre frames).
+macro_rules! teste_conformidade_erro {
+    ($nome:ident, $codigo:expr) => {
+        #[test]
+        fn $nome() {
+            let r = executar_fonte($codigo);
+            assert!(!r.vm_ok, "VM deveria falhar (exit code: {:?})", r.vm_code);
+            assert!(
+                r.nativo_compilou,
+                "Compilação nativa falhou. stderr: {}",
+                r.compilacao_stderr
+            );
+            assert!(r.nativo_executou, "Nativo deveria executar e falhar.");
+            assert_eq!(
+                r.vm_stdout, r.nativo_stdout,
+                "Divergência de stdout.\nVM: {:?}\nNativo: {:?}",
+                r.vm_stdout, r.nativo_stdout
+            );
+            assert_eq!(
+                r.vm_code, r.nativo_code,
+                "Divergência de código de saída.\nVM: {:?}\nNativo: {:?}",
+                r.vm_code, r.nativo_code
+            );
+            assert_ne!(r.vm_code, Some(0));
+        }
+    };
+}
+
 /// Testes de recursos ainda não gerados no backend nativo: a VM deve executar
 /// corretamente e o compilador nativo deve falhar com diagnóstico claro
 /// (nunca silenciosamente ou com panic).
@@ -698,6 +728,112 @@ fn main(): Unit {
     print("pos=" + (a > 0) + "\n");
     print("mono=" + (b >= a) + "\n");
     print("grandeza=" + (a > 1000000000000) + "\n");
+}
+"#
+);
+
+// ===== captura de erros ENTRE frames (unwinding, v0.20.0) =====
+
+teste_conformidade!(
+    captura_erro_entre_frames,
+    r#"
+package t;
+fn divide(a: i32, b: i32): i32 {
+    return a / b;
+}
+fn nivel2(): i32 { return divide(1, 0); }
+fn nivel1(): i32 { return nivel2(); }
+fn main(): Unit {
+    try {
+        print(nivel1());
+    } handle e => {
+        print("capturado: " + e + "\n");
+    }
+    print("depois\n");
+}
+"#
+);
+
+teste_conformidade!(
+    handler_mais_proximo_captura,
+    r#"
+package t;
+fn explode(): i32 { return 1 / 0; }
+fn fundo(): i32 { return explode(); }
+fn meio(): i32 {
+    try {
+        print(fundo());
+    } handle e => {
+        print("meio pegou: " + e + "\n");
+    }
+    return -1;
+}
+fn main(): Unit {
+    print(meio());
+    print("\nfim\n");
+}
+"#
+);
+
+teste_conformidade!(
+    try_com_retorno_dentro,
+    r#"
+package t;
+fn f(): i32 {
+    try {
+        return 42;
+    } handle e => {
+        return -1;
+    }
+}
+fn main(): Unit {
+    print("f=" + f() + "\n");
+}
+"#
+);
+
+teste_conformidade!(
+    corrotina_captura_interna,
+    r#"
+package t;
+async fn tarefa(): i32 {
+    try {
+        let x = 1 / 0;
+        return x;
+    } handle e => {
+        return -1;
+    }
+}
+fn main(): Unit {
+    let f = tarefa();
+    let r = await f;
+    print("r=" + r + "\n");
+}
+"#
+);
+
+teste_conformidade_erro!(
+    erro_nao_capturado_encerra,
+    r#"
+package t;
+fn explode(): i32 { return 1 / 0; }
+fn main(): Unit {
+    print("antes\n");
+    print(explode());
+}
+"#
+);
+
+teste_conformidade_erro!(
+    corrotina_erro_nao_capturado,
+    r#"
+package t;
+async fn tarefa(): i32 { return 1 / 0; }
+fn main(): Unit {
+    print("antes\n");
+    let f = tarefa();
+    let r = await f;
+    print(r);
 }
 "#
 );

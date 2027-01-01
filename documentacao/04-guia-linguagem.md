@@ -482,9 +482,13 @@ print("o programa continua\n");
 **Erros capturáveis hoje**: índice de array/string fora dos limites, divisão por
 zero e erros de tipo em runtime (aritmética com não-numéricos etc.).
 
-**Limitações (v0.8.0)**: a captura acontece no mesmo frame (erro dentro de
-função chamada pelo `try` propaga como erro de execução); `try/handle` ainda
-não é gerado em código nativo (o compilador reporta erro claro).
+**Captura entre frames (desde a v0.20.0)**: erros atravessam frames — um erro
+dentro de função chamada pelo `try` é capturado pelo handler do frame
+chamador (o handler mais próximo vence; na VM o unwind desempilha frames, no
+nativo `_fib_error` percorre a cadeia de `rbp`). `try/handle` é gerado em
+código nativo desde a v0.12.0. Erro sem handler em lugar nenhum encerra o
+programa com a mensagem no stderr (código 1). **Corrotinas são fronteiras**:
+erro não capturado dentro de corrotina é erro do programa.
 
 ### Operador `?` (propagação)
 

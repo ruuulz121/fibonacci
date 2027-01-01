@@ -126,12 +126,28 @@ struct VarLocal {
 
 /// Contexto de um `try` ativo durante a compilação do seu bloco. Erros
 /// levantados dentro do bloco saltam diretamente para `handler_label`
-/// (unwinding em tempo de compilação, igual à semântica "mesmo frame" da VM).
+/// (unwinding em tempo de compilação, mesmo frame). Erros sem `try` ativo
+/// no frame vão para `_fib_error`, que procura handlers nos frames
+/// chamadores (unwinding entre frames) usando o `RegistroTry` abaixo.
 #[derive(Debug, Clone)]
 struct TryCtx {
     handler_label: String,
     /// Slot que recebe o ponteiro da mensagem de erro antes do salto.
     msg_slot: usize,
+}
+
+/// Entrada do registro global de blocos `try` (unwinding entre frames).
+/// Cada bloco `try` compilado gera uma entrada: o intervalo de código
+/// `[inicio, fim)` do bloco, o rótulo do handler e o offset (relativo a
+/// `rbp`) do slot que recebe a mensagem. `_fib_error` percorre a cadeia
+/// de `rbp` e, para o PC corrente (ou o endereço de retorno do chamador),
+/// consulta este registro para encontrar o handler mais próximo.
+#[derive(Debug, Clone)]
+struct RegistroTry {
+    inicio: String,
+    fim: String,
+    handler: String,
+    msg_off: i64,
 }
 
 /// Gerador de código nativo x86_64 + empacotador ELF64 / Mach-O.
@@ -161,6 +177,9 @@ pub struct NativeCodegen {
     pilha_lacos_nativos: Vec<(String, String)>,
     /// Pilha de `try` ativos (unwinding de erro em tempo de compilação).
     pilha_tries: Vec<TryCtx>,
+    /// Registro global de blocos `try` (unwinding entre frames em runtime,
+    /// via `_fib_error`): uma entrada por bloco compilado.
+    registro_tries: Vec<RegistroTry>,
     /// Marcado quando algum erro é levantado sem `try` capturando (exige
     /// `_fib_abort` para encerrar o programa com a mensagem, como na VM).
     precisa_abort: bool,
@@ -210,6 +229,7 @@ impl NativeCodegen {
             formato,
             pilha_lacos_nativos: Vec::new(),
             pilha_tries: Vec::new(),
+            registro_tries: Vec::new(),
             precisa_abort: false,
             usou_array_empurrar: false,
             usou_float_para_string: false,
@@ -1893,11 +1913,14 @@ impl NativeCodegen {
         Ok(cat)
     }
 
-    /// `try { BLOCO } handle e => { H } else { S }`: unwinding em tempo de
-    /// compilação. Erros levantados no BLOCO saltam para o handler (mesma
-    /// semântica "mesmo frame" da VM). Em sucesso, pula o handler. Sem
-    /// `handle`, o `else` é o fallback de erro (como na VM); sem nenhum dos
-    /// dois, o erro é engolido.
+    /// `try { BLOCO } handle e => { H } else { S }`: erros levantados no
+    /// BLOCO saltam para o handler (unwinding em tempo de compilação, mesmo
+    /// frame); o intervalo de código do bloco também entra no registro
+    /// global de tries (`__registro_tries`), que `_fib_error` consulta para
+    /// capturar erros levantados em frames chamados a partir daqui
+    /// (unwinding entre frames). Em sucesso, pula o handler. Sem `handle`,
+    /// o `else` é o fallback de erro (como na VM); sem nenhum dos dois, o
+    /// erro é engolido.
     fn compilar_try(
         &mut self,
         bloco: &Bloco,
@@ -1910,11 +1933,25 @@ impl NativeCodegen {
         let msg_slot = self.novo_slot();
         let slot_resultado = self.novo_slot();
 
-        // Caminho de sucesso: compila o bloco com o try ativo.
+        // Caminho de sucesso: compila o bloco com o try ativo. O intervalo
+        // [rot_inicio, rot_fim_bloco) vai para o registro global de tries —
+        // é o que `_fib_error` consulta para unwinding entre frames (um erro
+        // num callee sem handler encontra este bloco pelo endereço de
+        // retorno da chamada).
+        let rot_inicio = self.emissor.rotulo_unico("try_ini");
+        self.emissor.rotulo(&rot_inicio);
         self.pilha_tries.push(TryCtx { handler_label: handler_label.clone(), msg_slot });
         let cat_corpo = self.compilar_bloco(bloco)?;
         self.armazenar_slot(slot_resultado, cat_corpo);
         self.pilha_tries.pop();
+        let rot_fim_bloco = self.emissor.rotulo_unico("try_fim_bloco");
+        self.emissor.rotulo(&rot_fim_bloco);
+        self.registro_tries.push(RegistroTry {
+            inicio: rot_inicio,
+            fim: rot_fim_bloco,
+            handler: handler_label.clone(),
+            msg_off: desloc_slot(msg_slot) as i64,
+        });
         self.emissor.jmp_alvo(&rot_fim);
 
         // Caminho de erro: a mensagem está em msg_slot.
@@ -2272,8 +2309,10 @@ impl NativeCodegen {
 
     /// Levanta um erro capturável com a mensagem `msg` (iguais às mensagens da
     /// VM). Com um `try` ativo no escopo, emite o salto direto ao handler
-    /// (unwinding em tempo de compilação); sem `try`, emite chamada a
-    /// `_fib_abort`, que imprime a mensagem e encerra o programa (como a VM).
+    /// (unwinding em tempo de compilação, mesmo frame); sem `try` ativo,
+    /// chama `_fib_error`, que procura handlers nos frames chamadores
+    /// (unwinding entre frames) e, sem handler na cadeia, cai em
+    /// `_fib_abort` — encerrando o programa com a mensagem (como a VM).
     fn emitir_levantar_erro(&mut self, msg: &str) {
         if let Some(ctx) = self.pilha_tries.last() {
             let handler = ctx.handler_label.clone();
@@ -2285,7 +2324,7 @@ impl NativeCodegen {
             self.precisa_abort = true;
             self.emitir_string_ptr(Reg::Rax, msg);
             self.emissor.mov_reg_reg(Reg::Rdi, Reg::Rax);
-            self.emissor.call_alvo("_fib_abort");
+            self.emissor.call_alvo("_fib_error");
         }
     }
 
@@ -2573,9 +2612,14 @@ impl NativeCodegen {
             self.emitir_rotina_fib_alloc();
             self.emitir_rotina_fib_calloc();
         }
-        if self.precisa_abort {
-            self.emitir_rotina_fib_abort();
-        }
+        // `_fib_abort` é sempre emitido: `_fib_error` (unwinding entre
+        // frames) cai nele quando nenhum handler encontra o erro.
+        self.emitir_rotina_fib_abort();
+        // Unwinding entre frames: `_fib_error` + registro de blocos try
+        // (sempre emitidos — sites de erro sem `try` no frame chamam
+        // `_fib_error`, que procura handlers nos chamadores).
+        self.emitir_rotina_fib_error();
+        self.emitir_registro_tries();
         self.emitir_rotina_sys_write();
         self.emitir_rotina_sys_read();
         self.emitir_rotina_sys_exit();
@@ -2626,9 +2670,11 @@ impl NativeCodegen {
             self.emitir_rotina_fib_alloc();
             self.emitir_rotina_fib_calloc();
         }
-        if self.precisa_abort {
-            self.emitir_rotina_fib_abort();
-        }
+        // `_fib_abort` é sempre emitido (referenciado por `_fib_error`).
+        self.emitir_rotina_fib_abort();
+        // Unwinding entre frames: `_fib_error` + registro de blocos try.
+        self.emitir_rotina_fib_error();
+        self.emitir_registro_tries();
         self.emitir_rotina_sys_write_macos();
         self.emitir_rotina_sys_exit_macos();
     }
@@ -3046,6 +3092,107 @@ impl NativeCodegen {
     }
 
     /// `_fib_abort(rdi = msg)`: erro não capturado — escreve a mensagem no
+    /// `_fib_error(rdi = msg)`: propaga um erro não capturado no frame atual
+    /// pelos frames chamadores (unwinding entre frames — captura de erros
+    /// entre frames, como na VM desde a v0.20.0). Percorre a cadeia de `rbp`
+    /// consultando o registro global `__registro_tries` (entradas de 32
+    /// bytes: `{inicio, fim, handler, msg_off}`, endereços absolutos via
+    /// fixups CodeImm): o primeiro bloco `try` cujo intervalo de código
+    /// contenha o PC corrente (no frame atual) ou o endereço de retorno do
+    /// chamador (ao propagar) recebe a mensagem no slot `msg_off` e salta
+    /// para o handler. A cadeia encerra em `rbp == 0` (main/`_start` no
+    /// Linux via `xor ebp`, main no macOS via LC_MAIN, e a fronteira de
+    /// corrotinas via `xor rbp` no trampolim) — sem handler na cadeia, cai
+    /// em `_fib_abort` (mensagem no stderr + exit 1).
+    ///
+    /// Registradores usados: rcx/r8/r9/r10/r11/rax/rdx (scratch — todos
+    /// caller-saved); rdi (mensagem) é preservado até o handler/abort; rbp
+    /// anda pela cadeia.
+    fn emitir_rotina_fib_error(&mut self) {
+        self.rotulo_auxiliar("_fib_error");
+        // rcx = [rsp] = endereço de retorno da chamada a _fib_error (o PC do
+        // erro). rsp passa a valer o rsp do momento da falha (remove o
+        // retorno da chamada a _fib_error) — correto para handler no frame
+        // atual; ao propagar, rsp é recalculado a partir de rbp.
+        self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rsp, 0);
+        self.emissor.add_reg_imm32(Reg::Rsp, 8);
+
+        let rot_procurar = self.emissor.rotulo_unico("err_procurar");
+        let rot_scan = self.emissor.rotulo_unico("err_scan");
+        let rot_next = self.emissor.rotulo_unico("err_next");
+        let rot_propagar = self.emissor.rotulo_unico("err_propagar");
+        let rot_abort = self.emissor.rotulo_unico("err_abort");
+
+        self.emissor.rotulo(&rot_procurar);
+        // r8 = VA do registro; r9 = offset em bytes; r10 = tamanho total.
+        self.emitir_endereco_rotulo(Reg::R8, "__registro_tries");
+        self.emissor.xor_reg_reg(Reg::R9, Reg::R9);
+        self.emissor.mov_reg_imm64(Reg::R10, (self.registro_tries.len() * 32) as u64);
+
+        self.emissor.rotulo(&rot_scan);
+        self.emissor.cmp_reg_reg(Reg::R9, Reg::R10);
+        self.emissor.jcc_alvo(Cond::Ae, &rot_propagar); // offset >= tamanho
+        // r11 = entrada corrente.
+        self.emissor.mov_reg_reg(Reg::R11, Reg::R8);
+        self.emissor.add_reg_reg(Reg::R11, Reg::R9);
+        // pc < inicio → próxima entrada.
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::R11, 0);
+        self.emissor.cmp_reg_reg(Reg::Rcx, Reg::Rax);
+        self.emissor.jcc_alvo(Cond::B, &rot_next);
+        // pc >= fim → próxima entrada.
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::R11, 8);
+        self.emissor.cmp_reg_reg(Reg::Rcx, Reg::Rax);
+        self.emissor.jcc_alvo(Cond::Ae, &rot_next);
+        // Handler encontrado: mensagem no slot do handler + salto.
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::R11, 24); // msg_off
+        self.emissor.mov_reg_reg(Reg::Rdx, Reg::Rbp);
+        self.emissor.add_reg_reg(Reg::Rdx, Reg::Rax); // rdx = rbp + msg_off
+        self.emissor.mov_mem_reg(Reg::Rdx, 0, Reg::Rdi); // [rdx] = msg
+        self.emissor.mov_reg_mem(Reg::Rdx, Reg::R11, 16); // handler_va
+        self.emissor.jmp_reg(Reg::Rdx);
+
+        self.emissor.rotulo(&rot_next);
+        self.emissor.add_reg_imm32(Reg::R9, 32);
+        self.emissor.jmp_alvo(&rot_scan);
+
+        self.emissor.rotulo(&rot_propagar);
+        // rax = [rbp] = rbp do chamador; 0 encerra a cadeia (main/`_start`/
+        // fronteira de corrotina) → erro não capturado.
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::Rbp, 0);
+        self.emissor.test_reg_reg(Reg::Rax, Reg::Rax);
+        self.emissor.jcc_alvo(Cond::E, &rot_abort);
+        // rcx = [rbp+8] = endereço de retorno no chamador (ponto de captura).
+        self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rbp, 8);
+        // rsp = rbp+16: o rsp do chamador no momento da chamada.
+        self.emissor.lea(Reg::Rsp, Reg::Rbp, 16);
+        self.emissor.mov_reg_reg(Reg::Rbp, Reg::Rax);
+        self.emissor.jmp_alvo(&rot_procurar);
+
+        self.emissor.rotulo(&rot_abort);
+        // rdi ainda é a mensagem: cauda em _fib_abort.
+        self.emissor.jmp_alvo("_fib_abort");
+    }
+
+    /// Emite o registro global de blocos `try` (`__registro_tries`) no fim do
+    /// código: 32 bytes por entrada — `inicio`, `fim` e `handler` são
+    /// endereços absolutos de código (fixups CodeImm) e `msg_off` é o
+    /// deslocamento (relativo a `rbp`) do slot da mensagem.
+    fn emitir_registro_tries(&mut self) {
+        self.rotulo_auxiliar("__registro_tries");
+        for r in &self.registro_tries {
+            let pos = self.emissor.len();
+            self.emissor.u64_le(0);
+            self.emissor.fixups.push(Fixup::CodeImm { pos, alvo: r.inicio.clone() });
+            let pos = self.emissor.len();
+            self.emissor.u64_le(0);
+            self.emissor.fixups.push(Fixup::CodeImm { pos, alvo: r.fim.clone() });
+            let pos = self.emissor.len();
+            self.emissor.u64_le(0);
+            self.emissor.fixups.push(Fixup::CodeImm { pos, alvo: r.handler.clone() });
+            self.emissor.u64_le(r.msg_off as u64);
+        }
+    }
+
     /// stderr (fd 2) e encerra com código 1, como a VM faz ao propagar um erro
     /// sem handler.
     fn emitir_rotina_fib_abort(&mut self) {
@@ -3377,6 +3524,12 @@ impl NativeCodegen {
     /// controle ao agendador (a corotina não volta mais).
     fn emitir_rotina_coro_trampolim(&mut self) {
         self.rotulo_auxiliar("_fib_coro_trampolim");
+        // Encerra a cadeia de frames da corrotina: o rbp herdado da troca de
+        // contexto não pertence a esta pilha — zerar garante que o
+        // unwinding de erros (`_fib_error`) pare na fronteira da corrotina
+        // (rbp == 0 → erro não capturado) em vez de caminhar sobre memória
+        // estranha.
+        self.emissor.xor_reg_reg(Reg::Rbp, Reg::Rbp);
         for i in 0..6 {
             let regs = [Reg::Rdi, Reg::Rsi, Reg::Rdx, Reg::Rcx, Reg::R8, Reg::R9];
             self.emissor.mov_reg_mem(regs[i], Reg::R12, (72 + i * 8) as i32);

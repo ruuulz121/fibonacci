@@ -41,11 +41,17 @@ struct Frame {
     ip: usize, // instruction pointer
     locais: Vec<Valor>,
     /// Quantidade de handlers de erro registrados quando este frame foi criado.
-    /// Usada para saber se o handler mais próximo pertence ao frame atual
-    /// (captura de erros de `try/handle` no mesmo frame).
+    /// Usada para saber se o handler mais próximo pertence ao frame atual.
     handlers_profundidade: usize,
+    /// Índice do frame chamador (para unwinding de erros entre frames).
+    /// `None` apenas no frame principal (main). Frames de corrotinas
+    /// suspensas podem estar intercalados na pilha, então o chamador não
+    /// pode ser inferido pelo topo — precisa estar registrado.
+    chamador: Option<usize>,
     /// Quando este frame é uma corrotina (`async fn`), o id do futuro associado.
     /// Ao retornar, o futuro é concluído e o awaiter (se bloqueado) é desbloqueado.
+    /// Erros dentro de uma corrotina não atravessam esta fronteira: erro não
+    /// capturado numa corrotina é erro do programa.
     futuro_associado: Option<usize>,
 }
 
@@ -164,13 +170,14 @@ impl VM {
             ip: 0,
             locais: Vec::new(),
             handlers_profundidade: 0,
+            chamador: None,
             futuro_associado: None,
         });
         self.frame_atual = Some(0);
 
         // Loop principal do executor
         loop {
-            let frame_idx = match self.frame_atual {
+            let mut frame_idx = match self.frame_atual {
                 Some(idx) => idx,
                 None => {
                     // Sem frame atual, tenta pegar da fila de corrotinas
@@ -215,18 +222,61 @@ impl VM {
                 Ok(SaidaOpcode::Continuar) | Ok(SaidaOpcode::Pausado) => {}
                 Ok(SaidaOpcode::Terminar) => break,
                 Err(e) => {
-                    // Só roteia para o handler se ele foi registrado por este frame.
-                    let prof = self.frames[frame_idx].handlers_profundidade;
-                    if self.handlers_erro.len() > prof {
-                        let (handler_ip, _, marca_pilha) = *self.handlers_erro.last().unwrap();
-                        // Desfaz a pilha de valores ao estado marcado no Tentar
-                        // (equivalente a um unwind do bloco try).
-                        self.pilha.truncate(marca_pilha);
-                        self.frames[frame_idx].ip = handler_ip;
-                        self.pilha.push(Valor::Texto(Rc::new(e.mensagem)));
-                    } else {
-                        // Nenhum handler neste frame: propaga o erro.
-                        return Err(e);
+                    // Unwinding de erros: roteia para o handler mais próximo
+                    // registrado pelo frame atual; sem handler, desempilha o
+                    // frame e propaga ao chamador (captura de erros entre
+                    // frames). Corrotinas são fronteiras: erro não capturado
+                    // dentro de corrotina não atravessa para o criador.
+                    let mut erro = e;
+                    loop {
+                        let prof = self.frames[frame_idx].handlers_profundidade;
+                        if self.handlers_erro.len() > prof {
+                            let (handler_ip, _, marca_pilha) =
+                                *self.handlers_erro.last().unwrap();
+                            // Desfaz a pilha de valores ao estado marcado no
+                            // Tentar (equivalente a um unwind do bloco try).
+                            self.pilha.truncate(marca_pilha);
+                            self.frames[frame_idx].ip = handler_ip;
+                            self.pilha.push(Valor::Texto(Rc::new(erro.mensagem.clone())));
+                            break;
+                        }
+                        // Fronteira de corrotina: erro não capturado dentro
+                        // de corrotina é erro do programa (semântica das
+                        // versões anteriores ao unwinding entre frames).
+                        if self.frames[frame_idx].futuro_associado.is_some() {
+                            return Err(erro);
+                        }
+                        // Sem chamador (frame principal): erro não capturado.
+                        let chamador = match self.frames[frame_idx].chamador {
+                            Some(c) => c,
+                            None => return Err(erro),
+                        };
+                        // Desempilha este frame e propaga ao chamador.
+                        self.handlers_erro.truncate(prof);
+                        self.frames.remove(frame_idx);
+                        // Ajusta índices de frames guardados nas filas após a
+                        // remoção (mesmo critério do RetornarFuncao).
+                        for fila in self.fila_corrotinas.iter_mut() {
+                            if *fila > frame_idx {
+                                *fila -= 1;
+                            }
+                        }
+                        for fila in self.fila_bloqueados_envio.values_mut() {
+                            for (f, _) in fila.iter_mut() {
+                                if *f > frame_idx {
+                                    *f -= 1;
+                                }
+                            }
+                        }
+                        for fila in self.fila_bloqueados_recebimento.values_mut() {
+                            for f in fila.iter_mut() {
+                                if *f > frame_idx {
+                                    *f -= 1;
+                                }
+                            }
+                        }
+                        self.frame_atual = Some(chamador);
+                        frame_idx = chamador;
                     }
                 }
             }
@@ -419,6 +469,10 @@ impl VM {
                         ip: endereco_funcao,
                         locais: args,
                         handlers_profundidade: self.handlers_erro.len(),
+                        // O chamador é o frame EXECUTANDO no momento da
+                        // chamada (frame_atual) — não o topo da pilha:
+                        // corrotinas suspensas podem estar intercaladas.
+                        chamador: self.frame_atual,
                         futuro_associado: None,
                     };
                     self.frames.push(novo_frame);
@@ -462,6 +516,7 @@ impl VM {
                         ip: endereco_funcao,
                         locais: args,
                         handlers_profundidade: self.handlers_erro.len(),
+                        chamador: self.frame_atual,
                         futuro_associado: Some(id_futuro),
                     };
                     self.frames.push(novo_frame);
@@ -523,6 +578,10 @@ impl VM {
                         ip: endereco_funcao,
                         locais: args,
                         handlers_profundidade: self.handlers_erro.len(),
+                        // O chamador é o frame EXECUTANDO no momento da
+                        // chamada (frame_atual) — não o topo da pilha:
+                        // corrotinas suspensas podem estar intercaladas.
+                        chamador: self.frame_atual,
                         futuro_associado: None,
                     };
                     self.frames.push(novo_frame);
