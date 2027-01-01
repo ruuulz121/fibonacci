@@ -1,4 +1,5 @@
 mod builtins;
+mod capturas;
 mod cli;
 mod formatter;
 mod lexer;

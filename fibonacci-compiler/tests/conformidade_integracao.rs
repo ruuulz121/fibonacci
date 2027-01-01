@@ -824,6 +824,134 @@ fn main(): Unit {
 "#
 );
 
+// ===== closures (v0.21.0 na VM; v0.22.0 nos dois backends) =====
+
+teste_conformidade!(
+    closure_contador_compartilhado,
+    r#"
+package t;
+fn main(): Unit {
+    let n = 0;
+    let inc = fn(): i32 { n = n + 1; return n; };
+    let le = fn(): i32 { return n; };
+    print(inc());
+    print(" ");
+    print(inc());
+    print(" ");
+    print(le());
+    print("\n");
+}
+"#
+);
+
+teste_conformidade!(
+    closure_fabrica_sobrevive_ao_frame,
+    r#"
+package t;
+fn contador(): fn(): i32 {
+    let n = 0;
+    return fn(): i32 {
+        n = n + 1;
+        return n;
+    };
+}
+fn main(): Unit {
+    let c = contador();
+    print(c());
+    print(" ");
+    print(c());
+    print("\n");
+}
+"#
+);
+
+teste_conformidade!(
+    closure_ordem_superior,
+    r#"
+package t;
+fn aplica(f: fn(i32): i32, x: i32): i32 {
+    return f(x);
+}
+fn main(): Unit {
+    print(aplica(fn(x: i32): i32 { return x * 3; }, 14));
+    print("\n");
+}
+"#
+);
+
+teste_conformidade!(
+    closure_aninhada_com_reexporte,
+    r#"
+package t;
+fn main(): Unit {
+    let n = 0;
+    let outer = fn(): fn(): i32 {
+        n = n + 1;
+        return fn(): i32 { return n * 100; };
+    };
+    let inner = outer();
+    print(inner());
+    print(" ");
+    let inner2 = outer();
+    print(inner2());
+    print("\n");
+}
+"#
+);
+
+teste_conformidade!(
+    closure_erro_capturado,
+    r#"
+package t;
+fn main(): Unit {
+    let f = fn(): i32 { return 1 / 0; };
+    try {
+        print(f());
+    } handle e => {
+        print("pegou: " + e + "\n");
+    }
+    print("fim\n");
+}
+"#
+);
+
+teste_conformidade!(
+    closure_float,
+    r#"
+package t;
+fn main(): Unit {
+    let dob = fn(x: f64): f64 { return x * 2.0; };
+    print(dob(21.5));
+    print("\n");
+    let soma = fn(a: f64, b: f64): f64 { return a + b; };
+    print(soma(1.5, 2.25));
+    print("\n");
+}
+"#
+);
+
+// Regressão do bug histórico do `while` nativo (condição compilada uma vez
+// antes do label do loop — laço com condição mutável girava para sempre;
+// descoberto pelos testes de closure em laço, v0.22.0).
+teste_conformidade!(
+    while_condicao_mutavel,
+    r#"
+package t;
+fn main(): Unit {
+    let i = 0;
+    let ultimo = 0;
+    while i < 3 {
+        let f = fn(): i32 { return i; };
+        ultimo = f();
+        i = i + 1;
+    }
+    print("ultimo=" + ultimo);
+    print(" i=" + i);
+    print("\n");
+}
+"#
+);
+
 teste_conformidade_erro!(
     corrotina_erro_nao_capturado,
     r#"

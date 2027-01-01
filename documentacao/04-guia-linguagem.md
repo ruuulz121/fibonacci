@@ -316,9 +316,11 @@ fn main(): Unit {
   lambda declara variável própria (sombra a externa).
 - **Erros** dentro de closure chamada sob `try/handle` são capturados
   (unwinding entre frames).
-- **Limitações**: disponíveis na **VM** (`fib run`) — o backend nativo ainda
-  não gera closures (erro de compilação claro; suporte é fase futura).
-  Recursão via closure e closures `async` não são suportadas.
+- Suporte nos dois backends (VM desde a v0.21.0; nativo desde a v0.22.0 —
+  célula de captura no heap compartilhada entre closures).
+- **Limitações**: recursão via closure (auto-referência) e closures
+  `async` não são suportadas; no nativo, a chamada imediata (`fn(){}()`) e
+  via campo/expressão não é gerada (use uma variável).
 
 ### Arrays
 

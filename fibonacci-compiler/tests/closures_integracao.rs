@@ -1,9 +1,9 @@
-//! Testes de integração das closures (v0.21.0).
+//! Testes de integração das closures (v0.21.0 na VM; v0.22.0 no nativo).
 //!
-//! **Escopo**: VM (`fib run`). O backend nativo ainda não gera closures —
-//! recebe erro de compilação claro apontando para a VM (teste
-//! `nativo_closure_da_erro_clare`). Por isso não há conformidade estrita
-//! VM/nativo para closures (ver `documentacao/13-status-funcionalidades.md`).
+//! Desde a v0.22.0 os dois backends suportam closures (células compartilhadas
+//! no heap + chamada indireta no nativo) — a conformidade estrita VM/nativo
+//! está em `conformidade_integracao.rs`. Estes testes cobrem a VM e o
+//! caminho nativo individualmente.
 //!
 //! Semântica implementada (captura por referência, estilo upvalues):
 //! - Lambda: `fn(params): tipo { corpo }` como expressão;
@@ -266,9 +266,23 @@ fn main(): Unit {
 }
 
 #[test]
-fn nativo_closure_da_erro_clare() {
-    // O backend nativo não implementa closures: erro de compilação claro
-    // apontando para a VM (em vez de panic ou binário quebrado).
+fn nativo_contador_funciona() {
+    // v0.22.0: o backend nativo gera closures — contador compartilhado
+    // (células no heap) executando de verdade no binário.
+    let fonte = r#"
+package t;
+fn main(): Unit {
+    let n = 0;
+    let inc = fn(): i32 { n = n + 1; return n; };
+    let le = fn(): i32 { return n; };
+    print(inc());
+    print(" ");
+    print(inc());
+    print(" ");
+    print(le());
+    print("\n");
+}
+"#;
     let n = CONTADOR.fetch_add(1, Ordering::SeqCst);
     let arquivo = std::env::temp_dir().join(format!(
         "fib_closures_nat_{}_{}.fib",
@@ -276,31 +290,68 @@ fn nativo_closure_da_erro_clare() {
         n
     ));
     let mut f = std::fs::File::create(&arquivo).expect("criar arquivo");
-    f.write_all(
-        b"package t;\nfn main(): Unit {\n    let f = fn(x: i32): i32 { return x; };\n    print(f(1));\n}\n",
-    )
-    .expect("escrever fonte");
-    let saida = Command::new(binario_fib())
+    f.write_all(fonte.as_bytes()).expect("escrever fonte");
+    let bin = arquivo.with_extension("bin");
+    let build = Command::new(binario_fib())
         .args(["build-native"])
         .arg(&arquivo)
         .arg("-o")
-        .arg(arquivo.with_extension("bin"))
+        .arg(&bin)
         .arg("-t")
         .arg("x86_64-macos")
         .arg("--no-cache")
         .output()
         .expect("executar build-native");
-    let _ = std::fs::remove_file(&arquivo);
-    let _ = std::fs::remove_file(arquivo.with_extension("bin"));
-    assert!(!saida.status.success(), "build deveria falhar");
-    let stderr = String::from_utf8_lossy(&saida.stderr).to_string();
-    let stdout = String::from_utf8_lossy(&saida.stdout).to_string();
-    let tudo = format!("{}{}", stdout, stderr);
     assert!(
-        tudo.contains("closures") && tudo.contains("VM"),
-        "erro claro esperado, obtido: {}",
-        tudo
+        build.status.success(),
+        "build-native deveria passar: {}",
+        String::from_utf8_lossy(&build.stderr)
     );
+    let exec = Command::new(&bin).output().expect("executar binário");
+    let _ = std::fs::remove_file(&arquivo);
+    let _ = std::fs::remove_file(&bin);
+    assert!(exec.status.success());
+    let stdout = String::from_utf8_lossy(&exec.stdout).to_string();
+    assert_eq!(stdout.trim(), "1 2 2", "stdout: {:?}", stdout);
+}
+
+#[test]
+fn closure_float() {
+    // Closure com parâmetros/retorno float (xmm na chamada indireta).
+    let (ok, stdout, stderr) = executar_fonte(r#"
+package t;
+fn main(): Unit {
+    let dob = fn(x: f64): f64 { return x * 2.0; };
+    print(dob(21.5));
+    print("\n");
+    let soma = fn(a: f64, b: f64): f64 { return a + b; };
+    print(soma(1.5, 2.25));
+    print("\n");
+}
+"#);
+    assert!(ok, "stderr: {}", stderr);
+    assert!(stdout.contains("43"), "stdout: {:?}", stdout);
+    assert!(stdout.contains("3.75"), "stdout: {:?}", stdout);
+}
+
+#[test]
+fn closure_dentro_de_corrotina() {
+    // Closure criada e chamada dentro de `async fn` (pilha de corrotina).
+    let (ok, stdout, stderr) = executar_fonte(r#"
+package t;
+async fn tarefa(): i32 {
+    let mult = fn(x: i32): i32 { return x * 3; };
+    return mult(14);
+}
+fn main(): Unit {
+    let f = tarefa();
+    let r = await f;
+    print("r=" + r);
+    print("\n");
+}
+"#);
+    assert!(ok, "stderr: {}", stderr);
+    assert_eq!(stdout.trim(), "r=42", "stdout: {:?}", stdout);
 }
 
 #[test]

@@ -52,11 +52,46 @@ O projeto segue versionamento semântico simplificado (`MAJOR.MINOR.PATCH`):
 - **MINOR**: novos recursos retrocompatíveis.
 - **PATCH**: correções de bugs retrocompatíveis.
 
-Versão atual: **0.21.0** (pré-lançamento, API instável).
+Versão atual: **0.22.0** (pré-lançamento, API instável).
 
 ## 12.4 Changelog
 
-### v0.21.0 (atual) — closures/upvalues na VM
+### v0.22.0 (atual) — closures no nativo + correção do `while` nativo
+
+- **Closures (lambdas) no backend nativo** — paridade estrita com a VM:
+  - Closure = ponteiro para objeto `{código, env}` (16 bytes) no heap
+    (`_fib_alloc` — bump/mmap no ELF freestanding, libSystem no Mach-O).
+  - Captura por referência: célula de 8 bytes por variável (alocada na
+    promoção — `let` capturado ou parâmetro na entrada); env =
+    `{n, célula₀…}` compartilhado entre closures da mesma variável
+    (padrão contador e fábricas que sobrevivem ao frame).
+  - Chamada indireta: argumentos em slots temporários (classificação por
+    valor — tipos garantidos pelo type checker), `r11` = closure, `r10` =
+    env, `call *rax`. Objetos de closure aninhados/células via deref.
+  - Corpo emitido de forma diferida (rótulo `<fechamento_N>`, após todo o
+    código de topo); `CodeImm` resolve o endereço do corpo no pacote.
+  - Propagação de `eh_closure`/`closure_ret` (declaração, atribuição,
+    parâmetros anotados `fn(...)`, chamadas com retorno de função).
+  - Limitações honestas: chamada imediata (`fn(){}()`) e via campo só na
+    VM; recursão via closure e closures `async` não suportadas; PE/Windows
+    dá erro claro (heap já era não-suportado lá).
+- **Bug histórico do `while` nativo corrigido** (descoberto pelos testes de
+  closure em laço; presente desde antes da v0.21.0 — verificado com o
+  binário released): a condição era compilada **uma única vez** antes do
+  label do loop e o volta do laço saltava para o `test rax`, reusando o
+  resultado velho (corrompido pelo corpo) — laços com condição mutável
+  (`while i < 3 { i = i + 1; }`) giravam para sempre no nativo. A condição
+  agora é reavaliada a cada iteração (como na VM). A suíte anterior não
+  cobria o padrão (loops com condição fixa/`break`).
+- Testes: 7 estritos novos (contador compartilhado, fábrica, ordem
+  superior, aninhamento/re-exporto, erro capturado, float, `while`
+  mutável) + `nativo_contador_funciona`, `closure_float`,
+  `closure_dentro_de_corrotina` em `closures_integracao.rs`.
+  **38 estritos, 132 testes** no total.
+
+## 12.4 Changelog
+
+### v0.21.0 (entregue) — closures/upvalues na VM
 
 - **Lambdas `fn(params): tipo { corpo }` como expressão**, com captura
   **por referência** (upvalues): variáveis locais da função envolvente

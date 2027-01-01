@@ -21,7 +21,7 @@
 use crate::ast::*;
 use crate::builtins;
 use crate::native_asm::{Cond, Emissor, Fixup, Reg};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 
 use crate::native_backend::FormatoObjeto;
@@ -122,6 +122,33 @@ struct VarLocal {
     /// Quando a variável guarda o futuro de uma chamada `async`, a categoria
     /// do valor final (para `await` saber carregar rax ou xmm0).
     futuro_cat: Option<Categoria>,
+    /// O slot guarda um ponteiro de célula (heap): leituras/escritas
+    /// atravessam a célula (variável capturada por closure — o valor é
+    /// compartilhado com as closures).
+    celula: bool,
+    /// A variável guarda uma closure (chamada = chamada indireta com o
+    /// objeto {código, env} no heap).
+    eh_closure: bool,
+    /// Categoria do valor de retorno desta closure (quando `eh_closure`).
+    closure_ret: Option<Categoria>,
+}
+
+/// Closure com corpo de emissão diferida (v0.22.0 — nativo). O corpo é
+/// emitido após todo o código de topo (a execução linear nunca pode cair
+/// dentro dele; a entrada é só via chamada indireta).
+struct FechamentoNativo {
+    /// Rótulo do código do corpo (`<fechamento_N>`).
+    rotulo: String,
+    parametros: Vec<(String, Tipo)>,
+    /// Capturas na ordem de criação: (nome, slot_origem, categoria,
+    /// eh_closure, closure_ret). O layout do env espelha esta ordem
+    /// (env[0] = contagem, env[8+i*8] = célula i — ponteiro de 8 bytes).
+    captures: Vec<(String, usize, Categoria, bool, Option<Categoria>)>,
+    /// Locais deste corpo capturados por closures aninhadas (promovidos a
+    /// células no frame do corpo).
+    promotion: HashSet<String>,
+    corpo: Bloco,
+    retorno: Option<Tipo>,
 }
 
 /// Contexto de um `try` ativo durante a compilação do seu bloco. Erros
@@ -180,6 +207,14 @@ pub struct NativeCodegen {
     /// Registro global de blocos `try` (unwinding entre frames em runtime,
     /// via `_fib_error`): uma entrada por bloco compilado.
     registro_tries: Vec<RegistroTry>,
+    /// Closures com corpo de emissão diferida (v0.22.0): o corpo é emitido
+    /// após todo o código de topo.
+    fechamentos_nativos: Vec<FechamentoNativo>,
+    /// Contador de rótulos de corpo anônimo (`<fechamento_N>`).
+    contador_fechamentos: usize,
+    /// Variáveis locais a promover a células no momento da declaração/entrada
+    /// (capturadas por closures na função/lambda atual).
+    locais_promover: HashSet<String>,
     /// Marcado quando algum erro é levantado sem `try` capturando (exige
     /// `_fib_abort` para encerrar o programa com a mensagem, como na VM).
     precisa_abort: bool,
@@ -230,6 +265,9 @@ impl NativeCodegen {
             pilha_lacos_nativos: Vec::new(),
             pilha_tries: Vec::new(),
             registro_tries: Vec::new(),
+            fechamentos_nativos: Vec::new(),
+            contador_fechamentos: 0,
+            locais_promover: HashSet::new(),
             precisa_abort: false,
             usou_array_empurrar: false,
             usou_float_para_string: false,
@@ -555,6 +593,15 @@ impl NativeCodegen {
             }
         }
 
+        // Corpos diferidos de closures (v0.22.0): emitidos após todo o
+        // código de topo (a execução linear nunca cai num corpo de lambda —
+        // a entrada é só via chamada indireta). Closures aninhadas são
+        // registradas durante a emissão do corpo externo — processa em loop.
+        while !self.fechamentos_nativos.is_empty() {
+            let pend = self.fechamentos_nativos.remove(0);
+            self.emitir_fechamento_corpo(&pend)?;
+        }
+
         self.finalizar()
     }
 
@@ -675,12 +722,29 @@ impl NativeCodegen {
         self.rotulo_retorno = rotulo_ret.clone();
         self.cat_retorno = cat_ret;
 
+        // Análise de capturas de closures (v0.22.0): nomes livres de
+        // lambdas no corpo que são declarados nesta função (params/lets)
+        // viram células (captura por referência, compartilhada com as
+        // closures). Scanner compartilhado com o compilador de bytecode.
+        let mut declared_fn: HashSet<String> =
+            parametros.iter().map(|(n, _)| n.clone()).collect();
+        crate::capturas::coletar_declaracoes_local(corpo, &mut declared_fn);
+        let mut free_fn: Vec<String> = Vec::new();
+        crate::capturas::coletar_livres_bloco(corpo, &declared_fn, &mut free_fn);
+        self.locais_promover = free_fn
+            .iter()
+            .filter(|n| declared_fn.contains(*n))
+            .cloned()
+            .collect();
+
         // Copia parâmetros dos registradores da ABI para slots locais.
         let mut ig = 0usize;
         let mut ix = 0usize;
+        let mut param_slots: Vec<usize> = Vec::new();
         for (nome_param, tipo_param) in parametros {
             let cat = self.categoria_de_tipo(tipo_param)?;
             let slot = self.novo_slot();
+            param_slots.push(slot);
             if cat.eh_float() {
                 if ix >= 8 {
                     return Err(format!(
@@ -710,10 +774,34 @@ impl NativeCodegen {
                 Tipo::Nomeado(n) if self.structs.contains_key(n) => Some(n.clone()),
                 _ => None,
             };
+            // Parâmetro capturado por closure vira célula (promoção após a
+            // cópia); parâmetro de tipo `fn(...)` guarda closure.
+            let celula_param = self.locais_promover.contains(nome_param);
+            let (eh_closure, closure_ret) = match tipo_param {
+                Tipo::Funcao(_, ret) => (true, self.categoria_de_tipo(ret).ok()),
+                _ => (false, None),
+            };
             self.escopos.last_mut().unwrap().insert(
                 nome_param.clone(),
-                VarLocal { slot, categoria: cat, structa: structa_param, futuro_cat: None },
+                VarLocal {
+                    slot,
+                    categoria: cat,
+                    structa: structa_param,
+                    futuro_cat: None,
+                    celula: celula_param,
+                    eh_closure,
+                    closure_ret,
+                },
             );
+        }
+
+        // Parâmetros capturados: promovidos a célula (o valor já está no
+        // slot — alocar clobbers registradores, então só depois da cópia).
+        for (i, (nome_param, tipo_param)) in parametros.iter().enumerate() {
+            if self.locais_promover.contains(nome_param) {
+                let cat = self.categoria_de_tipo(tipo_param)?;
+                self.emitir_promover_parametro(param_slots[i], cat);
+            }
         }
 
         self.compilar_bloco(corpo)?;
@@ -743,6 +831,314 @@ impl NativeCodegen {
 
         // Corrige o tamanho do frame com base no pico de slots usados (múltiplo
         // de 16 para manter o alinhamento da ABI antes de chamadas).
+        let frame = alinhar(self.max_slots * 8, 16) as u32;
+        let frame_bytes = frame.to_le_bytes();
+        for (i, b) in frame_bytes.iter().enumerate() {
+            self.emissor.bytes[pos_frame + i] = *b;
+        }
+        Ok(())
+    }
+
+    // --------- Closures (v0.22.0 — nativo) ---------
+
+    /// Compila um lambda (fechamento): analisa as capturas (scanner
+    /// compartilhado), aloca o bloco de env `{n, célula0, ...}` e o objeto
+    /// de closure `{código, env}` no heap (`_fib_alloc`) e enfileira o corpo
+    /// para emissão diferida. O resultado é o ponteiro da closure
+    /// (`Categoria::Ponteiro`).
+    fn compilar_fechamento_nativo(
+        &mut self,
+        parametros: &[(String, Tipo)],
+        retorno: Option<&Tipo>,
+        corpo: &Bloco,
+    ) -> Result<Categoria, String> {
+        if self.formato == FormatoObjeto::Pe64 {
+            return Err("closures não suportados no alvo Windows ainda".to_string());
+        }
+        self.garantir_heap();
+
+        // Análise de capturas (scanner compartilhado com o bytecode).
+        let mut declared: HashSet<String> =
+            parametros.iter().map(|(n, _)| n.clone()).collect();
+        crate::capturas::coletar_declaracoes_local(corpo, &mut declared);
+        let mut free: Vec<String> = Vec::new();
+        crate::capturas::coletar_livres_bloco(corpo, &declared, &mut free);
+
+        // Capturas: nomes livres resolvidos no escopo atual (variável mais
+        // próxima). Os slots de destino no corpo seguem a ordem de criação
+        // (o env espelha a ordem) — o sítio de criação só precisa do slot
+        // de ORIGEM (de onde lê o ponteiro da célula).
+        let mut captures: Vec<(String, usize, Categoria, bool, Option<Categoria>)> =
+            Vec::new();
+        for nome in &free {
+            if let Some(var) = self.resolver_variavel(nome) {
+                captures.push((
+                    nome.clone(),
+                    var.slot,
+                    var.categoria,
+                    var.eh_closure,
+                    var.closure_ret,
+                ));
+            }
+        }
+
+        // Promoção dos locais deste corpo capturados por closures aninhadas.
+        let promotion: HashSet<String> = free
+            .iter()
+            .filter(|n| declared.contains(*n))
+            .cloned()
+            .collect();
+
+        // Rótulo do corpo (diferido).
+        self.contador_fechamentos += 1;
+        let rotulo = format!("<fechamento_{}>", self.contador_fechamentos);
+
+        let marca = self.slot_atual;
+        // Bloco de env: {n, célula0, ...} — só quando há capturas.
+        let mut slot_env: Option<usize> = None;
+        if !captures.is_empty() {
+            let k = captures.len();
+            self.emissor.mov_reg_imm32(Reg::Rdi, (8 * (1 + k)) as u32);
+            self.emissor.call_alvo("_fib_alloc"); // rax = env
+            self.emissor.mov_reg_imm32(Reg::Rcx, k as u32);
+            self.emissor.mov_mem_reg(Reg::Rax, 0, Reg::Rcx); // env[0] = k
+            slot_env = Some(self.novo_slot());
+            let se = slot_env.unwrap();
+            self.emissor.mov_mem_reg(Reg::Rbp, desloc_slot(se), Reg::Rax);
+            for (i, (_, src, _, _, _)) in captures.iter().enumerate() {
+                // rdx = [rbp + src] (ponteiro da célula); [env + 8 + i*8] = rdx
+                self.emissor.mov_reg_mem(Reg::Rdx, Reg::Rbp, desloc_slot(*src));
+                self.emissor.mov_reg_mem(Reg::Rax, Reg::Rbp, desloc_slot(se));
+                self.emissor.mov_mem_reg(Reg::Rax, (8 + i * 8) as i32, Reg::Rdx);
+            }
+        }
+
+        // Objeto de closure: {código, env} — 16 bytes no heap.
+        self.emissor.mov_reg_imm32(Reg::Rdi, 16);
+        self.emissor.call_alvo("_fib_alloc"); // rax = closure
+        self.emitir_endereco_rotulo(Reg::Rcx, &rotulo);
+        self.emissor.mov_mem_reg(Reg::Rax, 0, Reg::Rcx); // [closure] = código
+        match slot_env {
+            Some(se) => {
+                self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rbp, desloc_slot(se));
+                self.emissor.mov_mem_reg(Reg::Rax, 8, Reg::Rcx); // [closure+8] = env
+            }
+            None => {
+                self.emissor.xor_reg_reg(Reg::Rcx, Reg::Rcx);
+                self.emissor.mov_mem_reg(Reg::Rax, 8, Reg::Rcx); // env = NULL
+            }
+        }
+        self.slot_atual = marca;
+
+        // Corpo diferido.
+        self.fechamentos_nativos.push(FechamentoNativo {
+            rotulo,
+            parametros: parametros.to_vec(),
+            captures,
+            promotion,
+            corpo: corpo.clone(),
+            retorno: retorno.cloned(),
+        });
+        Ok(Categoria::Ponteiro)
+    }
+
+    /// Chamada de closure: avalia os argumentos em slots temporários
+    /// (classificação por valor — o type checker já garantiu os tipos),
+    /// carrega o objeto {código, env} e faz a chamada indireta com o env
+    /// em r10 (registrador livre da ABI System V).
+    fn compilar_chamada_closure(
+        &mut self,
+        nome: &str,
+        var: &VarLocal,
+        args: &[Expressao],
+    ) -> Result<Categoria, String> {
+        let marca = self.slot_atual;
+        let mut slots: Vec<usize> = Vec::with_capacity(args.len());
+        let mut cats: Vec<Categoria> = Vec::with_capacity(args.len());
+        for arg in args {
+            let slot = self.novo_slot();
+            let categoria = self.compilar_expressao(arg)?;
+            self.armazenar_slot(slot, categoria);
+            slots.push(slot);
+            cats.push(categoria);
+            // Locais de blocos internos já saíram de escopo; libera os slots.
+            self.slot_atual = slot + 1;
+        }
+        // r11 = closure (objeto {código, env}); variável capturada guarda a
+        // closure numa célula (dereência extra).
+        self.emissor.mov_reg_mem(Reg::R11, Reg::Rbp, desloc_slot(var.slot));
+        if var.celula {
+            self.emissor.mov_reg_mem(Reg::R11, Reg::R11, 0);
+        }
+        self.emissor.mov_reg_mem(Reg::R10, Reg::R11, 8); // env
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::R11, 0); // código
+        // Argumentos nos registradores da ABI (classificação por valor).
+        let mut ig = 0usize;
+        let mut ix = 0usize;
+        for i in 0..slots.len() {
+            if cats[i].eh_float() {
+                if ix >= 8 {
+                    return Err(format!(
+                        "chamada de closure '{}': mais de 8 argumentos flutuantes não são suportados",
+                        nome
+                    ));
+                }
+                self.emissor.movsd_xmm_mem(ix as u8, Reg::Rbp, desloc_slot(slots[i]));
+                ix += 1;
+            } else {
+                if ig >= 6 {
+                    return Err(format!(
+                        "chamada de closure '{}': mais de 6 argumentos inteiros/ponteiro não são suportados",
+                        nome
+                    ));
+                }
+                self.emissor
+                    .mov_reg_mem(REGS_ARG_GPR[ig], Reg::Rbp, desloc_slot(slots[i]));
+                ig += 1;
+            }
+        }
+        self.emissor.call_reg(Reg::Rax);
+        self.slot_atual = marca;
+        Ok(var.closure_ret.unwrap_or(Categoria::Inteiro))
+    }
+
+    /// Emite o corpo diferido de uma closure: frame próprio com parâmetros
+    /// (ABI), slot do env (r10, passado pelo chamador) e cópia das células
+    /// capturadas para os slots de destino (registrados com `celula` — o
+    /// slot guarda o ponteiro da célula compartilhada).
+    fn emitir_fechamento_corpo(&mut self, pend: &FechamentoNativo) -> Result<(), String> {
+        let tipo_ret = pend
+            .retorno
+            .clone()
+            .unwrap_or(Tipo::Primitivo(TipoPrimitivo::Unidade));
+        let cat_ret = self.categoria_de_tipo(&tipo_ret)?;
+        let rotulo_ret = format!("__ret{}", pend.rotulo);
+
+        self.emissor.rotulo(&pend.rotulo);
+        self.funcoes_definidas.push(pend.rotulo.clone());
+
+        // Prólogo idêntico ao de compilar_funcao.
+        self.emissor.push(Reg::Rbp);
+        self.emissor.mov_reg_reg(Reg::Rbp, Reg::Rsp);
+        self.emissor.bytes(&[0x48, 0x81, 0xEC]);
+        let pos_frame = self.emissor.len();
+        self.emissor.u32_le(0);
+
+        // Estado fresco de função (corpos diferidos são emitidos após todo
+        // o código de topo; closures aninhadas são enfileiradas durante a
+        // emissão deste corpo e processadas em sequência).
+        self.escopos.clear();
+        self.escopos.push(HashMap::new());
+        self.slot_atual = 0;
+        self.max_slots = 0;
+        self.rotulo_retorno = rotulo_ret.clone();
+        self.cat_retorno = cat_ret;
+        self.locais_promover = pend.promotion.clone();
+
+        // Copia parâmetros dos registradores da ABI para slots.
+        let mut ig = 0usize;
+        let mut ix = 0usize;
+        let mut param_slots: Vec<usize> = Vec::new();
+        for (nome_param, tipo_param) in &pend.parametros {
+            let cat = self.categoria_de_tipo(tipo_param)?;
+            let slot = self.novo_slot();
+            param_slots.push(slot);
+            if cat.eh_float() {
+                if ix >= 8 {
+                    return Err(format!(
+                        "closure: parâmetro '{}' excede o limite de 8 parâmetros flutuantes em registradores",
+                        nome_param
+                    ));
+                }
+                if matches!(tipo_param, Tipo::Primitivo(TipoPrimitivo::F32)) {
+                    self.emissor.cvtss2sd(ix as u8, ix as u8);
+                }
+                self.emissor.movsd_mem_xmm(Reg::Rbp, desloc_slot(slot), ix as u8);
+                ix += 1;
+            } else {
+                if ig >= 6 {
+                    return Err(format!(
+                        "closure: parâmetro '{}' excede o limite de 6 parâmetros inteiros em registradores",
+                        nome_param
+                    ));
+                }
+                self.emissor
+                    .mov_mem_reg(Reg::Rbp, desloc_slot(slot), REGS_ARG_GPR[ig]);
+                ig += 1;
+            }
+            let structa_param = match tipo_param {
+                Tipo::Nomeado(n) if self.structs.contains_key(n) => Some(n.clone()),
+                _ => None,
+            };
+            let celula_param = pend.promotion.contains(nome_param);
+            let (eh_closure, closure_ret) = match tipo_param {
+                Tipo::Funcao(_, ret) => (true, self.categoria_de_tipo(ret).ok()),
+                _ => (false, None),
+            };
+            self.escopos.last_mut().unwrap().insert(
+                nome_param.clone(),
+                VarLocal {
+                    slot,
+                    categoria: cat,
+                    structa: structa_param,
+                    futuro_cat: None,
+                    celula: celula_param,
+                    eh_closure,
+                    closure_ret,
+                },
+            );
+        }
+
+        // Parâmetros capturados: promovidos a célula (valor já no slot).
+        for (i, (nome_param, tipo_param)) in pend.parametros.iter().enumerate() {
+            if pend.promotion.contains(nome_param) {
+                let cat = self.categoria_de_tipo(tipo_param)?;
+                self.emitir_promover_parametro(param_slots[i], cat);
+            }
+        }
+
+        // env (r10, passado pelo chamador) → slot; cópia das células
+        // capturadas para os slots de destino (ordem = ordem de criação).
+        let slot_env = self.novo_slot();
+        self.emissor.mov_mem_reg(Reg::Rbp, desloc_slot(slot_env), Reg::R10);
+        for (i, (nome, _src, cat, eh_closure, closure_ret)) in
+            pend.captures.iter().enumerate()
+        {
+            let dest = self.novo_slot();
+            // rcx = [env + 8 + i*8] (ponteiro da célula)
+            self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rbp, desloc_slot(slot_env));
+            self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rcx, (8 + i * 8) as i32);
+            self.emissor.mov_mem_reg(Reg::Rbp, desloc_slot(dest), Reg::Rcx);
+            self.escopos.last_mut().unwrap().insert(
+                nome.clone(),
+                VarLocal {
+                    slot: dest,
+                    categoria: *cat,
+                    structa: None,
+                    futuro_cat: None,
+                    celula: true,
+                    eh_closure: *eh_closure,
+                    closure_ret: *closure_ret,
+                },
+            );
+        }
+
+        self.compilar_bloco(&pend.corpo)?;
+
+        // Retorno padrão (closures nunca são `main` — sem fire-and-forget).
+        if self.cat_retorno.eh_float() {
+            self.emissor.xorpd(0, 0);
+        } else {
+            self.emissor.xor_reg_reg(Reg::Rax, Reg::Rax);
+        }
+        self.emissor.rotulo(&rotulo_ret);
+        if matches!(tipo_ret, Tipo::Primitivo(TipoPrimitivo::F32)) {
+            self.emissor.cvtsd2ss(0, 0);
+        }
+        self.emissor.leave();
+        self.emissor.ret();
+
+        // Corrige o tamanho do frame (múltiplo de 16, como em compilar_funcao).
         let frame = alinhar(self.max_slots * 8, 16) as u32;
         let frame_bytes = frame.to_le_bytes();
         for (i, b) in frame_bytes.iter().enumerate() {
@@ -819,25 +1215,79 @@ impl NativeCodegen {
                 } else {
                     categoria
                 };
-                self.armazenar_slot(slot, categoria_final);
-                self.escopos
-                    .last_mut()
-                    .ok_or_else(|| "escopo local ausente".to_string())?
-                    .insert(
-                        nome.clone(),
-                        VarLocal { slot, categoria: categoria_final, structa, futuro_cat },
-                    );
+                // Info de closure do valor (propagada à nova variável).
+                let (eh_closure, closure_ret) = match self.info_closure_de_valor(valor) {
+                    Some(c) => (true, c),
+                    None => (false, None),
+                };
+                if self.locais_promover.contains(nome) {
+                    // Variável capturada por closure: o slot guarda uma
+                    // célula (heap) — leituras/escritas atravessam a célula;
+                    // closures capturam o ponteiro da célula (compartilham
+                    // estado — padrão contador).
+                    self.garantir_heap();
+                    // Valor temporariamente em slot (alocar clobbers rax).
+                    let slot_tmp = self.novo_slot();
+                    self.armazenar_slot(slot_tmp, categoria_final);
+                    self.emissor.mov_reg_imm32(Reg::Rdi, 8);
+                    self.emissor.call_alvo("_fib_alloc"); // rax = célula
+                    if categoria_final.eh_float() {
+                        self.emissor.movsd_xmm_mem(0, Reg::Rbp, desloc_slot(slot_tmp));
+                        self.emissor.movsd_mem_xmm(Reg::Rax, 0, 0);
+                    } else {
+                        self.emissor.mov_reg_mem(Reg::Rdx, Reg::Rbp, desloc_slot(slot_tmp));
+                        self.emissor.mov_mem_reg(Reg::Rax, 0, Reg::Rdx);
+                    }
+                    self.emissor.mov_mem_reg(Reg::Rbp, desloc_slot(slot), Reg::Rax);
+                    self.slot_atual = slot; // libera o slot temporário
+                    self.escopos
+                        .last_mut()
+                        .ok_or_else(|| "escopo local ausente".to_string())?
+                        .insert(
+                            nome.clone(),
+                            VarLocal {
+                                slot,
+                                categoria: categoria_final,
+                                structa,
+                                futuro_cat,
+                                celula: true,
+                                eh_closure,
+                                closure_ret,
+                            },
+                        );
+                } else {
+                    self.armazenar_slot(slot, categoria_final);
+                    self.escopos
+                        .last_mut()
+                        .ok_or_else(|| "escopo local ausente".to_string())?
+                        .insert(
+                            nome.clone(),
+                            VarLocal {
+                                slot,
+                                categoria: categoria_final,
+                                structa,
+                                futuro_cat,
+                                celula: false,
+                                eh_closure,
+                                closure_ret,
+                            },
+                        );
+                }
                 Ok(categoria_final)
             }
             Comando::Expressao(expr) => self.compilar_expressao(expr),
             Comando::While { condicao, corpo } => {
+                let rot_inicio = self.emissor.rotulo_unico("loop_while_inicio");
+                let rot_fim = self.emissor.rotulo_unico("loop_while_fim");
+                self.emissor.rotulo(&rot_inicio);
+                // A condição é REAVALIADA a cada iteração (bug histórico:
+                // compilada uma única vez antes do label, o loop voltava ao
+                // `test rax` reusando o resultado velho — corrompido pelo
+                // corpo — e laços com condição mutável giravam para sempre).
                 let cat_cond = self.compilar_expressao(condicao)?;
                 if !cat_cond.eh_float() && cat_cond != Categoria::Booleano {
                     return Err("condição do 'while' deve ser booleana ou numérica".to_string());
                 }
-                let rot_inicio = self.emissor.rotulo_unico("loop_while_inicio");
-                let rot_fim = self.emissor.rotulo_unico("loop_while_fim");
-                self.emissor.rotulo(&rot_inicio);
                 // Testa se a condição é zero (falso).
                 self.emissor.test_reg_reg(Reg::Rax, Reg::Rax);
                 // PuloSeFalso: se condição falsa (zero), sai do loop.
@@ -910,6 +1360,81 @@ impl NativeCodegen {
         }
     }
 
+    /// Leitura de slot que guarda célula (variável capturada): o slot tem o
+    /// ponteiro da célula; o valor mora dentro dela.
+    fn carregar_slot_cel(&mut self, slot: usize, categoria: Categoria) {
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::Rbp, desloc_slot(slot)); // rax = célula
+        if categoria.eh_float() {
+            self.emissor.movsd_xmm_mem(0, Reg::Rax, 0);
+        } else {
+            self.emissor.mov_reg_mem(Reg::Rax, Reg::Rax, 0);
+        }
+    }
+
+    /// Escrita write-through em slot-célula: o valor entra na célula (o slot
+    /// continua guardando o ponteiro) — toda closure que a compartilha vê o
+    /// novo valor (padrão contador).
+    fn armazenar_slot_cel(&mut self, slot: usize, categoria: Categoria) {
+        self.emissor.mov_reg_mem(Reg::Rdx, Reg::Rbp, desloc_slot(slot)); // rdx = célula
+        if categoria.eh_float() {
+            self.emissor.movsd_mem_xmm(Reg::Rdx, 0, 0);
+        } else {
+            self.emissor.mov_mem_reg(Reg::Rdx, 0, Reg::Rax);
+        }
+    }
+
+    /// Promove um parâmetro a célula: aloca 8 bytes (`_fib_alloc`), guarda o
+    /// valor do parâmetro (slot) dentro e faz o slot passar a guardar o
+    /// ponteiro da célula. O valor já está no slot (cópia da ABI feita).
+    fn emitir_promover_parametro(&mut self, slot: usize, categoria: Categoria) {
+        self.garantir_heap();
+        self.emissor.mov_reg_imm32(Reg::Rdi, 8);
+        self.emissor.call_alvo("_fib_alloc"); // rax = célula
+        if categoria.eh_float() {
+            self.emissor.movsd_xmm_mem(0, Reg::Rbp, desloc_slot(slot));
+            self.emissor.movsd_mem_xmm(Reg::Rax, 0, 0);
+        } else {
+            self.emissor.mov_reg_mem(Reg::Rdx, Reg::Rbp, desloc_slot(slot));
+            self.emissor.mov_mem_reg(Reg::Rax, 0, Reg::Rdx);
+        }
+        self.emissor.mov_mem_reg(Reg::Rbp, desloc_slot(slot), Reg::Rax);
+    }
+
+    /// Categoria do valor de retorno de uma closure guardada em `valor`
+    /// (`Some` = a variável guarda closure). Cobre: literal de lambda,
+    /// cópia de variável-closure e chamada que retorna closure (assinatura
+    /// anotada ou closure). Usada para propagar `eh_closure`/`closure_ret`.
+    fn info_closure_de_valor(&self, valor: &Expressao) -> Option<Option<Categoria>> {
+        match valor {
+            Expressao::Fechamento { retorno, .. } => {
+                let t = retorno.clone().map(|t| *t)
+                    .unwrap_or(Tipo::Primitivo(TipoPrimitivo::Unidade));
+                Some(self.categoria_de_tipo(&t).ok())
+            }
+            Expressao::Identificador(n) => {
+                self.resolver_variavel(n).and_then(|v| {
+                    if v.eh_closure { Some(v.closure_ret) } else { None }
+                })
+            }
+            Expressao::Chamada { funcao, .. } => match funcao.as_ref() {
+                Expressao::Identificador(n) => {
+                    // Chamada de função nomeada com retorno `fn(...)`.
+                    if let Some(a) = self.funcoes.get(n) {
+                        if let Tipo::Funcao(_, ret) = &a.retorno {
+                            return Some(self.categoria_de_tipo(ret).ok());
+                        }
+                    }
+                    // Chamada de closure (retorna o que a closure retorna).
+                    self.resolver_variavel(n).and_then(|v| {
+                        if v.eh_closure { Some(v.closure_ret) } else { None }
+                    })
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     // --------- Expressões ---------
 
     fn compilar_expressao(&mut self, expr: &Expressao) -> Result<Categoria, String> {
@@ -917,7 +1442,13 @@ impl NativeCodegen {
             Expressao::Literal(lit) => self.carregar_literal(lit),
             Expressao::Identificador(nome) => {
                 if let Some(var) = self.resolver_variavel(nome) {
-                    self.carregar_slot(var.slot, var.categoria);
+                    if var.celula {
+                        // Variável capturada: o slot guarda a célula — leitura
+                        // transparente através dela.
+                        self.carregar_slot_cel(var.slot, var.categoria);
+                    } else {
+                        self.carregar_slot(var.slot, var.categoria);
+                    }
                     Ok(var.categoria)
                 } else if self.funcoes.contains_key(nome) {
                     Err(format!(
@@ -956,7 +1487,20 @@ impl NativeCodegen {
                         alvo
                     ));
                 }
-                self.armazenar_slot(var.slot, categoria);
+                if var.celula {
+                    self.armazenar_slot_cel(var.slot, categoria);
+                } else {
+                    self.armazenar_slot(var.slot, categoria);
+                }
+                // Propagação de closure: `f = g` (g closure) marca f.
+                if let Some(closure) = self.info_closure_de_valor(valor) {
+                    if let Some(escopo) = self.escopos.last_mut() {
+                        if let Some(v) = escopo.get_mut(alvo) {
+                            v.eh_closure = true;
+                            v.closure_ret = closure;
+                        }
+                    }
+                }
                 Ok(var.categoria)
             }
             Expressao::AtribuicaoComposta { operador, alvo, valor } => {
@@ -975,7 +1519,11 @@ impl NativeCodegen {
                         alvo
                     ));
                 }
-                self.armazenar_slot(var.slot, categoria);
+                if var.celula {
+                    self.armazenar_slot_cel(var.slot, categoria);
+                } else {
+                    self.armazenar_slot(var.slot, categoria);
+                }
                 Ok(var.categoria)
             }
             Expressao::If { condicao, entao, senao } => {
@@ -1062,12 +1610,9 @@ impl NativeCodegen {
                 self.emissor.jmp_alvo(&self.rotulo_retorno.clone());
                 Ok(Categoria::Unidade)
             }
-            Expressao::Fechamento { .. } => Err(
-                "closures (fn anônima com captura) estão disponíveis apenas \
-                 na VM (fib run) — o suporte nativo é uma fase futura \
-                 (células compartilhadas exigem heap e chamada indireta no runtime)"
-                    .to_string(),
-            ),
+            Expressao::Fechamento { parametros, retorno, corpo } => {
+                self.compilar_fechamento_nativo(parametros, retorno.as_deref(), corpo)
+            }
             outra => Err(format!(
                 "expressão não suportada em código nativo (v0.5.3): {:?}",
                 outra
@@ -1370,6 +1915,16 @@ impl NativeCodegen {
             return Ok(Categoria::Ponteiro);
         }
 
+        // Chamada de closure (v0.22.0): variável local que guarda uma
+        // closure — chamada indireta com o objeto {código, env} no heap.
+        if !self.funcoes.contains_key(nome) {
+            if let Some(var) = self.resolver_variavel(nome) {
+                if var.eh_closure {
+                    return self.compilar_chamada_closure(nome, &var, args);
+                }
+            }
+        }
+
         // Built-ins da tabela genérica que este backend ainda não implementa
         // (ex: fs::*, ler_linha, string_para_inteiro): erro claro apontando
         // para a VM (referência de comportamento), em vez de "não declarada".
@@ -1518,6 +2073,9 @@ impl NativeCodegen {
             }
             Tipo::Nomeado(n) if self.structs.contains_key(n) => {}
             Tipo::Vetor(_) => {}
+            // Closure (v0.22.0): ponteiro do objeto {código, env} — sem
+            // conversão (já vem em rax).
+            Tipo::Funcao(_, _) => {}
             outro => {
                 return Err(format!("retorno de tipo {:?} não suportado nativamente", outro));
             }
@@ -1534,6 +2092,8 @@ impl NativeCodegen {
             Tipo::Nomeado(n) if self.structs.contains_key(n) => Ok(Categoria::Ponteiro),
             Tipo::Vetor(_) => Ok(Categoria::Ponteiro),
             Tipo::Canal(_) => Ok(Categoria::Ponteiro),
+            // Closure (v0.22.0): ponteiro para o objeto {código, env} no heap.
+            Tipo::Funcao(_, _) => Ok(Categoria::Ponteiro),
             _ => categoria_do_tipo(t),
         }
     }
@@ -1879,7 +2439,7 @@ impl NativeCodegen {
                     self.escopos
                         .last_mut()
                         .ok_or_else(|| "escopo local ausente".to_string())?
-                        .insert(nome.clone(), VarLocal { slot, categoria: cat_sujeito, structa: None, futuro_cat: None });
+                        .insert(nome.clone(), VarLocal { slot, categoria: cat_sujeito, structa: None, futuro_cat: None, celula: false, eh_closure: false, closure_ret: None });
                     // Ramo corresponde se o valor for verdadeiro (não zero).
                     self.emissor.test_reg_reg(Reg::Rax, Reg::Rax);
                     self.emissor.jcc_alvo(Cond::E, &rot_prox);
@@ -1971,7 +2531,7 @@ impl NativeCodegen {
                     .ok_or_else(|| "escopo local ausente".to_string())?
                     .insert(
                         nome.clone(),
-                        VarLocal { slot: msg_slot, categoria: Categoria::Texto, structa: None, futuro_cat: None },
+                        VarLocal { slot: msg_slot, categoria: Categoria::Texto, structa: None, futuro_cat: None, celula: false, eh_closure: false, closure_ret: None },
                     );
                 let cat_h = self.compilar_bloco(handler_bloco)?;
                 self.escopos.pop();

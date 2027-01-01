@@ -1,8 +1,8 @@
-# 13. Status das Funcionalidades (auditoria v0.21.0)
+# 13. Status das Funcionalidades (auditoria v0.22.0)
 
 Este documento confirma, **com testes automatizados e programas de exemplo
 executados**, o status de implementação das construções da linguagem fibonacci
-na versão **0.21.0**. Nada aqui é especulação: cada item marcado com ✅ foi
+na versão **0.22.0**. Nada aqui é especulação: cada item marcado com ✅ foi
 verificado nesta versão rodando `cargo test --release` (90 testes) ou
 executando os programas de `exemplos/`.
 
@@ -178,7 +178,7 @@ fn main(): Unit {
 | Captura de erros entre frames | **Implementado desde a v0.20.0** (unwinding): erro em função chamada dentro de `try` é capturado pelo handler do frame chamador (o mais próximo vence). VM: desempilha frames e propaga ao chamador (campo `chamador` no `Frame` — corrotinas suspensas ficam intercaladas na pilha, então o chamador não pode ser inferido do topo). Nativo: `_fib_error` percorre a cadeia de `rbp` consultando o registro global de blocos `try` (`__registro_tries`, endereços absolutos via fixups). **Corrotinas são fronteiras**: erro não capturado dentro de corrotina é erro do programa (exit 1). Conformidade estrita: 6 testes novos (captura aninhada, handler mais próximo, erro não capturado, corrotina) |
 | GC mark-and-sweep | Integrado na v0.9.1: `gc_objetos` registra valores complexos para rastreamento; coleta automática a cada N iterações; valores gerenciados por posse/`Rc` do Rust sem ciclos de referência. `gc.rs` é heap experimental standalone |
 | Traits/generics | Sintaxe aceita pelo parser; `impl Trait for Tipo` verificado, generics não verificados |
-| Closures/upvalues | **Implementadas na VM desde a v0.21.0**: lambdas `fn(params): tipo { ... }` com captura **por referência** (células compartilhadas — `Rc<RefCell>`; dois closures sobre a mesma variável compartilham estado; a closure sobrevive ao frame criador). Tipos de função `fn(...): ...` em parâmetros/retornos; re-exporto em lambdas aninhadas; sombra; erro capturado por `try/handle`. Opcodes `CriarFechamento`/`ChamarFechamento`/`Celular` (o `FecharUpvalue` antigo foi removido — a célula já vive no heap). **Nativo**: erro de compilação claro apontando para a VM (células compartilhadas exigem heap e chamada indireta no runtime — fase futura) |
+| Closures/upvalues | **Implementadas na VM desde a v0.21.0**: lambdas `fn(params): tipo { ... }` com captura **por referência** (células compartilhadas — `Rc<RefCell>`; dois closures sobre a mesma variável compartilham estado; a closure sobrevive ao frame criador). Tipos de função `fn(...): ...` em parâmetros/retornos; re-exporto em lambdas aninhadas; sombra; erro capturado por `try/handle`. Opcodes `CriarFechamento`/`ChamarFechamento`/`Celular` (o `FecharUpvalue` antigo foi removido — a célula já vive no heap). **Nativo desde a v0.22.0**: closure = ponteiro para `{código, env}` no heap (`_fib_alloc`); captura = célula de 8 bytes compartilhada; env = `{n, célula...}`; chamada indireta com env em r10; corpo emitido de forma diferida. Conformidade estrita VM/nativo: 7 testes (contador, fábrica, ordem superior, aninhamento, erro capturado, float, `while` mutável) |
 | JIT | Inexistente |
 
 ### Conformidade VM × Nativo verificada por execução real (v0.10.1)
@@ -234,14 +234,14 @@ Estado real, sem mito de "precisa de GC" e sem vazamento silencioso:
   atravessam as limpezas sem serem coletados por engano. Programa-peso de
   smoke: 5000 iterações com canal + corrotina em ~1.6 MB de RSS.
 
-## 📊 Resumo de testes (v0.21.0)
+## 📊 Resumo de testes (v0.22.0)
 
-**Total: 123 testes automatizados, todos passando** (`cargo test --release`)
+**Total: 132 testes automatizados, todos passando** (`cargo test --release`)
 
 | Arquivo | Testes | Cobertura |
 |---------|--------|-----------|
 | unitários (`src/*.rs`) | 16 | gc (3), formatter (2), package_manager (1), memória da VM (4), tabela de built-ins (6, v0.17.1: unicidade de nomes/ids, aridade, ids estáveis) |
-| `conformidade_integracao.rs` | 31 | 31 conformidade estrita VM/nativo — TODOS executam o binário e comparam stdout + código de saída |
+| `conformidade_integracao.rs` | 38 | 38 conformidade estrita VM/nativo — TODOS executam o binário e comparam stdout + código de saída |
 | `ffi_integracao.rs` | 3 | dlopen/dlsym, rand() |
 | `floats_integracao.rs` | 6 | aritmética, promoção, formatação limpa |
 | `arrays_structs_integracao.rs` | 7 | arrays, structs, acesso a campos |
@@ -251,7 +251,7 @@ Estado real, sem mito de "precisa de GC" e sem vazamento silencioso:
 | `traits_integracao.rs` | 4 | traits + impl + `self` + dispatch em runtime (nova na v0.9.0) |
 | `testes_memoria` (vm) | 4 | pressão de memória do GC: arrays/structs em laço longo (v0.9.1) |
 | `modulos_integracao.rs` | 9 | imports, alias, visibilidade, ciclos, constantes, cache incremental, conformidade VM/nativo (v0.10.0) |
-| `closures_integracao.rs` | 12 | lambdas na VM: contador compartilhado, fábrica (sobrevive ao frame), ordem superior, captura de parâmetro, aninhamento/re-exporto, sombra, laço, erro capturado, erro claro do nativo, cache incremental (v0.21.0) |
+| `closures_integracao.rs` | 14 | lambdas na VM: contador compartilhado, fábrica (sobrevive ao frame), ordem superior, captura de parâmetro, aninhamento/re-exporto, sombra, laço, erro capturado, erro claro do nativo, cache incremental (v0.21.0) |
 | `fs_integracao.rs` | 7 | `fs::ler_arquivo`/`escrever_arquivo`/`existe` na VM: round-trip, sobrescrita, existe, erros capturáveis e erro claro do nativo (v0.19.0) |
 
 ## 🔧 Compilação nativa
@@ -286,9 +286,12 @@ Estado real, sem mito de "precisa de GC" e sem vazamento silencioso:
 - **Desde a v0.14.0** o nativo gera dispatch de traits/`impl`
   (`obj.metodo(args)` — métodos viram funções `"Tipo.metodo"`, despacho
   estático), campos float em structs e concatenação de float
-- **Desde a v0.21.0** closures (lambdas) são **VM-only**: o nativo dá erro
-  de compilação claro ("disponível apenas na VM") — células compartilhadas
-  exigem heap e chamada indireta no runtime (fase futura)
+- **Desde a v0.22.0** closures também no **nativo**: objeto `{código, env}`
+  no heap, células de captura compartilhadas, chamada indireta (`call *rax`
+  com env em r10), corpo diferido (rótulo `<fechamento_N>`), promoção de
+  parâmetros/lets a célula na entrada/declaração. Limitações: chamada
+  imediata (`fn(){}()`) e via campo/expressão só na VM; recursão via
+  closure e closures `async` não suportadas
 - **Desde a v0.20.0** a captura de erros **atravessa frames** nos dois
   backends (unwinding): VM desempilha frames até o handler (campo `chamador`
   no frame; corrotinas são fronteiras); nativo usa `_fib_error` (cadeia de

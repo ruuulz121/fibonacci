@@ -1,6 +1,6 @@
 # fibonacci
 
-Linguagem de programação fibonacci e seu compilador `fib` (versão **0.21.0**), escritos em Rust usando apenas a biblioteca padrão (`std`).
+Linguagem de programação fibonacci e seu compilador `fib` (versão **0.22.0**), escritos em Rust usando apenas a biblioteca padrão (`std`).
 
 ## Recursos
 
@@ -68,6 +68,7 @@ Consulte `documentacao/01-introducao.md` e `fibonacci-compiler/FERRAMENTAS.md` p
 
 ## Changelog resumido
 
+- **v0.22.0** — **Closures no nativo** (paridade estrita: células de captura no heap, env `{n, células}`, chamada indireta com env em r10, corpo diferido) + **correção do bug histórico do `while` nativo** (condição compilada uma vez — laços com condição mutável giravam para sempre; descoberto pelos testes de closure em laço); 38 estritos, 132 testes.
 - **v0.21.0** — **Closures/upvalues na VM**: lambdas `fn(params): tipo { ... }` com captura por referência (células compartilhadas — contador, fábricas que sobrevivem ao frame), tipos de função `fn(...): ...`, aninhamento com re-exporto, erros capturáveis; opcodes `CriarFechamento`/`ChamarFechamento`/`Celular`; nativo dá erro claro (fase futura); 123 testes.
 - **v0.20.0** — **Captura de erros entre frames (unwinding)** nos dois backends: VM desempilha frames e propaga ao chamador (`chamador` no frame); nativo com `_fib_error` + registro global de blocos `try` percorrendo a cadeia de `rbp`; corrotinas são fronteiras (erro não capturado em corrotina = erro do programa). 6 testes estritos novos (31 estritos, 111 testes).
 - **v0.19.0** — **Fase 2: módulo `fs` na VM** (`ler_arquivo`/`escrever_arquivo`/`existe` via `std::fs`, erros capturáveis com `try/handle`; nativo dá erro claro); 104 testes.
@@ -111,10 +112,10 @@ O projeto segue [Semantic Versioning](https://semver.org/): `MAJOR.MINOR.PATCH`
 | **MINOR** | `0.5.6` → `0.6.0` | Adiciona recurso novo sem quebrar nada (ex: `while`, `ler_linha`) |
 | **PATCH** | `0.5.6` → `0.5.7` | Apenas correção de bugs ou documentação (ex: consertar divisão por zero) |
 
-## Status real dos recursos (v0.21.0)
+## Status real dos recursos (v0.22.0)
 
 Auditoria completa com testes em [`documentacao/13-status-funcionalidades.md`](documentacao/13-status-funcionalidades.md).
-Resumo do que **funciona de verdade** (123 testes automatizados passando):
+Resumo do que **funciona de verdade** (132 testes automatizados passando):
 
 - ✅ Funções, `print`/`println`, `if/else if/else`, `while`, `loop`, **`break`/`continue`**
 - ✅ **`match`** com literais, curinga `_` e identificadores — na VM **e no nativo**
@@ -129,7 +130,7 @@ Resumo do que **funciona de verdade** (123 testes automatizados passando):
 - ✅ Concatenação de strings (`"Olá, " + nome`, `"v=" + 7`, `"b=" + true`, `"x=" + 0.3`) na VM **e no nativo**; **`dormir(ms)`** nos dois (pausa o programa inteiro — modelo cooperativo)
 - ✅ **`time::agora(): i64`** (ms desde o epoch) — primeiro built-in com namespace, na VM **e no nativo** (ELF freestanding via syscall 96; Mach-O via libSystem)
 - ✅ **Módulo `fs` na VM**: `fs::ler_arquivo`/`fs::escrever_arquivo`/`fs::existe` (`std::fs`; falha de I/O = erro capturável com `try/handle`) — nativo dá erro de compilação claro apontando para a VM
-- ✅ **Closures/upvalues na VM** (v0.21.0): lambdas `fn(params): tipo { ... }` com captura por referência (células compartilhadas — padrão contador e fábricas), tipos de função `fn(...): ...`, aninhamento com re-exporto — nativo dá erro de compilação claro apontando para a VM
+- ✅ **Closures/upvalues na VM e no nativo** (v0.21.0/v0.22.0): lambdas `fn(params): tipo { ... }` com captura por referência (células compartilhadas — padrão contador e fábricas), tipos de função `fn(...): ...`, aninhamento com re-exporto; nativo com objeto `{código, env}` no heap e chamada indireta
 - ⚠️ `ler_linha()`, `string_para_inteiro`, `inteiro_para_string`: **na VM** — o backend nativo ainda não gera chamadas explícitas a essas três (lacuna pré-existente documentada em `13-status`); a conversão implícita via `+` funciona nos dois
 - ✅ **FFI C real** (`extern "C"`) na VM (dlopen/dlsym) e no compilador nativo
 - ✅ Compilação nativa x86_64: Linux (**ELF64 estático freestanding**), macOS (Mach-O), Windows (PE32+)
@@ -142,7 +143,7 @@ O que ainda é **parcial ou inexistente** (sem anúncio inflado):
 - ⚠️ GC generacional acoplado aos valores não existe — e não é necessário: posse/`Rc` liberam os valores e os registros canais/futuros têm mark-and-sweep próprio; `gc.rs` é um heap experimental standalone
 - ⚠️ Traits/generics: parser e verificação de `impl Trait for Tipo` existem, mas generics não são verificados. JIT: não existe.
 
-## Limitações conhecidas da v0.21.0
+## Limitações conhecidas da v0.22.0
 
 - Desenvolvido e validado em **macOS x86_64** (o binário nativo macOS executa e passa na conformidade estrita completa). Os binários para Linux (ELF estático) e Windows (PE32+) são gerados no cross-compile; o ELF foi validado estruturalmente (ET_EXEC, sem PT_INTERP/PT_DYNAMIC, desmontagem conferida) mas **não executado aqui** — teste no destino antes de produção.
 - Heap nativo (Linux) é **bump allocator sobre `mmap` (64 MiB), sem `free`/GC**: laços que alocam repetidamente (ex: `array_empurrar` em loop longo) podem esgotá-lo — o programa aborta com "fib: heap esgotado" em vez de corromper memória. A VM não tem esse limite (posse/`Rc` liberam valores).
