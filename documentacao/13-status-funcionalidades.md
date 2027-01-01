@@ -1,8 +1,8 @@
-# 13. Status das Funcionalidades (auditoria v0.17.1)
+# 13. Status das Funcionalidades (auditoria v0.18.0)
 
 Este documento confirma, **com testes automatizados e programas de exemplo
 executados**, o status de implementação das construções da linguagem fibonacci
-na versão **0.17.1**. Nada aqui é especulação: cada item marcado com ✅ foi
+na versão **0.18.0**. Nada aqui é especulação: cada item marcado com ✅ foi
 verificado nesta versão rodando `cargo test --release` (90 testes) ou
 executando os programas de `exemplos/`.
 
@@ -169,6 +169,8 @@ fn main(): Unit {
 | Dispatch de traits (`impl`) em código nativo | **Gerado desde a v0.14.0**: métodos viram funções `"Tipo.metodo"`, despacho estático pelo tipo do receptor (sem subtipagem na linguagem) |
 | `array_tamanho`/`array_empurrar`, structs/arrays como parâmetro/retorno | **Gerados no nativo desde a v0.13.0** (conformidade estrita) |
 | Concatenação de float no nativo | **Gerada desde a v0.14.0** (`_float_para_string`: arredonda 10 casas + trim, como `formatar_float` da VM) |
+| `time::agora(): i64` | **Implementado desde a v0.18.0** — primeiro built-in com namespace (`time::agora` na tabela genérica; `modulos.rs` resolve `time::agora` → built-in, sem alterar imports de usuário). VM: `SystemTime`; nativo: `gettimeofday` (syscall 96 no Linux/ELF freestanding; libSystem via PLT no macOS). Conformidade via invariantes (valor absoluto difere entre execuções) |
+| `time::dormir(ms)` (coroutine-aware) | **Aguardando definição de semântica** — dormir dentro de `async` deve suspender a corrotina (não bloquear a thread); requer deadlines no escalonador. A decidir antes de implementar |
 | `dormir(ms)`/sleep | **Implementado desde a v0.16.0** (VM: `thread::sleep`; nativo: `nanosleep` com `timespec` em slots do frame; pausa o programa inteiro — modelo cooperativo) |
 | Heap nativo sem libc | **Desde a v0.17.0**: Linux usa bump allocator sobre `mmap` (64 MiB, sem `free`/GC — laços que alocam muito podem esgotá-lo, abortando com "fib: heap esgotado"); macOS delega para `malloc`/`calloc` do libSystem |
 | `Chan<T>::new()` e blocos `async {}` | **Não existem** — sintaxe antiga removida da guia (v0.8.0) |
@@ -231,14 +233,14 @@ Estado real, sem mito de "precisa de GC" e sem vazamento silencioso:
   atravessam as limpezas sem serem coletados por engano. Programa-peso de
   smoke: 5000 iterações com canal + corrotina em ~1.6 MB de RSS.
 
-## 📊 Resumo de testes (v0.17.1)
+## 📊 Resumo de testes (v0.18.0)
 
-**Total: 96 testes automatizados, todos passando** (`cargo test --release`)
+**Total: 97 testes automatizados, todos passando** (`cargo test --release`)
 
 | Arquivo | Testes | Cobertura |
 |---------|--------|-----------|
 | unitários (`src/*.rs`) | 16 | gc (3), formatter (2), package_manager (1), memória da VM (4), tabela de built-ins (6, v0.17.1: unicidade de nomes/ids, aridade, ids estáveis) |
-| `conformidade_integracao.rs` | 24 | 24 conformidade estrita VM/nativo — TODOS executam o binário e comparam stdout + código de saída |
+| `conformidade_integracao.rs` | 25 | 25 conformidade estrita VM/nativo — TODOS executam o binário e comparam stdout + código de saída |
 | `ffi_integracao.rs` | 3 | dlopen/dlsym, rand() |
 | `floats_integracao.rs` | 6 | aritmética, promoção, formatação limpa |
 | `arrays_structs_integracao.rs` | 7 | arrays, structs, acesso a campos |

@@ -872,6 +872,22 @@ impl VM {
                             ));
                         }
                         std::thread::sleep(std::time::Duration::from_millis(ms as u64));
+                    } else if id == builtins::ID_TIME_AGORA as usize {
+                        // Built-in time.agora(): milissegundos desde o epoch
+                        // (SystemTime — relógio de parede, mesma fonte
+                        // conceitual do gettimeofday do nativo).
+                        if args.len() != 0 {
+                            return Err(ErroExecucao::novo(
+                                "time.agora espera 0 argumentos",
+                            ));
+                        }
+                        let ms = match std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                        {
+                            Ok(d) => d.as_millis() as i64,
+                            Err(_) => 0, // relógio antes do epoch (impraticável)
+                        };
+                        self.pilha.push(Valor::Inteiro(ms));
                     } else {
                         return Err(ErroExecucao::novo(&format!(
                             "Função nativa desconhecida (id {})",

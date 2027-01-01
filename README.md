@@ -1,6 +1,6 @@
 # fibonacci
 
-Linguagem de programação fibonacci e seu compilador `fib` (versão **0.17.1**), escritos em Rust usando apenas a biblioteca padrão (`std`).
+Linguagem de programação fibonacci e seu compilador `fib` (versão **0.18.0**), escritos em Rust usando apenas a biblioteca padrão (`std`).
 
 ## Recursos
 
@@ -68,6 +68,7 @@ Consulte `documentacao/01-introducao.md` e `fibonacci-compiler/FERRAMENTAS.md` p
 
 ## Changelog resumido
 
+- **v0.18.0** — **Fase 1 (time): `time::agora(): i64`** — primeiro built-in com namespace (mecanismo da Fase 0 validado de ponta a ponta); VM (`SystemTime`) e nativo (`gettimeofday`: syscall 96 no ELF freestanding, libSystem via PLT no Mach-O); conformidade por invariantes (25 estritos, 97 testes). `time::dormir` aguarda definição de semântica (suspensão de corotina).
 - **v0.17.1** — **Fase 0: registro genérico de built-ins** (`src/builtins.rs`: tabela única consultada por type checker, compilador e VM; ids estáveis; resolução `modulo::funcao` → built-in `"modulo.funcao"` como fallback, sem alterar imports de usuário); 96 testes.
 - **v0.17.0** — **ELF Linux estático freestanding**: `_start` próprio, syscalls diretas, heap bump sobre `mmap` (`_fib_alloc`/`_fib_calloc`); sem libc, sem PLT, sem loader. macOS mantém libSystem via PLT (delegação); Windows passa a dar erro de compilação claro ao usar heap.
 - **v0.16.0** — **`dormir(ms)`** na linguagem (VM: `thread::sleep`; nativo: `nanosleep` com `timespec` em slots do frame); pausa o programa inteiro (modelo cooperativo); 90 testes.
@@ -107,10 +108,10 @@ O projeto segue [Semantic Versioning](https://semver.org/): `MAJOR.MINOR.PATCH`
 | **MINOR** | `0.5.6` → `0.6.0` | Adiciona recurso novo sem quebrar nada (ex: `while`, `ler_linha`) |
 | **PATCH** | `0.5.6` → `0.5.7` | Apenas correção de bugs ou documentação (ex: consertar divisão por zero) |
 
-## Status real dos recursos (v0.17.1)
+## Status real dos recursos (v0.18.0)
 
 Auditoria completa com testes em [`documentacao/13-status-funcionalidades.md`](documentacao/13-status-funcionalidades.md).
-Resumo do que **funciona de verdade** (96 testes automatizados passando):
+Resumo do que **funciona de verdade** (97 testes automatizados passando):
 
 - ✅ Funções, `print`/`println`, `if/else if/else`, `while`, `loop`, **`break`/`continue`**
 - ✅ **`match`** com literais, curinga `_` e identificadores — na VM **e no nativo**
@@ -123,6 +124,7 @@ Resumo do que **funciona de verdade** (96 testes automatizados passando):
 - ✅ **Traits/`impl`** funcionais na VM (dispatch via `ChamarMetodo`) **e no nativo** (despacho estático `Tipo.metodo`)
 - ✅ **Módulos multi-arquivo** (`import`, `from ... import`, alias, `pub`, namespace `::`) e **compilação incremental** (cache de AST e de artefatos)
 - ✅ Concatenação de strings (`"Olá, " + nome`, `"v=" + 7`, `"b=" + true`, `"x=" + 0.3`) na VM **e no nativo**; **`dormir(ms)`** nos dois (pausa o programa inteiro — modelo cooperativo)
+- ✅ **`time::agora(): i64`** (ms desde o epoch) — primeiro built-in com namespace, na VM **e no nativo** (ELF freestanding via syscall 96; Mach-O via libSystem)
 - ⚠️ `ler_linha()`, `string_para_inteiro`, `inteiro_para_string`: **na VM** — o backend nativo ainda não gera chamadas explícitas a essas três (lacuna pré-existente documentada em `13-status`); a conversão implícita via `+` funciona nos dois
 - ✅ **FFI C real** (`extern "C"`) na VM (dlopen/dlsym) e no compilador nativo
 - ✅ Compilação nativa x86_64: Linux (**ELF64 estático freestanding**), macOS (Mach-O), Windows (PE32+)
@@ -136,7 +138,7 @@ O que ainda é **parcial ou inexistente** (sem anúncio inflado):
 - ⚠️ GC generacional acoplado aos valores não existe — e não é necessário: posse/`Rc` liberam os valores e os registros canais/futuros têm mark-and-sweep próprio; `gc.rs` é um heap experimental standalone
 - ⚠️ Traits/generics: parser e verificação de `impl Trait for Tipo` existem, mas generics não são verificados. JIT: não existe.
 
-## Limitações conhecidas da v0.17.1
+## Limitações conhecidas da v0.18.0
 
 - Desenvolvido e validado em **macOS x86_64** (o binário nativo macOS executa e passa na conformidade estrita completa). Os binários para Linux (ELF estático) e Windows (PE32+) são gerados no cross-compile; o ELF foi validado estruturalmente (ET_EXEC, sem PT_INTERP/PT_DYNAMIC, desmontagem conferida) mas **não executado aqui** — teste no destino antes de produção.
 - Heap nativo (Linux) é **bump allocator sobre `mmap` (64 MiB), sem `free`/GC**: laços que alocam repetidamente (ex: `array_empurrar` em loop longo) podem esgotá-lo — o programa aborta com "fib: heap esgotado" em vez de corromper memória. A VM não tem esse limite (posse/`Rc` liberam valores).

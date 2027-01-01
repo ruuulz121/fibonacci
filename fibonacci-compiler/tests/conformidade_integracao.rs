@@ -683,6 +683,25 @@ fn main(): Unit {
 "#
 );
 
+// time::agora(): o valor absoluto difere entre execuções (relógio), então a
+// conformidade usa invariantes determinísticos: valor positivo, monotonia
+// entre duas chamadas e grandeza de milissegundos-epoch (> 1e12 = pós-2001,
+// o que descobre confusão com segundos). Primeiro built-in com namespace —
+// exercita `time::agora` → tabela "time.agora" de ponta a ponta.
+teste_conformidade!(
+    time_agora_invariantes,
+    r#"
+package t;
+fn main(): Unit {
+    let a = time::agora();
+    let b = time::agora();
+    print("pos=" + (a > 0) + "\n");
+    print("mono=" + (b >= a) + "\n");
+    print("grandeza=" + (a > 1000000000000) + "\n");
+}
+"#
+);
+
 teste_conformidade!(
     canal_produtor_consumidor,
     r#"

@@ -52,11 +52,32 @@ O projeto segue versionamento semântico simplificado (`MAJOR.MINOR.PATCH`):
 - **MINOR**: novos recursos retrocompatíveis.
 - **PATCH**: correções de bugs retrocompatíveis.
 
-Versão atual: **0.17.1** (pré-lançamento, API instável).
+Versão atual: **0.18.0** (pré-lançamento, API instável).
 
 ## 12.4 Changelog
 
-### v0.17.1 (atual) — Fase 0: registro genérico de built-ins
+### v0.18.0 (atual) — Fase 1 (time): `time::agora()`
+
+- **`time::agora(): i64`** — milissegundos desde o epoch Unix. **Primeiro
+  built-in com namespace**: exercita de ponta a ponta o registro genérico da
+  Fase 0 (`time::agora` na tabela de `builtins.rs`; `modulos.rs` resolve
+  `time::agora` → built-in sem alterar imports de usuário). VM: `SystemTime`;
+  nativo: `gettimeofday` (syscall 96 no Linux/ELF freestanding; libSystem via
+  PLT no macOS — syscall direta é bloqueada com SIGSYS).
+- Invariantes de conformidade (valor absoluto difere entre execuções):
+  positivo, monótono entre chamadas, grandeza de ms-epoch (> 1e12) — teste
+  estrito `time_agora_invariantes` (25 estritos, 97 no total).
+- Depuração com lldb/otool/llvm-objdump revelou e corrigiu dois defeitos do
+  primeiro corte: `tv_usec` lido do slot errado (struct cresce em direção a
+  `rbp`) e buffer sem inicialização (resíduo de pilha vazava para o cálculo).
+  Buffer agora é pré-zeroado (defensivo).
+- `time::dormir(ms)` **não implementado**: a semântica (suspender a corotina
+  em vez de bloquear a thread, com deadlines no escalonador) será definida
+  antes — ver `13-status-funcionalidades.md`.
+
+## 12.4 Changelog
+
+### v0.17.1 (entregue) — Fase 0: registro genérico de built-ins
 
 - **`src/builtins.rs`**: tabela única de built-ins (nome, aridade, parâmetros,
   tipo de retorno, forma de execução — chamada nativa por id ou opcode

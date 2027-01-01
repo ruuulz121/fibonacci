@@ -1189,6 +1189,60 @@ impl NativeCodegen {
             return Ok(Categoria::Unidade);
         }
 
+        // Built-in time.agora(): milissegundos desde o epoch
+        // (gettimeofday: syscall 96 no Linux; libSystem via PLT no macOS —
+        // syscall direta é bloqueada com SIGSYS). Primeiro built-in com
+        // namespace: `time::agora` chega até aqui já resolvido pelo
+        // carregador de módulos para o nome da tabela ("time.agora").
+        if nome == "time.agora" {
+            if args.len() != 0 {
+                return Err("time.agora espera 0 argumentos".to_string());
+            }
+            if self.formato == FormatoObjeto::Pe64 {
+                return Err(
+                    "time.agora não suportado no alvo Windows ainda".to_string()
+                );
+            }
+            if self.formato == FormatoObjeto::Macho64 {
+                self.garantir_externo("gettimeofday");
+            }
+            let marca = self.slot_atual;
+            // struct timeval { tv_sec: i64, tv_usec: i64 } em dois slots
+            // adjacentes: a base é o SEGUNDO slot alocado (endereço mais
+            // baixo), então tv_usec (base + 8) cai exatamente no primeiro —
+            // ambos são scratch dedicado (não tocam slots vivos nem o rbp
+            // salvo: base ≥ 2 sempre, pois slots contam a partir de 1).
+            let slot_usec = self.novo_slot();
+            let slot_sec = self.novo_slot();
+            let slot_ms = self.novo_slot();
+            // gettimeofday(&timeval, NULL)
+            self.emissor.lea(Reg::Rdi, Reg::Rbp, desloc_slot(slot_sec));
+            self.emissor.xor_reg_reg(Reg::Rsi, Reg::Rsi); // timezone = NULL
+            // Pré-zera o buffer (defensivo: nunca lê resíduo de pilha).
+            self.emissor.xor_reg_reg(Reg::Rax, Reg::Rax);
+            self.emissor.mov_mem_reg(Reg::Rbp, desloc_slot(slot_sec), Reg::Rax);
+            self.emissor.mov_mem_reg(Reg::Rbp, desloc_slot(slot_usec), Reg::Rax);
+            if self.formato == FormatoObjeto::Macho64 {
+                self.emissor.call_alvo("__plt_gettimeofday");
+            } else {
+                self.emissor.mov_reg_imm32(Reg::Rax, 96); // SYS_gettimeofday
+                self.emissor.syscall();
+            }
+            // ms = tv_sec * 1000 + tv_usec / 1000 (truncado, como a VM)
+            self.emissor.mov_reg_mem(Reg::Rax, Reg::Rbp, desloc_slot(slot_usec));
+            self.emissor.mov_reg_imm64(Reg::Rcx, 1000);
+            self.emissor.xor_reg_reg(Reg::Rdx, Reg::Rdx);
+            self.emissor.div_reg(Reg::Rcx); // rax = usec / 1000
+            self.emissor.mov_mem_reg(Reg::Rbp, desloc_slot(slot_ms), Reg::Rax);
+            self.emissor.mov_reg_mem(Reg::Rax, Reg::Rbp, desloc_slot(slot_sec));
+            self.emissor.mov_reg_imm64(Reg::Rcx, 1000);
+            self.emissor.imul_reg_reg(Reg::Rax, Reg::Rcx); // rax = sec * 1000
+            self.emissor.mov_reg_mem(Reg::Rdx, Reg::Rbp, desloc_slot(slot_ms));
+            self.emissor.add_reg_reg(Reg::Rax, Reg::Rdx); // total em ms
+            self.slot_atual = marca;
+            return Ok(Categoria::Inteiro);
+        }
+
         // Built-in canal_novo(): aloca {buf, len, cap, esperando, entregue}.
         if nome == "canal_novo" {
             self.usou_canais = true;

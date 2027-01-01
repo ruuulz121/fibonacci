@@ -92,6 +92,8 @@ pub const ID_INTEIRO_PARA_STRING: u8 = 4;
 pub const ID_ARRAY_TAMANHO: u8 = 5;
 pub const ID_ARRAY_EMPURRAR: u8 = 6;
 pub const ID_DORMIR: u8 = 7;
+/// Primeiro built-in com namespace (v0.18.0): `time::agora()`.
+pub const ID_TIME_AGORA: u8 = 8;
 
 // ---------------------------------------------------------------------------
 // Tabela
@@ -201,6 +203,15 @@ pub fn todos() -> &'static [Builtin] {
                     retorno: RetornoBuiltin::Fixo(t_unidade()),
                     execucao: ExecucaoBuiltin::CanalReceber,
                 },
+                // --- Built-ins com namespace (resolvidos em modulos.rs:
+                // `time::agora` → entrada "time.agora") ---
+                Builtin {
+                    nome: "time.agora",
+                    aridade: 0,
+                    parametros: vec![],
+                    retorno: RetornoBuiltin::Fixo(t_i64()),
+                    execucao: ExecucaoBuiltin::Nativa(ID_TIME_AGORA),
+                },
             ]
         })
         .as_slice()
@@ -239,7 +250,7 @@ mod testes {
         for b in todos() {
             if let ExecucaoBuiltin::Nativa(id) = b.execucao {
                 assert!(vistos.insert(id), "id nativo duplicado: {}", id);
-                assert!(id <= ID_DORMIR, "id {} fora do intervalo conhecido", id);
+                assert!(id <= ID_TIME_AGORA, "id {} fora do intervalo conhecido", id);
             }
         }
         // Compatibilidade de bytecode: os ids históricos não podem mudar.
@@ -251,6 +262,7 @@ mod testes {
         assert_eq!(ID_ARRAY_TAMANHO, 5);
         assert_eq!(ID_ARRAY_EMPURRAR, 6);
         assert_eq!(ID_DORMIR, 7);
+        assert_eq!(ID_TIME_AGORA, 8);
     }
 
     #[test]
@@ -271,9 +283,9 @@ mod testes {
         assert!(buscar("dormir").is_some());
         assert!(buscar("canal_novo").is_some());
         assert!(buscar("nao_existe").is_none());
-        // Convenção de namespace: nada registrado ainda (Fase 0 prepara a
-        // mecânica; o registro de bibliotecas como `fs::ler_arquivo` é
-        // trabalho de fases futuras).
+        // Convenção de namespace: `time.agora` registrado na v0.18.0
+        // (primeiro built-in com namespace); demais bibliotecas ainda não.
+        assert!(buscar("time.agora").is_some());
         assert!(buscar("fs.ler_arquivo").is_none());
     }
 

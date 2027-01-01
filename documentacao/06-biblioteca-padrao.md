@@ -5,7 +5,8 @@
 > **O que existe de verdade** (built-ins globais, testados em `cargo test --release`):
 > `print`, `println`, `ler_linha`, `string_para_inteiro`, `inteiro_para_string`,
 > `array_tamanho`, `array_empurrar`, `canal_novo`, `send`, `recv`, `dormir`, e
-> corrotinas `async fn`/`await`. Exemplos executáveis em `fibonacci-compiler/exemplos/`.
+> corrotinas `async fn`/`await`. **Built-ins com namespace** (desde a v0.18.0):
+> `time::agora()`. Exemplos executáveis em `fibonacci-compiler/exemplos/`.
 >
 > **O que este documento descreve como projeto** (sintaxe com `import` e
 > `módulo::função` — `io::`, `json::`, `net::`, `fs::`, `time::`, `test::`,
@@ -47,6 +48,18 @@ let nome = io::ler_linha();
 io::print("Você digitou: ");
 io::print(nome);
 io::print("\n");
+```
+
+### `time::agora(): i64`
+Milissegundos desde o epoch Unix (relógio de parede). Primeiro built-in com
+namespace — resolvido pela tabela genérica de built-ins (`"time.agora"`), sem
+import de módulo. VM: `SystemTime`; nativo: `gettimeofday` (syscall 96 no
+Linux; libSystem via PLT no macOS).
+
+```fibonacci
+let t0 = time::agora();
+dormir(1000);
+print("decorrido(ms)=" + (time::agora() - t0) + "\n");  // ~1000
 ```
 
 ### `dormir(milissegundos: i32): Unit`
