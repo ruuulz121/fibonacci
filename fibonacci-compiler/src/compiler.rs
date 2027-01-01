@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 
 use crate::ast::*;
+use crate::builtins::{self, ExecucaoBuiltin};
 use crate::bytecode::{Chunk, FuncaoExternaInfo, Instrucao, Opcode, ValorConstante};
 
 /// Erro de compilação.
@@ -448,8 +449,9 @@ impl Compilador {
                 Ok(())
             }
             Expressao::Identificador(nome) => {
-                // Funções built-in (print, println, ler_linha) não precisam ser carregadas como variáveis
-                if nome == "print" || nome == "println" || nome == "ler_linha" || nome == "string_para_inteiro" || nome == "inteiro_para_string" || nome == "array_tamanho" || nome == "array_empurrar" || nome == "dormir" {
+                // Funções built-in (tabela genérica em builtins.rs) não
+                // precisam ser carregadas como variáveis.
+                if builtins::buscar(nome).is_some() {
                     return Ok(());
                 }
                 // Busca o índice da variável local
@@ -515,90 +517,41 @@ impl Compilador {
                 Ok(())
             }
             Expressao::Chamada { funcao, argumentos } => {
-                // Funções built-in print/println são tratadas como chamadas nativas
+                // Chamadas built-in: tabela genérica (builtins.rs). O
+                // bytecode emitido é idêntico ao das listas de nomes
+                // antigas — a tabela é apenas a fonte única de verdade.
                 if let Expressao::Identificador(ref nome) = funcao.as_ref() {
-                    if nome == "print" || nome == "println" {
-                        for arg in argumentos {
-                            self.compilar_expressao(arg)?;
+                    if let Some(b) = builtins::buscar(nome) {
+                        match b.execucao {
+                            ExecucaoBuiltin::CanalNovo => {
+                                // canal_novo() cria canal sem buffer
+                                // (legado: argumentos, se houver, são ignorados).
+                                self.emitir_instrucao(Instrucao::CanalNovo, 0);
+                                self.emitir_byte(0, 0); // capacidade 0 (síncrono)
+                            }
+                            ExecucaoBuiltin::CanalEnviar => {
+                                // send(canal, valor)
+                                for arg in argumentos {
+                                    self.compilar_expressao(arg)?;
+                                }
+                                self.emitir_instrucao(Instrucao::CanalEnviar, 0);
+                            }
+                            ExecucaoBuiltin::CanalReceber => {
+                                // recv(canal)
+                                for arg in argumentos {
+                                    self.compilar_expressao(arg)?;
+                                }
+                                self.emitir_instrucao(Instrucao::CanalReceber, 0);
+                            }
+                            ExecucaoBuiltin::Nativa(id) => {
+                                for arg in argumentos {
+                                    self.compilar_expressao(arg)?;
+                                }
+                                self.emitir_instrucao(Instrucao::ChamadaNativa, 0);
+                                self.emitir_byte(id, 0); // id da tabela
+                                self.emitir_byte(argumentos.len() as u8, 0);
+                            }
                         }
-                        let id_nativa: u8 = if nome == "println" { 1 } else { 0 };
-                        self.emitir_instrucao(Instrucao::ChamadaNativa, 0);
-                        self.emitir_byte(id_nativa, 0); // 0 = print, 1 = println
-                        self.emitir_byte(argumentos.len() as u8, 0);
-                        return Ok(());
-                    }
-                    if nome == "ler_linha" {
-                        // ler_linha() não recebe argumentos
-                        self.emitir_instrucao(Instrucao::ChamadaNativa, 0);
-                        self.emitir_byte(2, 0); // 2 = ler_linha
-                        self.emitir_byte(0, 0); // 0 argumentos
-                        return Ok(());
-                    }
-                    if nome == "string_para_inteiro" {
-                        for arg in argumentos {
-                            self.compilar_expressao(arg)?;
-                        }
-                        self.emitir_instrucao(Instrucao::ChamadaNativa, 0);
-                        self.emitir_byte(3, 0); // 3 = string_para_inteiro
-                        self.emitir_byte(1, 0); // 1 argumento
-                        return Ok(());
-                    }
-                    if nome == "inteiro_para_string" {
-                        for arg in argumentos {
-                            self.compilar_expressao(arg)?;
-                        }
-                        self.emitir_instrucao(Instrucao::ChamadaNativa, 0);
-                        self.emitir_byte(4, 0); // 4 = inteiro_para_string
-                        self.emitir_byte(1, 0); // 1 argumento
-                        return Ok(());
-                    }
-                    if nome == "array_tamanho" {
-                        for arg in argumentos {
-                            self.compilar_expressao(arg)?;
-                        }
-                        self.emitir_instrucao(Instrucao::ChamadaNativa, 0);
-                        self.emitir_byte(5, 0); // 5 = array_tamanho
-                        self.emitir_byte(1, 0); // 1 argumento
-                        return Ok(());
-                    }
-                    if nome == "array_empurrar" {
-                        for arg in argumentos {
-                            self.compilar_expressao(arg)?;
-                        }
-                        self.emitir_instrucao(Instrucao::ChamadaNativa, 0);
-                        self.emitir_byte(6, 0); // 6 = array_empurrar
-                        self.emitir_byte(2, 0); // 2 argumentos
-                        return Ok(());
-                    }
-                    if nome == "dormir" {
-                        for arg in argumentos {
-                            self.compilar_expressao(arg)?;
-                        }
-                        self.emitir_instrucao(Instrucao::ChamadaNativa, 0);
-                        self.emitir_byte(7, 0); // 7 = dormir
-                        self.emitir_byte(1, 0); // 1 argumento
-                        return Ok(());
-                    }
-                    if nome == "send" {
-                        // send(canal, valor)
-                        for arg in argumentos {
-                            self.compilar_expressao(arg)?;
-                        }
-                        self.emitir_instrucao(Instrucao::CanalEnviar, 0);
-                        return Ok(());
-                    }
-                    if nome == "recv" {
-                        // recv(canal)
-                        for arg in argumentos {
-                            self.compilar_expressao(arg)?;
-                        }
-                        self.emitir_instrucao(Instrucao::CanalReceber, 0);
-                        return Ok(());
-                    }
-                    if nome == "canal_novo" {
-                        // canal_novo() - cria canal sem buffer
-                        self.emitir_instrucao(Instrucao::CanalNovo, 0);
-                        self.emitir_byte(0, 0); // capacidade 0 (síncrono)
                         return Ok(());
                     }
                 }

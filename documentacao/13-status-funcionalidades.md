@@ -1,8 +1,8 @@
-# 13. Status das Funcionalidades (auditoria v0.17.0)
+# 13. Status das Funcionalidades (auditoria v0.17.1)
 
 Este documento confirma, **com testes automatizados e programas de exemplo
 executados**, o status de implementação das construções da linguagem fibonacci
-na versão **0.17.0**. Nada aqui é especulação: cada item marcado com ✅ foi
+na versão **0.17.1**. Nada aqui é especulação: cada item marcado com ✅ foi
 verificado nesta versão rodando `cargo test --release` (90 testes) ou
 executando os programas de `exemplos/`.
 
@@ -130,6 +130,10 @@ fn main(): Unit {
 - `string_para_inteiro(s)` → `i64` (ou `Null` se inválida)
 - `inteiro_para_string(n)` → `string`
 - `ler_linha()` lê uma linha do stdin
+- ⚠️ **Estas três funções funcionam na VM; o backend nativo ainda não gera
+  chamadas explícitas a elas** (lacuna pré-existente, verificada em v0.17.0
+  antes do registro genérico de built-ins da v0.17.1). A conversão implícita
+  via concatenação (`"v=" + 7`) funciona nos dois backends.
 
 ### FFI C (`extern "C"`)
 - VM: `dlopen`/`dlsym` em bibliotecas do sistema (3 testes em
@@ -227,13 +231,13 @@ Estado real, sem mito de "precisa de GC" e sem vazamento silencioso:
   atravessam as limpezas sem serem coletados por engano. Programa-peso de
   smoke: 5000 iterações com canal + corrotina em ~1.6 MB de RSS.
 
-## 📊 Resumo de testes (v0.17.0)
+## 📊 Resumo de testes (v0.17.1)
 
-**Total: 90 testes automatizados, todos passando** (`cargo test --release`)
+**Total: 96 testes automatizados, todos passando** (`cargo test --release`)
 
 | Arquivo | Testes | Cobertura |
 |---------|--------|-----------|
-| unitários (`src/main.rs`) | 10 | gc (3), formatter (2), package_manager (1), memória da VM (4) |
+| unitários (`src/*.rs`) | 16 | gc (3), formatter (2), package_manager (1), memória da VM (4), tabela de built-ins (6, v0.17.1: unicidade de nomes/ids, aridade, ids estáveis) |
 | `conformidade_integracao.rs` | 24 | 24 conformidade estrita VM/nativo — TODOS executam o binário e comparam stdout + código de saída |
 | `ffi_integracao.rs` | 3 | dlopen/dlsym, rand() |
 | `floats_integracao.rs` | 6 | aritmética, promoção, formatação limpa |

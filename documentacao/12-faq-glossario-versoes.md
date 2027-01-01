@@ -52,11 +52,36 @@ O projeto segue versionamento semântico simplificado (`MAJOR.MINOR.PATCH`):
 - **MINOR**: novos recursos retrocompatíveis.
 - **PATCH**: correções de bugs retrocompatíveis.
 
-Versão atual: **0.17.0** (pré-lançamento, API instável).
+Versão atual: **0.17.1** (pré-lançamento, API instável).
 
 ## 12.4 Changelog
 
-### v0.17.0 (atual) — ELF Linux estático freestanding (sem libc)
+### v0.17.1 (atual) — Fase 0: registro genérico de built-ins
+
+- **`src/builtins.rs`**: tabela única de built-ins (nome, aridade, parâmetros,
+  tipo de retorno, forma de execução — chamada nativa por id ou opcode
+  dedicado de canal). O type checker, o compilador de bytecode e a VM
+  consultam a tabela em vez de listas de nomes espalhadas; ids das chamadas
+  nativas (0–7) são constantes estáveis (`ID_PRINT`…`ID_DORMIR`) — o formato
+  do bytecode não muda.
+- **Resolução `modulo::funcao` no carregador de módulos**: `fs::ler_arquivo`
+  é consultado na tabela como `"fs.ler_arquivo"` (notação de ponto), como
+  fallback quando o namespace não é módulo do usuário nem tipo de enum —
+  namespaces de usuário têm precedência e o import de arquivos `.fib` não
+  muda. Nenhum built-in com namespace está registrado ainda (a mecânica
+  prepara as fases de biblioteca padrão).
+- **6 testes unitários** de consistência da tabela (nomes/ids únicos,
+  aridade == parâmetros, ids históricos estáveis). Suíte: **96 testes**.
+- Bug pré-existente corrigido: braço `Valor::Nulo` duplicado (inatingível)
+  em `print_nativa` da VM.
+- Lacuna pré-existente documentada (verificada com o binário v0.17.0 original):
+  `ler_linha`/`string_para_inteiro`/`inteiro_para_string` funcionam na VM,
+  mas o backend nativo não gera chamadas explícitas a essas três funções
+  (conversão implícita via `+` funciona nos dois).
+
+## 12.4 Changelog
+
+### v0.17.0 (entregue) — ELF Linux estático freestanding (sem libc)
 
 - **`_fib_alloc`/`_fib_calloc`** substituem todas as chamadas a
   `__plt_malloc`/`__plt_calloc` (15 pontos): no Linux/ELF, bump allocator

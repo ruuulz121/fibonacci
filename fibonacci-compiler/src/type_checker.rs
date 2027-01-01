@@ -3,6 +3,7 @@
 //! definidas na Etapa 2 (tipagem estática com inferência local).
 
 use crate::ast::*;
+use crate::builtins::{self, RetornoBuiltin};
 
 /// Erro de tipo com contexto.
 #[derive(Debug)]
@@ -39,31 +40,17 @@ struct ContextoTipos {
 impl ContextoTipos {
     fn novo() -> Self {
         let mut funcoes = std::collections::HashMap::new();
-        // Funções built-in
-        funcoes.insert("print".to_string(), (vec![Tipo::Primitivo(TipoPrimitivo::String)], Tipo::Primitivo(TipoPrimitivo::Unidade)));
-        funcoes.insert("println".to_string(), (vec![Tipo::Primitivo(TipoPrimitivo::String)], Tipo::Primitivo(TipoPrimitivo::Unidade)));
-        funcoes.insert("ler_linha".to_string(), (vec![], Tipo::Primitivo(TipoPrimitivo::String)));
-        funcoes.insert("string_para_inteiro".to_string(), (vec![Tipo::Primitivo(TipoPrimitivo::String)], Tipo::Primitivo(TipoPrimitivo::I64)));
-        funcoes.insert("inteiro_para_string".to_string(), (vec![Tipo::Primitivo(TipoPrimitivo::I64)], Tipo::Primitivo(TipoPrimitivo::String)));
-        funcoes.insert("array_tamanho".to_string(), (vec![Tipo::Vetor(Box::new(Tipo::Primitivo(TipoPrimitivo::Unidade)))], Tipo::Primitivo(TipoPrimitivo::I64)));
-        funcoes.insert("array_empurrar".to_string(), (vec![Tipo::Vetor(Box::new(Tipo::Primitivo(TipoPrimitivo::Unidade))), Tipo::Primitivo(TipoPrimitivo::Unidade)], Tipo::Primitivo(TipoPrimitivo::Unidade)));
-        funcoes.insert("canal_novo".to_string(), (vec![], Tipo::Canal(Box::new(Tipo::Primitivo(TipoPrimitivo::Unidade)))));
-        funcoes.insert("send".to_string(), (vec![Tipo::Canal(Box::new(Tipo::Primitivo(TipoPrimitivo::Unidade))), Tipo::Primitivo(TipoPrimitivo::Unidade)], Tipo::Primitivo(TipoPrimitivo::Unidade)));
-        funcoes.insert("recv".to_string(), (vec![Tipo::Canal(Box::new(Tipo::Primitivo(TipoPrimitivo::Unidade)))], Tipo::Primitivo(TipoPrimitivo::Unidade)));
-        funcoes.insert("dormir".to_string(), (vec![Tipo::Primitivo(TipoPrimitivo::I32)], Tipo::Primitivo(TipoPrimitivo::Unidade)));
-
         let mut variaveis = std::collections::HashMap::new();
-        variaveis.insert("print".to_string(), Tipo::Funcao(vec![Tipo::Primitivo(TipoPrimitivo::String)], Box::new(Tipo::Primitivo(TipoPrimitivo::Unidade))));
-        variaveis.insert("println".to_string(), Tipo::Funcao(vec![Tipo::Primitivo(TipoPrimitivo::String)], Box::new(Tipo::Primitivo(TipoPrimitivo::Unidade))));
-        variaveis.insert("ler_linha".to_string(), Tipo::Funcao(vec![], Box::new(Tipo::Primitivo(TipoPrimitivo::String))));
-        variaveis.insert("string_para_inteiro".to_string(), Tipo::Funcao(vec![Tipo::Primitivo(TipoPrimitivo::String)], Box::new(Tipo::Primitivo(TipoPrimitivo::I64))));
-        variaveis.insert("inteiro_para_string".to_string(), Tipo::Funcao(vec![Tipo::Primitivo(TipoPrimitivo::I64)], Box::new(Tipo::Primitivo(TipoPrimitivo::String))));
-        variaveis.insert("array_tamanho".to_string(), Tipo::Funcao(vec![Tipo::Vetor(Box::new(Tipo::Primitivo(TipoPrimitivo::Unidade)))], Box::new(Tipo::Primitivo(TipoPrimitivo::I64))));
-        variaveis.insert("array_empurrar".to_string(), Tipo::Funcao(vec![Tipo::Vetor(Box::new(Tipo::Primitivo(TipoPrimitivo::Unidade))), Tipo::Primitivo(TipoPrimitivo::Unidade)], Box::new(Tipo::Primitivo(TipoPrimitivo::Unidade))));
-        variaveis.insert("canal_novo".to_string(), Tipo::Funcao(vec![], Box::new(Tipo::Canal(Box::new(Tipo::Primitivo(TipoPrimitivo::Unidade))))));
-        variaveis.insert("send".to_string(), Tipo::Funcao(vec![Tipo::Canal(Box::new(Tipo::Primitivo(TipoPrimitivo::Unidade))), Tipo::Primitivo(TipoPrimitivo::Unidade)], Box::new(Tipo::Primitivo(TipoPrimitivo::Unidade))));
-        variaveis.insert("recv".to_string(), Tipo::Funcao(vec![Tipo::Canal(Box::new(Tipo::Primitivo(TipoPrimitivo::Unidade)))], Box::new(Tipo::Primitivo(TipoPrimitivo::Unidade))));
-        variaveis.insert("dormir".to_string(), Tipo::Funcao(vec![Tipo::Primitivo(TipoPrimitivo::I32)], Box::new(Tipo::Primitivo(TipoPrimitivo::Unidade))));
+        // Funções built-in: tabela genérica (builtins.rs) — fonte única
+        // de verdade compartilhada com o compilador e a VM.
+        for b in builtins::todos() {
+            let retorno = b.tipo_referencia();
+            funcoes.insert(b.nome.to_string(), (b.parametros.clone(), retorno.clone()));
+            variaveis.insert(
+                b.nome.to_string(),
+                Tipo::Funcao(b.parametros.clone(), Box::new(retorno)),
+            );
+        }
 
         Self {
             variaveis: vec![variaveis],
@@ -394,13 +381,18 @@ impl TypeChecker {
                 }
             }
             Expressao::Chamada { funcao, argumentos } => {
-                // Funções built-in aceitam qualquer tipo nos argumentos
+                // Funções built-in (tabela genérica em builtins.rs):
+                // aceitam qualquer tipo nos argumentos (comportamento
+                // legado). `array_empurrar` (RetornoBuiltin::PrimeiroArg)
+                // impõe a aridade e retorna o tipo do array (1º argumento).
                 if let Expressao::Identificador(nome) = funcao.as_ref() {
-                    if nome == "print" || nome == "println" || nome == "send" || nome == "recv" || nome == "canal_novo" || nome == "ler_linha" || nome == "string_para_inteiro" || nome == "inteiro_para_string" || nome == "array_tamanho" || nome == "array_empurrar" || nome == "dormir" {
-                        // array_empurrar retorna o mesmo tipo do array (primeiro arg).
-                        if nome == "array_empurrar" {
-                            if argumentos.len() != 2 {
-                                return Err(ErroTipo::novo("array_empurrar espera 2 argumentos (array, item)"));
+                    if let Some(b) = builtins::buscar(nome) {
+                        if let RetornoBuiltin::PrimeiroArg { .. } = b.retorno {
+                            if argumentos.len() != b.aridade {
+                                return Err(ErroTipo::novo(&format!(
+                                    "{} espera {} argumentos (array, item)",
+                                    b.nome, b.aridade
+                                )));
                             }
                             let tipo_array = self.verificar_expressao(&argumentos[0])?;
                             let _tipo_item = self.verificar_expressao(&argumentos[1])?;
@@ -409,20 +401,9 @@ impl TypeChecker {
                         for arg in argumentos {
                             self.verificar_expressao(arg)?;
                         }
-                        match nome.as_str() {
-                            "recv" => return Ok(Tipo::Primitivo(TipoPrimitivo::Unidade)),
-                            "ler_linha" => return Ok(Tipo::Primitivo(TipoPrimitivo::String)),
-                            "string_para_inteiro" => return Ok(Tipo::Primitivo(TipoPrimitivo::I64)),
-                            "inteiro_para_string" => return Ok(Tipo::Primitivo(TipoPrimitivo::String)),
-                            "array_tamanho" => return Ok(Tipo::Primitivo(TipoPrimitivo::I64)),
-                            "dormir" => return Ok(Tipo::Primitivo(TipoPrimitivo::Unidade)),
-                            // canal_novo cria um canal dinâmico (Canal(Unidade)),
-                            // compatível com qualquer Chan<T> declarado.
-                            "canal_novo" => return Ok(Tipo::Canal(Box::new(
-                                Tipo::Primitivo(TipoPrimitivo::Unidade),
-                            ))),
-                            _ => return Ok(Tipo::Primitivo(TipoPrimitivo::Unidade)),
-                        }
+                        // canal_novo cria um canal dinâmico (Canal(Unidade)),
+                        // compatível com qualquer Chan<T> declarado (legado).
+                        return Ok(b.tipo_referencia());
                     }
                 }
 

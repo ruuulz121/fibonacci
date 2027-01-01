@@ -1,6 +1,6 @@
 # fibonacci
 
-Linguagem de programação fibonacci e seu compilador `fib` (versão **0.17.0**), escritos em Rust usando apenas a biblioteca padrão (`std`).
+Linguagem de programação fibonacci e seu compilador `fib` (versão **0.17.1**), escritos em Rust usando apenas a biblioteca padrão (`std`).
 
 ## Recursos
 
@@ -23,7 +23,7 @@ Linguagem de programação fibonacci e seu compilador `fib` (versão **0.17.0**)
 - **FFI C real** (`extern "C"`): tipos primitivos, strings C, ponteiros e funções variádicas.
   - Na VM (`fib run`): resolução de símbolos via `dlopen`/`dlsym`.
   - No nativo (`fib build-native`): símbolos resolvidos pelo carregador dinâmico de cada SO.
-- **Entrada do usuário**: `ler_linha(): string` lê uma linha do stdin (v0.5.5).
+- **Entrada do usuário**: `ler_linha(): string` lê uma linha do stdin (v0.5.5; na VM — o nativo ainda não gera chamadas explícitas).
 - **Laços de repetição**: `while` e `loop` com saltos relativos (v0.5.6).
 - **Ferramentas**: `fib run`, `fib build`, `fib build-native`, `fib test`, `fib fmt`, `fib new`, `fib add`, `fib install`.
 
@@ -68,6 +68,7 @@ Consulte `documentacao/01-introducao.md` e `fibonacci-compiler/FERRAMENTAS.md` p
 
 ## Changelog resumido
 
+- **v0.17.1** — **Fase 0: registro genérico de built-ins** (`src/builtins.rs`: tabela única consultada por type checker, compilador e VM; ids estáveis; resolução `modulo::funcao` → built-in `"modulo.funcao"` como fallback, sem alterar imports de usuário); 96 testes.
 - **v0.17.0** — **ELF Linux estático freestanding**: `_start` próprio, syscalls diretas, heap bump sobre `mmap` (`_fib_alloc`/`_fib_calloc`); sem libc, sem PLT, sem loader. macOS mantém libSystem via PLT (delegação); Windows passa a dar erro de compilação claro ao usar heap.
 - **v0.16.0** — **`dormir(ms)`** na linguagem (VM: `thread::sleep`; nativo: `nanosleep` com `timespec` em slots do frame); pausa o programa inteiro (modelo cooperativo); 90 testes.
 - **v0.15.0** — **Escalonador de corotinas no nativo**: `async/await` (troca de contexto manual, pilha de 256 KiB por corotina, futuros com rendezvous, fire-and-forget) e **canais CSP** (`send`/`recv` com suspensão); TODOS os 23 testes de conformidade executam o binário nativo, 89 no total.
@@ -106,10 +107,10 @@ O projeto segue [Semantic Versioning](https://semver.org/): `MAJOR.MINOR.PATCH`
 | **MINOR** | `0.5.6` → `0.6.0` | Adiciona recurso novo sem quebrar nada (ex: `while`, `ler_linha`) |
 | **PATCH** | `0.5.6` → `0.5.7` | Apenas correção de bugs ou documentação (ex: consertar divisão por zero) |
 
-## Status real dos recursos (v0.17.0)
+## Status real dos recursos (v0.17.1)
 
 Auditoria completa com testes em [`documentacao/13-status-funcionalidades.md`](documentacao/13-status-funcionalidades.md).
-Resumo do que **funciona de verdade** (90 testes automatizados passando):
+Resumo do que **funciona de verdade** (96 testes automatizados passando):
 
 - ✅ Funções, `print`/`println`, `if/else if/else`, `while`, `loop`, **`break`/`continue`**
 - ✅ **`match`** com literais, curinga `_` e identificadores — na VM **e no nativo**
@@ -121,7 +122,8 @@ Resumo do que **funciona de verdade** (90 testes automatizados passando):
 - ✅ **Canais CSP** (`canal_novo`, `send`, `recv`) com rendezvous real na VM **e no nativo** (`recv` suspende a corotina até um `send`)
 - ✅ **Traits/`impl`** funcionais na VM (dispatch via `ChamarMetodo`) **e no nativo** (despacho estático `Tipo.metodo`)
 - ✅ **Módulos multi-arquivo** (`import`, `from ... import`, alias, `pub`, namespace `::`) e **compilação incremental** (cache de AST e de artefatos)
-- ✅ Concatenação de strings (`"Olá, " + nome`, `"v=" + 7`, `"b=" + true`, `"x=" + 0.3`) na VM **e no nativo**, `ler_linha()`, `string_para_inteiro`, `inteiro_para_string`, **`dormir(ms)`** (pausa o programa inteiro — modelo cooperativo)
+- ✅ Concatenação de strings (`"Olá, " + nome`, `"v=" + 7`, `"b=" + true`, `"x=" + 0.3`) na VM **e no nativo**; **`dormir(ms)`** nos dois (pausa o programa inteiro — modelo cooperativo)
+- ⚠️ `ler_linha()`, `string_para_inteiro`, `inteiro_para_string`: **na VM** — o backend nativo ainda não gera chamadas explícitas a essas três (lacuna pré-existente documentada em `13-status`); a conversão implícita via `+` funciona nos dois
 - ✅ **FFI C real** (`extern "C"`) na VM (dlopen/dlsym) e no compilador nativo
 - ✅ Compilação nativa x86_64: Linux (**ELF64 estático freestanding**), macOS (Mach-O), Windows (PE32+)
 - ✅ **Conformidade VM × nativo verificada por execução real**: TODOS os 24 testes de conformidade executam o binário nativo e comparam stdout **e** código de saída com a VM (funções, controle, aritmética, float, strings, `match`, arrays, structs, concatenação, `try/handle`, `?`, traits/`impl`, `async/await`, canais, `dormir`, módulos)
@@ -134,7 +136,7 @@ O que ainda é **parcial ou inexistente** (sem anúncio inflado):
 - ⚠️ GC generacional acoplado aos valores não existe — e não é necessário: posse/`Rc` liberam os valores e os registros canais/futuros têm mark-and-sweep próprio; `gc.rs` é um heap experimental standalone
 - ⚠️ Traits/generics: parser e verificação de `impl Trait for Tipo` existem, mas generics não são verificados. JIT: não existe.
 
-## Limitações conhecidas da v0.17.0
+## Limitações conhecidas da v0.17.1
 
 - Desenvolvido e validado em **macOS x86_64** (o binário nativo macOS executa e passa na conformidade estrita completa). Os binários para Linux (ELF estático) e Windows (PE32+) são gerados no cross-compile; o ELF foi validado estruturalmente (ET_EXEC, sem PT_INTERP/PT_DYNAMIC, desmontagem conferida) mas **não executado aqui** — teste no destino antes de produção.
 - Heap nativo (Linux) é **bump allocator sobre `mmap` (64 MiB), sem `free`/GC**: laços que alocam repetidamente (ex: `array_empurrar` em loop longo) podem esgotá-lo — o programa aborta com "fib: heap esgotado" em vez de corromper memória. A VM não tem esse limite (posse/`Rc` liberam valores).

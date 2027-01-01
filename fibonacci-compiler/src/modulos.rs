@@ -16,6 +16,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::ast::*;
+use crate::builtins;
 use crate::serializacao_ast::{desserializar_declaracoes, serializar_declaracoes};
 use crate::{lexer, parser};
 
@@ -841,6 +842,15 @@ fn resolver_caminho_modulo(
             });
         }
     }
+    // Built-in com namespace (`fs::ler_arquivo` → entrada "fs.ler_arquivo"
+    // na tabela genérica de built-ins). Namespaces de módulos do usuário
+    // (acima) e tipos de enum têm precedência; isto é o fallback para
+    // nomes que não são módulo importado nem tipo — o sistema de import
+    // de arquivos do usuário não é alterado.
+    let nome_builtin = builtins::chave_namespace(modulo, simbolo);
+    if builtins::buscar(&nome_builtin).is_some() {
+        return Ok(Expressao::Identificador(nome_builtin));
+    }
     Err(format!(
         "módulo ou tipo '{}' não importado em '{}' (use 'import {};')",
         modulo, ctx.origem, modulo
@@ -914,6 +924,23 @@ fn resolver_expressao(expr: &Expressao, ctx: &mut ContextoResolucao) -> Result<E
                         funcao: Box::new(Expressao::Identificador(mangled)),
                         argumentos: args,
                     });
+                }
+                // Fallback de built-in com namespace (`fs::fn(args)` →
+                // entrada "fs.fn" na tabela genérica). Variável local tem
+                // precedência: chamadas de método sobre variáveis (mesmo
+                // que com nome de "namespace") não são interceptadas.
+                if !eh_local(ns, ctx) {
+                    let nome_builtin = builtins::chave_namespace(ns, metodo);
+                    if builtins::buscar(&nome_builtin).is_some() {
+                        let mut args = Vec::with_capacity(argumentos.len());
+                        for a in argumentos {
+                            args.push(resolver_expressao(a, ctx)?);
+                        }
+                        return Ok(Expressao::Chamada {
+                            funcao: Box::new(Expressao::Identificador(nome_builtin)),
+                            argumentos: args,
+                        });
+                    }
                 }
             }
             Expressao::Metodo {

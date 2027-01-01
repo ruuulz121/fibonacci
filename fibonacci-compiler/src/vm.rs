@@ -6,6 +6,7 @@
 //!   - Corrotinas async/await (CriarFuturo / Suspender / Resumir)
 //!   - Tabela de símbolos para saltar para endereços de função
 
+use crate::builtins;
 use crate::bytecode::{Chunk, Instrucao, Opcode, ValorConstante};
 use crate::ffi::Ffi;
 use std::collections::HashMap;
@@ -797,17 +798,17 @@ impl VM {
                     }
                     args.reverse();
 
-                    if id == 0 {
+                    if id == builtins::ID_PRINT as usize {
                         // Built-in print.
                         let _ = print_nativa(args, false);
-                    } else if id == 1 {
+                    } else if id == builtins::ID_PRINTLN as usize {
                         // Built-in println.
                         let _ = print_nativa(args, true);
-                    } else if id == 2 {
+                    } else if id == builtins::ID_LER_LINHA as usize {
                         // Built-in ler_linha.
                         let resultado = ler_linha_nativa();
                         self.pilha.push(resultado);
-                    } else if id == 3 {
+                    } else if id == builtins::ID_STRING_PARA_INTEIRO as usize {
                         // Built-in string_para_inteiro.
                         if args.len() != 1 {
                             return Err(ErroExecucao::novo("string_para_inteiro espera 1 argumento"));
@@ -819,7 +820,7 @@ impl VM {
                             },
                             _ => return Err(ErroExecucao::novo("string_para_inteiro espera uma string")),
                         }
-                    } else if id == 4 {
+                    } else if id == builtins::ID_INTEIRO_PARA_STRING as usize {
                         // Built-in inteiro_para_string.
                         if args.len() != 1 {
                             return Err(ErroExecucao::novo("inteiro_para_string espera 1 argumento"));
@@ -828,7 +829,7 @@ impl VM {
                             Valor::Inteiro(n) => self.pilha.push(Valor::Texto(Rc::new(n.to_string()))),
                             _ => return Err(ErroExecucao::novo("inteiro_para_string espera um inteiro")),
                         }
-                    } else if id == 5 {
+                    } else if id == builtins::ID_ARRAY_TAMANHO as usize {
                         // Built-in array_tamanho.
                         if args.len() != 1 {
                             return Err(ErroExecucao::novo("array_tamanho espera 1 argumento"));
@@ -837,7 +838,7 @@ impl VM {
                             Valor::Array(arr) => self.pilha.push(Valor::Inteiro(arr.len() as i64)),
                             _ => return Err(ErroExecucao::novo("array_tamanho espera um array")),
                         }
-                    } else if id == 6 {
+                    } else if id == builtins::ID_ARRAY_EMPURRAR as usize {
                         // Built-in array_empurrar(array, valor).
                         if args.len() != 2 {
                             return Err(ErroExecucao::novo("array_empurrar espera 2 argumentos"));
@@ -851,7 +852,7 @@ impl VM {
                             }
                             _ => return Err(ErroExecucao::novo("array_empurrar espera um array")),
                         }
-                    } else if id == 7 {
+                    } else if id == builtins::ID_DORMIR as usize {
                         // Built-in dormir(ms): pausa a execução (modelo
                         // cooperativo — suspende o programa, não só a corrotina).
                         if args.len() != 1 {
@@ -878,11 +879,11 @@ impl VM {
                         )));
                     }
                     // print e println deixam Unidade na pilha (resultado da expressão).
-                    if id == 0 || id == 1 {
+                    if id == builtins::ID_PRINT as usize || id == builtins::ID_PRINTLN as usize {
                         self.pilha.push(Valor::Unidade);
                     }
                     // dormir também deixa Unidade na pilha.
-                    if id == 7 {
+                    if id == builtins::ID_DORMIR as usize {
                         self.pilha.push(Valor::Unidade);
                     }
                 }
@@ -1416,7 +1417,6 @@ fn print_nativa(args: Vec<Valor>, nova_linha: bool) -> Valor {
             Valor::Funcao(_) => print!("funcao"),
             Valor::Canal(_) => print!("canal"),
             Valor::Futuro(_) => print!("futuro"),
-            Valor::Nulo => print!("null"),
         }
     }
     if nova_linha {
