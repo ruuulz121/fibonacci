@@ -1,6 +1,6 @@
 # fibonacci
 
-Linguagem de programação fibonacci e seu compilador `fib` (versão **0.16.0**), escritos em Rust usando apenas a biblioteca padrão (`std`).
+Linguagem de programação fibonacci e seu compilador `fib` (versão **0.17.0**), escritos em Rust usando apenas a biblioteca padrão (`std`).
 
 ## Recursos
 
@@ -11,9 +11,15 @@ Linguagem de programação fibonacci e seu compilador `fib` (versão **0.16.0**)
   build limpo). Exemplo: `fib run exemplos/modulos/main.fib`.
 - **VM de bytecode**: `fib run arquivo.fib` — executa em qualquer plataforma com Rust.
 - **Compilação nativa AOT**: `fib build-native arquivo.fib -o programa [-t <alvo>]`
-  - `x86_64-linux` — ELF64 (estático sem FFI; dinâmico com `libc.so.6` se houver `extern "C"`)
-  - `x86_64-macos` — Mach-O (link fraco com libSystem via `dyld`)
-  - `x86_64-windows` — PE32+ (importando `kernel32.dll`/`ucrtbase`)
+  - `x86_64-linux` — ELF64 **estático freestanding** desde a v0.17.0: `_start`
+    próprio, syscalls diretas (`write`/`exit`/`nanosleep`/`mmap`), heap bump
+    sobre `mmap` — **sem libc, sem PLT, sem loader**. Com `extern "C"` volta a
+    ser dinâmico (`libc.so.6`), pois o FFI exige símbolos externos.
+  - `x86_64-macos` — Mach-O (libSystem via `dyld`; `malloc`/`calloc`/`nanosleep`
+    via stubs PLT — syscalls diretas são bloqueadas pelo macOS)
+  - `x86_64-windows` — PE32+ (build apenas; imports ainda não implementados —
+    heap gera erro de compilação claro; I/O compila mas não executa em Windows
+    real, alvo em construção)
 - **FFI C real** (`extern "C"`): tipos primitivos, strings C, ponteiros e funções variádicas.
   - Na VM (`fib run`): resolução de símbolos via `dlopen`/`dlsym`.
   - No nativo (`fib build-native`): símbolos resolvidos pelo carregador dinâmico de cada SO.
@@ -62,6 +68,7 @@ Consulte `documentacao/01-introducao.md` e `fibonacci-compiler/FERRAMENTAS.md` p
 
 ## Changelog resumido
 
+- **v0.17.0** — **ELF Linux estático freestanding**: `_start` próprio, syscalls diretas, heap bump sobre `mmap` (`_fib_alloc`/`_fib_calloc`); sem libc, sem PLT, sem loader. macOS mantém libSystem via PLT (delegação); Windows passa a dar erro de compilação claro ao usar heap.
 - **v0.16.0** — **`dormir(ms)`** na linguagem (VM: `thread::sleep`; nativo: `nanosleep` com `timespec` em slots do frame); pausa o programa inteiro (modelo cooperativo); 90 testes.
 - **v0.15.0** — **Escalonador de corotinas no nativo**: `async/await` (troca de contexto manual, pilha de 256 KiB por corotina, futuros com rendezvous, fire-and-forget) e **canais CSP** (`send`/`recv` com suspensão); TODOS os 23 testes de conformidade executam o binário nativo, 89 no total.
 - **v0.14.0** — Dispatch de **traits/`impl`** no **nativo** (`obj.metodo(args)`, despacho estático `Tipo.metodo`), campos float em structs e **concatenação de float** (`"x=" + 0.3`); conformidade estrita ampliada para 19 testes, 88 no total.
@@ -99,7 +106,7 @@ O projeto segue [Semantic Versioning](https://semver.org/): `MAJOR.MINOR.PATCH`
 | **MINOR** | `0.5.6` → `0.6.0` | Adiciona recurso novo sem quebrar nada (ex: `while`, `ler_linha`) |
 | **PATCH** | `0.5.6` → `0.5.7` | Apenas correção de bugs ou documentação (ex: consertar divisão por zero) |
 
-## Status real dos recursos (v0.16.0)
+## Status real dos recursos (v0.17.0)
 
 Auditoria completa com testes em [`documentacao/13-status-funcionalidades.md`](documentacao/13-status-funcionalidades.md).
 Resumo do que **funciona de verdade** (90 testes automatizados passando):
@@ -116,21 +123,21 @@ Resumo do que **funciona de verdade** (90 testes automatizados passando):
 - ✅ **Módulos multi-arquivo** (`import`, `from ... import`, alias, `pub`, namespace `::`) e **compilação incremental** (cache de AST e de artefatos)
 - ✅ Concatenação de strings (`"Olá, " + nome`, `"v=" + 7`, `"b=" + true`, `"x=" + 0.3`) na VM **e no nativo**, `ler_linha()`, `string_para_inteiro`, `inteiro_para_string`, **`dormir(ms)`** (pausa o programa inteiro — modelo cooperativo)
 - ✅ **FFI C real** (`extern "C"`) na VM (dlopen/dlsym) e no compilador nativo
-- ✅ Compilação nativa x86_64: Linux (ELF64), macOS (Mach-O), Windows (PE32+)
-- ✅ **Conformidade VM × nativo verificada por execução real**: TODOS os 23 testes de conformidade executam o binário nativo e comparam stdout **e** código de saída com a VM (funções, controle, aritmética, float, strings, `match`, arrays, structs, concatenação, `try/handle`, `?`, traits/`impl`, `async/await`, canais, módulos)
+- ✅ Compilação nativa x86_64: Linux (**ELF64 estático freestanding**), macOS (Mach-O), Windows (PE32+)
+- ✅ **Conformidade VM × nativo verificada por execução real**: TODOS os 24 testes de conformidade executam o binário nativo e comparam stdout **e** código de saída com a VM (funções, controle, aritmética, float, strings, `match`, arrays, structs, concatenação, `try/handle`, `?`, traits/`impl`, `async/await`, canais, `dormir`, módulos)
 
 O que ainda é **parcial ou inexistente** (sem anúncio inflado):
 
 - ⚠️ O runtime de corotinas cobre o modelo cooperativo (suspensão em `await`/`recv`/`dormir`); não há paralelismo real (threads) — uma corotina por vez, por decisão de design da linguagem
-- ⚠️ Sem `dormir()`/sleep nativo; interleaving de corrotinas só em pontos de bloqueio
 - ⚠️ Captura de erros não traversa frames (função chamada dentro de `try` propaga como erro de execução)
 - ⚠️ Closures/upvalues: opcodes registrados mas "não implementado" na VM
 - ⚠️ GC generacional acoplado aos valores não existe — e não é necessário: posse/`Rc` liberam os valores e os registros canais/futuros têm mark-and-sweep próprio; `gc.rs` é um heap experimental standalone
 - ⚠️ Traits/generics: parser e verificação de `impl Trait for Tipo` existem, mas generics não são verificados. JIT: não existe.
 
-## Limitações conhecidas da v0.16.0
+## Limitações conhecidas da v0.17.0
 
-- Desenvolvido e validado em **macOS x86_64** (o binário nativo macOS executa e passa na conformidade estrita completa). Os binários para Linux (ELF) e Windows (PE32+) são gerados no cross-compile; teste no destino antes de produção.
+- Desenvolvido e validado em **macOS x86_64** (o binário nativo macOS executa e passa na conformidade estrita completa). Os binários para Linux (ELF estático) e Windows (PE32+) são gerados no cross-compile; o ELF foi validado estruturalmente (ET_EXEC, sem PT_INTERP/PT_DYNAMIC, desmontagem conferida) mas **não executado aqui** — teste no destino antes de produção.
+- Heap nativo (Linux) é **bump allocator sobre `mmap` (64 MiB), sem `free`/GC**: laços que alocam repetidamente (ex: `array_empurrar` em loop longo) podem esgotá-lo — o programa aborta com "fib: heap esgotado" em vez de corromper memória. A VM não tem esse limite (posse/`Rc` liberam valores).
 - Binários nativos gerados em uma plataforma não rodam em outra; execute `fib run` para portabilidade ou compile no alvo desejado.
 - VM: sem mistura de argumentos inteiros/ponteiros e flutuantes na mesma chamada FFI variádica.
 - Nativo: sem argumentos na pilha, sem `argc`/`argv`, sem `enum`/globais mutáveis. `match`, arrays, structs (criação + campo) desde a v0.11.0, `try/handle`/`?` desde a v0.12.0, `array_tamanho`/`array_empurrar` + structs/arrays como parâmetro/retorno desde a v0.13.0, dispatch de traits + concatenação de float desde a v0.14.0 e `async/await` + canais desde a v0.15.0 são gerados.

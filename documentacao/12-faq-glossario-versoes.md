@@ -52,11 +52,32 @@ O projeto segue versionamento semântico simplificado (`MAJOR.MINOR.PATCH`):
 - **MINOR**: novos recursos retrocompatíveis.
 - **PATCH**: correções de bugs retrocompatíveis.
 
-Versão atual: **0.16.0** (pré-lançamento, API instável).
+Versão atual: **0.17.0** (pré-lançamento, API instável).
 
 ## 12.4 Changelog
 
-### v0.16.0 (atual) — `dormir(ms)` na linguagem (VM e nativo)
+### v0.17.0 (atual) — ELF Linux estático freestanding (sem libc)
+
+- **`_fib_alloc`/`_fib_calloc`** substituem todas as chamadas a
+  `__plt_malloc`/`__plt_calloc` (15 pontos): no Linux/ELF, bump allocator
+  sobre `mmap` (64 MiB, sem `free`/GC — honestidade: laços que alocam
+  repetidamente podem esgotar o heap, abortando com mensagem clara); no
+  macOS/Mach-O, delegação (tail-jump) para `malloc`/`calloc` do libSystem,
+  pois syscalls diretas são bloqueadas (SIGSYS).
+- Resultado: programas **sem `extern "C"`** geram ELF **estático
+  freestanding** — `_start` próprio, syscalls diretas
+  (`write`/`read`/`exit`/`nanosleep`/`mmap`), sem libc, sem PLT, sem
+  PT_INTERP/PT_DYNAMIC. Validado por parser de ELF + desmontagem
+  `llvm-objdump` (execução não testada no sandbox de desenvolvimento).
+- Com `extern "C"` o ELF continua dinâmico (`libc.so.6`) — o FFI é o único
+  motivo remanescente para enlace dinâmico.
+- **Windows/PE32+**: heap agora recebe erro de compilação claro (o backend PE
+  não tem tabela de imports; antes gerava binário quebrado em runtime).
+- Correções no `_fib_alloc` encontradas na desmontagem: tamanho preservado na
+  pilha através do `mmap` inicial e recarga de `HEAP_TOP` antes da escrita.
+- 90 testes seguem verdes (conformidade estrita: 24).
+
+### v0.16.0 (entregue) — `dormir(ms)` na linguagem (VM e nativo)
 
 - **`dormir(milissegundos: i32): Unit`**: pausa a execução — VM com
   `thread::sleep` e nativo com `nanosleep` (syscall Linux 35; libSystem via

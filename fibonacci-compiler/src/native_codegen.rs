@@ -174,6 +174,10 @@ pub struct NativeCodegen {
     usou_canais: bool,
     /// Base dos globais de corotinas/canais no BSS (alocada na primeira vez).
     bss_async_base: Option<usize>,
+    /// Base dos globais do heap (bump allocator) no BSS.
+    bss_heap_base: Option<usize>,
+    /// Marcado quando o heap (_fib_alloc/_fib_calloc) é usado.
+    usou_heap: bool,
 }
 
 impl NativeCodegen {
@@ -211,6 +215,8 @@ impl NativeCodegen {
             usou_async: false,
             usou_canais: false,
             bss_async_base: None,
+            bss_heap_base: None,
+            usou_heap: false,
         }
     }
 
@@ -310,8 +316,8 @@ impl NativeCodegen {
         {
             self.usou_async = true;
             self.garantir_globais_async();
-            self.garantir_externo("malloc");
-            self.garantir_externo("calloc");
+            self.garantir_heap();
+            self.garantir_heap();
         }
 
         // Primeira passagem: assinaturas de funções internas e externas.
@@ -561,6 +567,18 @@ impl NativeCodegen {
         }
         if !self.funcoes_definidas.iter().any(|n| n == "main") {
             return Err("função 'main' não compilada".to_string());
+        }
+
+        // O backend PE (Windows) ainda não tem tabela de imports nem
+        // syscalls: o heap (bump/mmap) não existe lá. Erro claro em vez de
+        // binário quebrado em runtime (mesma política do `dormir`).
+        if self.usou_heap && self.formato == FormatoObjeto::Pe64 {
+            return Err(
+                "alocação de memória (arrays, structs, concatenação, async) \
+                 não suportada no alvo Windows ainda — compile para Linux \
+                 (ELF estático) ou macOS (Mach-O)"
+                    .to_string(),
+            );
         }
 
         if self.formato == FormatoObjeto::Macho64 {
@@ -1176,7 +1194,7 @@ impl NativeCodegen {
             self.usou_canais = true;
             self.usou_async = true;
             self.garantir_globais_async();
-            self.garantir_externo("calloc");
+            self.garantir_heap();
             self.emissor.and_reg_imm32(Reg::Rsp, -16i32);
             self.emissor.call_alvo("_fib_canal_novo");
             return Ok(Categoria::Ponteiro);
@@ -1190,8 +1208,8 @@ impl NativeCodegen {
             self.usou_canais = true;
             self.usou_async = true;
             self.garantir_globais_async();
-            self.garantir_externo("calloc");
-            self.garantir_externo("malloc");
+            self.garantir_heap();
+            self.garantir_heap();
             let marca = self.slot_atual;
             let slot_c = self.novo_slot();
             let cat_c = self.compilar_expressao(&args[0])?;
@@ -1219,7 +1237,7 @@ impl NativeCodegen {
             self.usou_canais = true;
             self.usou_async = true;
             self.garantir_globais_async();
-            self.garantir_externo("calloc");
+            self.garantir_heap();
             let cat_c = self.compilar_expressao(&args[0])?;
             if cat_c != Categoria::Ponteiro {
                 return Err("recv espera um canal".to_string());
@@ -1248,7 +1266,7 @@ impl NativeCodegen {
             if args.len() != 2 {
                 return Err("array_empurrar espera 2 argumentos".to_string());
             }
-            self.garantir_externo("malloc");
+            self.garantir_heap();
             self.usou_array_empurrar = true;
             let marca = self.slot_atual;
             let slot_arr = self.novo_slot();
@@ -1362,7 +1380,7 @@ impl NativeCodegen {
         if assinatura.assincrona {
             self.usou_async = true;
             self.garantir_globais_async();
-            self.garantir_externo("calloc");
+            self.garantir_heap();
             self.emitir_endereco_rotulo(Reg::Rax, nome);
             self.emitir_global(Reg::Rcx, Self::G_FN_PEND);
             self.emissor.mov_mem_reg(Reg::Rcx, 0, Reg::Rax);
@@ -1515,7 +1533,7 @@ impl NativeCodegen {
         if matches!(operador, OperadorBinario::Mais)
             && (cat_e == Categoria::Texto || cat_d == Categoria::Texto)
         {
-            self.garantir_externo("malloc");
+            self.garantir_heap();
             let slot_dir = self.novo_slot();
             // A direita está em rax (ou xmm0, se float); preserva em um slot.
             if cat_d.eh_float() {
@@ -1879,14 +1897,14 @@ impl NativeCodegen {
             .get(nome)
             .cloned()
             .ok_or_else(|| format!("struct '{}' não definido em código nativo", nome))?;
-        self.garantir_externo("malloc");
+        self.garantir_heap();
         let tam = (layout.len() * 8) as u32;
         let marca = self.slot_atual;
         let slot = self.novo_slot();
         // buf = malloc(tam), com pilha alinhada a 16 bytes.
         self.emissor.mov_reg_imm32(Reg::Rdi, tam);
         self.emissor.and_reg_imm32(Reg::Rsp, -16i32);
-        self.emissor.call_alvo("__plt_malloc");
+        self.emissor.call_alvo("_fib_alloc");
         self.emissor.mov_mem_reg(Reg::Rbp, desloc_slot(slot), Reg::Rax);
 
         for (i, (campo_nome, cat)) in layout.iter().enumerate() {
@@ -1965,7 +1983,7 @@ impl NativeCodegen {
         &mut self,
         elementos: &[Expressao],
     ) -> Result<Categoria, String> {
-        self.garantir_externo("malloc");
+        self.garantir_heap();
         let n = elementos.len();
         let marca = self.slot_atual;
         let slot_hdr = self.novo_slot();
@@ -1974,14 +1992,14 @@ impl NativeCodegen {
         // header = malloc(24)
         self.emissor.mov_reg_imm32(Reg::Rdi, 24);
         self.emissor.and_reg_imm32(Reg::Rsp, -16i32);
-        self.emissor.call_alvo("__plt_malloc");
+        self.emissor.call_alvo("_fib_alloc");
         self.emissor.mov_mem_reg(Reg::Rbp, desloc_slot(slot_hdr), Reg::Rax);
 
         // data = malloc(n*8) (mínimo 8 para arrays vazios)
         let tam_data = if n == 0 { 8u32 } else { (n * 8) as u32 };
         self.emissor.mov_reg_imm32(Reg::Rdi, tam_data);
         self.emissor.and_reg_imm32(Reg::Rsp, -16i32);
-        self.emissor.call_alvo("__plt_malloc");
+        self.emissor.call_alvo("_fib_alloc");
         self.emissor.mov_mem_reg(Reg::Rbp, desloc_slot(slot_data), Reg::Rax);
         // header.data_ptr = data
         self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rbp, desloc_slot(slot_hdr));
@@ -2116,6 +2134,41 @@ impl NativeCodegen {
             .push(Fixup::BssImm { pos, offset: base + offset_const });
     }
 
+    // --------- Heap (bump allocator freestanding) ---------
+
+    /// Offsets dos globais do heap dentro do BSS: [top, end].
+    const HEAP_TOP: usize = 0;
+    const HEAP_END: usize = 8;
+    const HEAP_TAM: usize = 16;
+    /// Tamanho da região mmap do heap (64 MiB).
+    const HEAP_SIZE: u64 = 64 * 1024 * 1024;
+
+    /// Reserva `n` bytes no BSS e retorna o offset relativo ao início do BSS.
+    fn reservar_bss(&mut self, n: usize) -> usize {
+        let base = self.tamanho_bss as usize;
+        self.tamanho_bss = (base + n + 16) as u64;
+        base
+    }
+
+    /// Garante os globais do heap no BSS (alocados uma única vez).
+    fn garantir_heap(&mut self) {
+        if self.bss_heap_base.is_none() {
+            self.bss_heap_base = Some(self.reservar_bss(Self::HEAP_TAM));
+            self.usou_heap = true;
+        }
+    }
+
+    /// Carrega em `reg` o endereço de um global do heap (BSS).
+    fn emitir_heap_global(&mut self, reg: Reg, off: usize) {
+        let base = self
+            .bss_heap_base
+            .expect("globais do heap não alocados");
+        let pos = self.emissor.mov_reg_imm64_placeholder(reg);
+        self.emissor
+            .fixups
+            .push(Fixup::BssImm { pos, offset: base + off });
+    }
+
     /// Carrega em `reg` o endereço absoluto de um rótulo de código.
     fn emitir_endereco_rotulo(&mut self, reg: Reg, alvo: &str) {
         let pos = self.emissor.mov_reg_imm64_placeholder(reg);
@@ -2129,7 +2182,7 @@ impl NativeCodegen {
     fn emitir_await(&mut self, inner: &Expressao) -> Result<Categoria, String> {
         self.usou_async = true;
         self.garantir_globais_async();
-        self.garantir_externo("calloc");
+        self.garantir_heap();
         let cat = match inner {
             Expressao::Identificador(n) => {
                 self.resolver_variavel(n).and_then(|v| v.futuro_cat)
@@ -2176,7 +2229,7 @@ impl NativeCodegen {
         match cat {
             Categoria::Texto => Ok(()), // já é ponteiro para string
             Categoria::Inteiro => {
-                self.garantir_externo("malloc");
+                self.garantir_heap();
                 // O valor está em rax; _int_para_string espera o argumento em rdi.
                 self.emissor.mov_reg_reg(Reg::Rdi, Reg::Rax);
                 self.emissor.call_alvo("_int_para_string");
@@ -2198,13 +2251,13 @@ impl NativeCodegen {
             }
             Categoria::Caractere => {
                 // rax = código do char → malloc(2), [buf]=char, [buf+1]=0.
-                self.garantir_externo("malloc");
+                self.garantir_heap();
                 let marca = self.slot_atual;
                 let slot = self.novo_slot();
                 self.emissor.mov_mem_reg(Reg::Rbp, desloc_slot(slot), Reg::Rax);
                 self.emissor.mov_reg_imm32(Reg::Rdi, 2);
                 self.emissor.and_reg_imm32(Reg::Rsp, -16i32);
-                self.emissor.call_alvo("__plt_malloc");
+                self.emissor.call_alvo("_fib_alloc");
                 self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rbp, desloc_slot(slot));
                 self.emissor.mov_mem8_reg(Reg::Rax, 0, Reg::Rcx);
                 self.emissor.mov_mem8_imm(Reg::Rax, 1, 0);
@@ -2218,7 +2271,7 @@ impl NativeCodegen {
             }
             Categoria::Flutuante => {
                 // O valor está em xmm0; _float_para_string devolve a string em rax.
-                self.garantir_externo("malloc");
+                self.garantir_heap();
                 self.usou_float_para_string = true;
                 self.emissor.call_alvo("_float_para_string");
                 Ok(())
@@ -2280,7 +2333,7 @@ impl NativeCodegen {
         self.emissor.inc_reg(Reg::Rax);
         self.emissor.mov_reg_reg(Reg::Rdi, Reg::Rax);
         self.emissor.and_reg_imm32(Reg::Rsp, -16i32);
-        self.emissor.call_alvo("__plt_malloc");
+        self.emissor.call_alvo("_fib_alloc");
         self.emissor.mov_mem_reg(Reg::Rbp, -16, Reg::Rax); // buf
 
         // rsi = buf + len; reconstrói |valor| e escreve dígitos de trás para frente.
@@ -2378,7 +2431,7 @@ impl NativeCodegen {
         // buf = malloc(total), com pilha alinhada a 16 bytes.
         self.emissor.mov_reg_reg(Reg::Rdi, Reg::Rcx);
         self.emissor.and_reg_imm32(Reg::Rsp, -16i32);
-        self.emissor.call_alvo("__plt_malloc");
+        self.emissor.call_alvo("_fib_alloc");
         self.emissor.mov_mem_reg(Reg::Rbp, -40, Reg::Rax);
 
         // Copia `a` para `buf`.
@@ -2422,8 +2475,8 @@ impl NativeCodegen {
         self.emitir_rotina_print_bool();
         self.emitir_rotina_print_float();
         // `_str_concat`/`_int_para_string` só existem se o programa usou
-        // concatenação (precisa de malloc).
-        if self.externas_indice.contains_key("malloc") {
+        // concatenação/conversões (usa o heap).
+        if self.usou_heap {
             self.emitir_rotina_str_concat();
             self.emitir_rotina_int_para_string();
         }
@@ -2448,6 +2501,11 @@ impl NativeCodegen {
             self.emitir_rotina_canal_novo();
             self.emitir_rotina_canal_enviar();
             self.emitir_rotina_canal_receber();
+        }
+        if self.usou_heap && self.formato == FormatoObjeto::Elf64 {
+            self.emitir_rotina_heap_init();
+            self.emitir_rotina_fib_alloc();
+            self.emitir_rotina_fib_calloc();
         }
         if self.precisa_abort {
             self.emitir_rotina_fib_abort();
@@ -2471,8 +2529,8 @@ impl NativeCodegen {
         self.emitir_rotina_print_bool_macos();
         self.emitir_rotina_print_float_macos();
         // `_str_concat`/`_int_para_string` só existem se o programa usou
-        // concatenação (precisa de malloc).
-        if self.externas_indice.contains_key("malloc") {
+        // concatenação/conversões (usa o heap).
+        if self.usou_heap {
             self.emitir_rotina_str_concat();
             self.emitir_rotina_int_para_string();
         }
@@ -2497,6 +2555,10 @@ impl NativeCodegen {
             self.emitir_rotina_canal_novo();
             self.emitir_rotina_canal_enviar();
             self.emitir_rotina_canal_receber();
+        }
+        if self.usou_heap {
+            self.emitir_rotina_fib_alloc();
+            self.emitir_rotina_fib_calloc();
         }
         if self.precisa_abort {
             self.emitir_rotina_fib_abort();
@@ -3034,13 +3096,13 @@ impl NativeCodegen {
         // Pilha do agendador: malloc(65536).
         self.emissor.mov_reg_imm32(Reg::Rdi, 65536);
         self.emissor.and_reg_imm32(Reg::Rsp, -16i32);
-        self.emissor.call_alvo("__plt_malloc");
+        self.emissor.call_alvo("_fib_alloc");
         self.emissor.mov_mem_reg(Reg::Rbp, -8, Reg::Rax);
         // coro da main: calloc(1, 208).
         self.emissor.mov_reg_imm32(Reg::Rdi, 1);
         self.emissor.mov_reg_imm32(Reg::Rsi, 208);
         self.emissor.and_reg_imm32(Reg::Rsp, -16i32);
-        self.emissor.call_alvo("__plt_calloc");
+        self.emissor.call_alvo("_fib_calloc");
         self.emissor.mov_mem_reg(Reg::Rbp, -16, Reg::Rax);
         // coro_principal = coro; coro_atual = coro.
         self.emitir_global(Reg::Rcx, Self::G_CORO_PRINC);
@@ -3183,13 +3245,13 @@ impl NativeCodegen {
         // stack = malloc(262144)
         self.emissor.mov_reg_imm32(Reg::Rdi, 262144);
         self.emissor.and_reg_imm32(Reg::Rsp, -16i32);
-        self.emissor.call_alvo("__plt_malloc");
+        self.emissor.call_alvo("_fib_alloc");
         self.emissor.mov_mem_reg(Reg::Rbp, -72, Reg::Rax);
         // coro = calloc(1, 208)
         self.emissor.mov_reg_imm32(Reg::Rdi, 1);
         self.emissor.mov_reg_imm32(Reg::Rsi, 208);
         self.emissor.and_reg_imm32(Reg::Rsp, -16i32);
-        self.emissor.call_alvo("__plt_calloc");
+        self.emissor.call_alvo("_fib_calloc");
         self.emissor.mov_mem_reg(Reg::Rbp, -64, Reg::Rax); // coro
         // coro->fn = G_FN_PEND
         self.emitir_global(Reg::Rcx, Self::G_FN_PEND);
@@ -3300,7 +3362,7 @@ impl NativeCodegen {
         self.emissor.mov_reg_imm32(Reg::Rdi, 1);
         self.emissor.mov_reg_imm32(Reg::Rsi, 40);
         self.emissor.and_reg_imm32(Reg::Rsp, -16i32);
-        self.emissor.call_alvo("__plt_calloc");
+        self.emissor.call_alvo("_fib_calloc");
         self.emissor.leave();
         self.emissor.ret();
     }
@@ -3354,7 +3416,7 @@ impl NativeCodegen {
         self.emissor.mov_reg_reg(Reg::Rdi, Reg::R8);
         self.emissor.shl_reg_imm8(Reg::Rdi, 3);
         self.emissor.and_reg_imm32(Reg::Rsp, -16i32);
-        self.emissor.call_alvo("__plt_malloc"); // rax = novo buffer
+        self.emissor.call_alvo("_fib_alloc"); // rax = novo buffer
         self.emissor.mov_mem_reg(Reg::Rbp, -24, Reg::Rax);
         // copia `len` elementos do buffer antigo para o novo
         self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rbp, -8); // canal
@@ -3448,6 +3510,118 @@ impl NativeCodegen {
         self.emissor.ret();
     }
 
+    // --------- Heap freestanding: bump allocator sobre mmap (ELF) ---------
+
+    /// `_fib_heap_init()`: reserva a região do heap via `mmap` (Linux/ELF).
+    fn emitir_rotina_heap_init(&mut self) {
+        self.rotulo_auxiliar("_fib_heap_init");
+        // mmap(0, HEAP_SIZE, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0)
+        self.emissor.xor_reg_reg(Reg::Rdi, Reg::Rdi); // addr = 0
+        self.emissor.mov_reg_imm64(Reg::Rsi, Self::HEAP_SIZE); // len
+        self.emissor.mov_reg_imm32(Reg::Rdx, 3); // prot RW
+        self.emissor.mov_reg_imm32(Reg::R10, 0x22); // PRIVATE | ANONYMOUS
+        self.emissor.mov_reg_imm64(Reg::R8, u64::MAX); // fd = -1
+        self.emissor.xor_reg_reg(Reg::R9, Reg::R9); // offset = 0
+        self.emissor.mov_reg_imm32(Reg::Rax, 9); // SYS_mmap
+        self.emissor.syscall();
+        // mmap retorna endereço (positivo) ou -errno (negativo) em erro.
+        let rot_ok = self.emissor.rotulo_unico("heap_ok");
+        self.emissor.test_reg_reg(Reg::Rax, Reg::Rax);
+        self.emissor.jcc_alvo(Cond::Ns, &rot_ok);
+        self.emitir_string_ptr(Reg::Rdi, "fib: mmap do heap falhou\n");
+        self.precisa_abort = true;
+        self.emissor.call_alvo("_fib_abort");
+        self.emissor.rotulo(&rot_ok);
+        // g_heap_top = rax; g_heap_end = rax + HEAP_SIZE
+        self.emitir_heap_global(Reg::Rcx, Self::HEAP_TOP);
+        self.emissor.mov_mem_reg(Reg::Rcx, 0, Reg::Rax);
+        self.emitir_heap_global(Reg::Rcx, Self::HEAP_END);
+        self.emissor.lea(Reg::Rdx, Reg::Rax, Self::HEAP_SIZE as i32);
+        self.emissor.mov_mem_reg(Reg::Rcx, 0, Reg::Rdx);
+        self.emissor.ret();
+    }
+
+    /// `_fib_alloc(rdi = size) -> rax`: aloca `size` bytes (alinhados a 16) do
+    /// heap. No ELF usa o bump allocator sobre a região mmap (freestanding,
+    /// sem libc); no Mach-O delega para o `malloc` do libSystem (tail-jump),
+    /// pois syscalls diretas são bloqueadas no macOS.
+    fn emitir_rotina_fib_alloc(&mut self) {
+        if self.formato == FormatoObjeto::Macho64 {
+            self.garantir_externo("malloc");
+            self.rotulo_auxiliar("_fib_alloc");
+            self.emissor.jmp_alvo("__plt_malloc");
+            return;
+        }
+        self.rotulo_auxiliar("_fib_alloc");
+        // rax = align16(rdi)
+        self.emissor.lea(Reg::Rax, Reg::Rdi, 15);
+        self.emissor.and_reg_imm32(Reg::Rax, -16i32);
+        // inicializa o heap na primeira alocação. `_fib_heap_init` destrói
+        // rax (retorno do mmap), então preservamos o tamanho na pilha
+        // (na entrada rsp ≡ 8 mod 16; após o push, ≡ 0 — alinhado para a
+        // chamada aninhada).
+        self.emitir_heap_global(Reg::Rcx, Self::HEAP_TOP);
+        self.emissor.mov_reg_mem(Reg::Rdx, Reg::Rcx, 0);
+        self.emissor.test_reg_reg(Reg::Rdx, Reg::Rdx);
+        let rot_init = self.emissor.rotulo_unico("alloc_noinit");
+        self.emissor.jcc_alvo(Cond::Ne, &rot_init);
+        self.emissor.push(Reg::Rax);
+        self.emissor.call_alvo("_fib_heap_init");
+        self.emissor.pop(Reg::Rax);
+        self.emissor.rotulo(&rot_init);
+        // novo_top = top + rax; se novo_top > end → OOM
+        self.emitir_heap_global(Reg::Rcx, Self::HEAP_TOP);
+        self.emissor.mov_reg_mem(Reg::R8, Reg::Rcx, 0); // r8 = top
+        self.emitir_heap_global(Reg::Rcx, Self::HEAP_END);
+        self.emissor.mov_reg_mem(Reg::R9, Reg::Rcx, 0); // r9 = end
+        self.emissor.mov_reg_reg(Reg::Rdx, Reg::R8);
+        self.emissor.add_reg_reg(Reg::Rdx, Reg::Rax); // rdx = novo top
+        self.emissor.cmp_reg_reg(Reg::Rdx, Reg::R9);
+        let rot_oom = self.emissor.rotulo_unico("alloc_oom");
+        self.emissor.jcc_alvo(Cond::A, &rot_oom); // novo_top > end
+        self.emitir_heap_global(Reg::Rcx, Self::HEAP_TOP);
+        self.emissor.mov_mem_reg(Reg::Rcx, 0, Reg::Rdx); // g_heap_top = novo_top
+        self.emissor.mov_reg_reg(Reg::Rax, Reg::R8); // retorna o top antigo
+        self.emissor.ret();
+        self.emissor.rotulo(&rot_oom);
+        self.emitir_string_ptr(Reg::Rdi, "fib: heap esgotado\n");
+        self.precisa_abort = true;
+        self.emissor.call_alvo("_fib_abort");
+    }
+
+    /// `_fib_calloc(rdi = count, rsi = size) -> rax`: aloca e zera. No ELF usa
+    /// o bump allocator + `rep stosb`; no Mach-O delega para o `calloc`.
+    fn emitir_rotina_fib_calloc(&mut self) {
+        if self.formato == FormatoObjeto::Macho64 {
+            self.garantir_externo("calloc");
+            self.rotulo_auxiliar("_fib_calloc");
+            self.emissor.jmp_alvo("__plt_calloc");
+            return;
+        }
+        self.rotulo_auxiliar("_fib_calloc");
+        self.emissor.push(Reg::Rbp);
+        self.emissor.mov_reg_reg(Reg::Rbp, Reg::Rsp);
+        self.emissor.bytes(&[0x48, 0x83, 0xEC, 0x20]); // sub rsp, 32
+        // Slots: -8 count, -16 size, -24 ptr
+        self.emissor.mov_mem_reg(Reg::Rbp, -8, Reg::Rdi);
+        self.emissor.mov_mem_reg(Reg::Rbp, -16, Reg::Rsi);
+        self.emissor.mov_reg_reg(Reg::Rax, Reg::Rdi);
+        self.emissor.imul_reg_reg(Reg::Rax, Reg::Rsi); // total = count * size
+        self.emissor.mov_reg_reg(Reg::Rdi, Reg::Rax);
+        self.emissor.call_alvo("_fib_alloc"); // rax = ptr
+        self.emissor.mov_mem_reg(Reg::Rbp, -24, Reg::Rax);
+        // zera [ptr .. ptr+total)
+        self.emissor.mov_reg_reg(Reg::Rdi, Reg::Rax); // dst
+        self.emissor.xor_reg_reg(Reg::Rax, Reg::Rax); // al = 0
+        self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rbp, -8); // count
+        self.emissor.mov_reg_mem(Reg::Rdx, Reg::Rbp, -16); // size
+        self.emissor.imul_reg_reg(Reg::Rcx, Reg::Rdx); // rcx = total
+        self.emissor.bytes(&[0xF3, 0xAA]); // rep stosb
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::Rbp, -24); // retorna ptr
+        self.emissor.leave();
+        self.emissor.ret();
+    }
+
     /// `_fib_aguardar_todas()`: chamada no fim da main — entrega o controle ao
     /// agendador até todas as corotinas concluírem (fire-and-forget).
     fn emitir_rotina_aguardar_todas(&mut self) {
@@ -3499,7 +3673,7 @@ impl NativeCodegen {
         // new_hdr = malloc(24)
         self.emissor.mov_reg_imm32(Reg::Rdi, 24);
         self.emissor.and_reg_imm32(Reg::Rsp, -16i32);
-        self.emissor.call_alvo("__plt_malloc");
+        self.emissor.call_alvo("_fib_alloc");
         self.emissor.mov_mem_reg(Reg::Rbp, -40, Reg::Rax);
 
         // new_data = malloc(new_len * 8)
@@ -3507,7 +3681,7 @@ impl NativeCodegen {
         self.emissor.shl_reg_imm8(Reg::Rax, 3);
         self.emissor.mov_reg_reg(Reg::Rdi, Reg::Rax);
         self.emissor.and_reg_imm32(Reg::Rsp, -16i32);
-        self.emissor.call_alvo("__plt_malloc");
+        self.emissor.call_alvo("_fib_alloc");
         self.emissor.mov_mem_reg(Reg::Rbp, -48, Reg::Rax);
 
         // Copia `len` elementos de old_data para new_data.
@@ -3559,7 +3733,7 @@ impl NativeCodegen {
         // buf = malloc(11)
         self.emissor.mov_reg_imm32(Reg::Rdi, 11);
         self.emissor.and_reg_imm32(Reg::Rsp, -16i32);
-        self.emissor.call_alvo("__plt_malloc");
+        self.emissor.call_alvo("_fib_alloc");
         self.emissor.mov_mem_reg(Reg::Rbp, -32, Reg::Rax);
 
         // 10 dígitos LSB-first: temp[0] em [rbp-8], ..., temp[9] em [rbp-17].
