@@ -474,6 +474,53 @@ fn main(): Unit {
 "#
 );
 
+teste_conformidade!(
+    array_tamanho_e_empurrar,
+    r#"
+package t;
+fn main(): Unit {
+    let a = [1, 2, 3];
+    print(array_tamanho(a));
+    print(",");
+    let b = array_empurrar(a, 4);
+    print(array_tamanho(a));
+    print(",");
+    print(array_tamanho(b));
+    print(",");
+    print(b[3]);
+    print("\n");
+}
+"#
+);
+
+teste_conformidade!(
+    struct_e_array_como_parametro_e_retorno,
+    r#"
+package t;
+struct Ponto { x: i32, y: i32 };
+fn soma_x(p: Ponto): i32 {
+    return p.x + p.y;
+}
+fn cria(a: i32, b: i32): Ponto {
+    return Ponto { x: a, y: b };
+}
+fn pares(): Vec<i32> {
+    return [1, 2, 3];
+}
+fn tam(arr: Vec<i32>): i32 {
+    return array_tamanho(arr);
+}
+fn main(): Unit {
+    print(soma_x(cria(3, 4)));
+    print("\n");
+    print(tam(pares()));
+    print("\n");
+    print(tam([7, 8, 9, 10]));
+    print("\n");
+}
+"#
+);
+
 // ===== try/handle =====
 
 teste_conformidade!(

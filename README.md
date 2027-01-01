@@ -1,6 +1,6 @@
 # fibonacci
 
-Linguagem de programação fibonacci e seu compilador `fib` (versão **0.12.0**), escritos em Rust usando apenas a biblioteca padrão (`std`).
+Linguagem de programação fibonacci e seu compilador `fib` (versão **0.13.0**), escritos em Rust usando apenas a biblioteca padrão (`std`).
 
 ## Recursos
 
@@ -62,6 +62,7 @@ Consulte `documentacao/01-introducao.md` e `fibonacci-compiler/FERRAMENTAS.md` p
 
 ## Changelog resumido
 
+- **v0.13.0** — `array_tamanho`/`array_empurrar` (semântica de valor, como na VM) e structs/arrays (`Vec<T>`) como **parâmetro/retorno** no **nativo**; conformidade estrita ampliada para 17 testes, 86 no total. Concatenação de float no nativo fica para o próximo passo (exige *shortest round-trip* para paridade exata).
 - **v0.12.0** — `try/handle` e `?` no **nativo** via unwinding em tempo de compilação (captura divisão por zero, índice fora dos limites e `?` em nulo; erro não capturado encerra com mensagem no stderr); conformidade estrita ampliada para 15 testes, 84 no total.
 - **v0.11.0** — `match`, arrays (`[...]`/`arr[i]`), structs (criação + campo) e concatenação texto+número/bool/nulo gerados no **nativo** com paridade estrita à VM; conformidade ampliada para 12 testes estritos, 83 testes.
 - **v0.10.1** — Conformidade VM/nativo verificada por execução real: Mach-O macOS executável (enlace dinâmico libSystem, `LC_MAIN`, fixups), float e concatenação de strings idênticos à VM, suíte de conformidade estrita, 80 testes.
@@ -95,14 +96,14 @@ O projeto segue [Semantic Versioning](https://semver.org/): `MAJOR.MINOR.PATCH`
 | **MINOR** | `0.5.6` → `0.6.0` | Adiciona recurso novo sem quebrar nada (ex: `while`, `ler_linha`) |
 | **PATCH** | `0.5.6` → `0.5.7` | Apenas correção de bugs ou documentação (ex: consertar divisão por zero) |
 
-## Status real dos recursos (v0.12.0)
+## Status real dos recursos (v0.13.0)
 
 Auditoria completa com testes em [`documentacao/13-status-funcionalidades.md`](documentacao/13-status-funcionalidades.md).
-Resumo do que **funciona de verdade** (84 testes automatizados passando):
+Resumo do que **funciona de verdade** (86 testes automatizados passando):
 
 - ✅ Funções, `print`/`println`, `if/else if/else`, `while`, `loop`, **`break`/`continue`**
 - ✅ **`match`** com literais, curinga `_` e identificadores — na VM **e no nativo**
-- ✅ **Arrays** (`[...]`, `arr[i]`) na VM **e no nativo**; `array_tamanho`/`array_empurrar` na VM
+- ✅ **Arrays** (`[...]`, `arr[i]`, `array_tamanho`, `array_empurrar`) na VM **e no nativo**; structs/arrays como parâmetro/retorno no nativo
 - ✅ **Structs** (`struct`, criação, acesso a campos) na VM **e no nativo**
 - ✅ **`try/handle` com captura real de erros** — `handle e => { ... }` vincula a mensagem; na VM **e no nativo** (divisão por zero, índice fora dos limites, `?` em nulo)
 - ✅ **Operador `?`** — propaga `Null` como erro capturável; na VM **e no nativo**
@@ -117,18 +118,18 @@ Resumo do que **funciona de verdade** (84 testes automatizados passando):
 
 O que ainda é **parcial ou inexistente** (sem anúncio inflado):
 
-- ⚠️ **Nativo ainda não gera**: canais, `async/await`, dispatch de traits, `array_tamanho`/`array_empurrar`, structs/arrays como parâmetro/retorno, concatenação de float (erro claro do compilador em vez de divergir da VM)
+- ⚠️ **Nativo ainda não gera**: canais, `async/await`, dispatch de traits, concatenação de float (erro claro do compilador em vez de divergir da VM)
 - ⚠️ Sem `dormir()`/sleep nativo; interleaving de corrotinas só em pontos de bloqueio
 - ⚠️ Captura de erros não traversa frames (função chamada dentro de `try` propaga como erro de execução)
 - ⚠️ Closures/upvalues: opcodes registrados mas "não implementado" na VM
 - ⚠️ GC generacional acoplado aos valores não existe — e não é necessário: posse/`Rc` liberam os valores e os registros canais/futuros têm mark-and-sweep próprio; `gc.rs` é um heap experimental standalone
 - ⚠️ Traits/generics: parser e verificação de `impl Trait for Tipo` existem, mas generics não são verificados. JIT: não existe.
 
-## Limitações conhecidas da v0.12.0
+## Limitações conhecidas da v0.13.0
 
 - Desenvolvido e validado em **macOS x86_64** (o binário nativo macOS agora executa e passa na conformidade estrita). Os binários para Linux (ELF) e Windows (PE32+) são gerados no cross-compile, mas a execução só foi verificada por build; teste no destino antes de produção.
 - Binários nativos gerados em uma plataforma não rodam em outra; execute `fib run` para portabilidade ou compile no alvo desejado.
 - VM: sem mistura de argumentos inteiros/ponteiros e flutuantes na mesma chamada FFI variádica.
-- Nativo: sem argumentos na pilha, sem `argc`/`argv`, sem `enum`/globais/canais/`async`/dispatch de traits. `match`, arrays, structs (criação + campo) desde a v0.11.0 e `try/handle`/`?` desde a v0.12.0 são gerados.
+- Nativo: sem argumentos na pilha, sem `argc`/`argv`, sem `enum`/globais/canais/`async`/dispatch de traits. `match`, arrays, structs (criação + campo) desde a v0.11.0, `try/handle`/`?` desde a v0.12.0 e `array_tamanho`/`array_empurrar` + structs/arrays como parâmetro/retorno desde a v0.13.0 são gerados.
 - Canais: sempre síncronos (`canal_novo()` sem capacidade); `recv` tipado como `Unit`.
 - Módulos: `pub const` com valor literal é inlinado; constantes não literais e globais mutáveis entre módulos não são suportadas no nativo.

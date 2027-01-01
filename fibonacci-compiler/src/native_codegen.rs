@@ -158,6 +158,8 @@ pub struct NativeCodegen {
     /// Marcado quando algum erro é levantado sem `try` capturando (exige
     /// `_fib_abort` para encerrar o programa com a mensagem, como na VM).
     precisa_abort: bool,
+    /// Marcado quando `array_empurrar` é usado (exige a rotina `_array_empurrar`).
+    usou_array_empurrar: bool,
 }
 
 impl NativeCodegen {
@@ -190,6 +192,7 @@ impl NativeCodegen {
             pilha_lacos_nativos: Vec::new(),
             pilha_tries: Vec::new(),
             precisa_abort: false,
+            usou_array_empurrar: false,
         }
     }
 
@@ -267,6 +270,26 @@ impl NativeCodegen {
         }
         self.formato = formato;
 
+        // Pré-passagem: registra o layout de TODOS os structs antes das
+        // assinaturas, para que uma função possa usar um struct declarado
+        // depois dela como parâmetro/retorno.
+        for decl in declaracoes {
+            if let Declaracao::Estrutura { nome, campos, .. } = decl {
+                let mut layout = Vec::with_capacity(campos.len());
+                for (campo, tipo) in campos {
+                    let cat = categoria_do_tipo(tipo)?;
+                    if cat.eh_float() {
+                        return Err(format!(
+                            "struct '{}': campos float ainda não suportados em código nativo",
+                            nome
+                        ));
+                    }
+                    layout.push((campo.clone(), cat));
+                }
+                self.structs.insert(nome.clone(), layout);
+            }
+        }
+
         // Primeira passagem: assinaturas de funções internas e externas.
         for decl in declaracoes {
             match decl {
@@ -275,9 +298,9 @@ impl NativeCodegen {
                     let tipo_ret = retorno
                         .clone()
                         .unwrap_or(Tipo::Primitivo(TipoPrimitivo::Unidade));
-                    categoria_do_tipo(&tipo_ret)?;
+                    self.categoria_de_tipo(&tipo_ret)?;
                     for (_, t) in parametros {
-                        categoria_do_tipo(t)?;
+                        self.categoria_de_tipo(t)?;
                     }
                     self.funcoes.insert(
                         nome.clone(),
@@ -515,7 +538,7 @@ impl NativeCodegen {
         let tipo_ret = retorno
             .cloned()
             .unwrap_or(Tipo::Primitivo(TipoPrimitivo::Unidade));
-        let cat_ret = categoria_do_tipo(&tipo_ret)?;
+        let cat_ret = self.categoria_de_tipo(&tipo_ret)?;
         let rotulo_ret = format!("__ret_{}", nome);
 
         self.emissor.rotulo(nome);
@@ -539,7 +562,7 @@ impl NativeCodegen {
         let mut ig = 0usize;
         let mut ix = 0usize;
         for (nome_param, tipo_param) in parametros {
-            let cat = categoria_do_tipo(tipo_param)?;
+            let cat = self.categoria_de_tipo(tipo_param)?;
             let slot = self.novo_slot();
             if cat.eh_float() {
                 if ix >= 8 {
@@ -565,9 +588,14 @@ impl NativeCodegen {
                     .mov_mem_reg(Reg::Rbp, desloc_slot(slot), REGS_ARG_GPR[ig]);
                 ig += 1;
             }
+            // Parâmetro de struct carrega o tipo, para `obj.campo` resolver o offset.
+            let structa_param = match tipo_param {
+                Tipo::Nomeado(n) if self.structs.contains_key(n) => Some(n.clone()),
+                _ => None,
+            };
             self.escopos.last_mut().unwrap().insert(
                 nome_param.clone(),
-                VarLocal { slot, categoria: cat, structa: None },
+                VarLocal { slot, categoria: cat, structa: structa_param },
             );
         }
 
@@ -642,7 +670,7 @@ impl NativeCodegen {
                 let categoria_final = if structa.is_some() {
                     Categoria::Ponteiro
                 } else if let Some(t) = tipo {
-                    let esperada = categoria_do_tipo(t)?;
+                    let esperada = self.categoria_de_tipo(t)?;
                     if esperada.eh_float() != categoria.eh_float() {
                         return Err(format!(
                             "declaração local '{}': tipo {:?} incompatível com o valor gerado",
@@ -953,6 +981,48 @@ impl NativeCodegen {
             return Ok(Categoria::Unidade);
         }
 
+        // Built-in array_tamanho(arr): lê o campo `len` do cabeçalho do array.
+        if nome == "array_tamanho" {
+            if args.len() != 1 {
+                return Err("array_tamanho espera 1 argumento".to_string());
+            }
+            let cat = self.compilar_expressao(&args[0])?;
+            if cat != Categoria::Ponteiro {
+                return Err("array_tamanho espera um array".to_string());
+            }
+            self.emissor.mov_reg_mem(Reg::Rax, Reg::Rax, 8); // rax = len
+            return Ok(Categoria::Inteiro);
+        }
+
+        // Built-in array_empurrar(arr, valor): retorna um NOVO array com o
+        // valor acrescentado (semântica de valor da VM; o original não muda).
+        if nome == "array_empurrar" {
+            if args.len() != 2 {
+                return Err("array_empurrar espera 2 argumentos".to_string());
+            }
+            self.garantir_externo("malloc");
+            self.usou_array_empurrar = true;
+            let marca = self.slot_atual;
+            let slot_arr = self.novo_slot();
+            let cat_arr = self.compilar_expressao(&args[0])?;
+            if cat_arr != Categoria::Ponteiro {
+                return Err("array_empurrar espera um array".to_string());
+            }
+            self.emissor.mov_mem_reg(Reg::Rbp, desloc_slot(slot_arr), Reg::Rax);
+            let slot_val = self.novo_slot();
+            let cat_val = self.compilar_expressao(&args[1])?;
+            if cat_val.eh_float() {
+                return Err("arrays de float ainda não suportados em código nativo".to_string());
+            }
+            self.emissor.mov_mem_reg(Reg::Rbp, desloc_slot(slot_val), Reg::Rax);
+            // rdi = arr (cabeçalho), rsi = valor
+            self.emissor.mov_reg_mem(Reg::Rdi, Reg::Rbp, desloc_slot(slot_arr));
+            self.emissor.mov_reg_mem(Reg::Rsi, Reg::Rbp, desloc_slot(slot_val));
+            self.emissor.call_alvo("_array_empurrar");
+            self.slot_atual = marca;
+            return Ok(Categoria::Ponteiro);
+        }
+
         let assinatura = self
             .funcoes
             .get(nome)
@@ -992,7 +1062,7 @@ impl NativeCodegen {
         let mut ix = 0usize;
         for i in 0..args.len() {
             let esperado = match assinatura.params.get(i) {
-                Some(t) => Some((t.clone(), categoria_do_tipo(t)?)),
+                Some(t) => Some((t.clone(), self.categoria_de_tipo(t)?)),
                 None => None,
             };
             let eh_float = match &esperado {
@@ -1076,11 +1146,28 @@ impl NativeCodegen {
             Tipo::Primitivo(TipoPrimitivo::Unidade) => {
                 self.emissor.xor_reg_reg(Reg::Rax, Reg::Rax);
             }
+            Tipo::Nomeado(n) if self.structs.contains_key(n) => {}
+            Tipo::Vetor(_) => {}
             outro => {
                 return Err(format!("retorno de tipo {:?} não suportado nativamente", outro));
             }
         }
-        categoria_do_tipo(tipo)
+        self.categoria_de_tipo(tipo)
+    }
+
+    /// Categoria de um tipo considerando o registro de structs/arrays: um
+    /// `Nomeado` que é struct conhecido e um `Vetor` (array) são ponteiros para
+    /// bloco no heap (Categoria::Ponteiro). Demais casos caem em
+    /// `categoria_do_tipo`.
+    fn categoria_de_tipo(&self, t: &Tipo) -> Result<Categoria, String> {
+        match t {
+            Tipo::Nomeado(n) if self.structs.contains_key(n) => Ok(Categoria::Ponteiro),
+            Tipo::Vetor(_) => Ok(Categoria::Ponteiro),
+            Tipo::Canal(_) => Err(
+                "canais não suportados em código nativo".to_string(),
+            ),
+            _ => categoria_do_tipo(t),
+        }
     }
 
     // --------- Operadores ---------
@@ -1992,6 +2079,9 @@ impl NativeCodegen {
             self.emitir_rotina_str_concat();
             self.emitir_rotina_int_para_string();
         }
+        if self.usou_array_empurrar {
+            self.emitir_rotina_array_empurrar();
+        }
         if self.precisa_abort {
             self.emitir_rotina_fib_abort();
         }
@@ -2018,6 +2108,9 @@ impl NativeCodegen {
         if self.externas_indice.contains_key("malloc") {
             self.emitir_rotina_str_concat();
             self.emitir_rotina_int_para_string();
+        }
+        if self.usou_array_empurrar {
+            self.emitir_rotina_array_empurrar();
         }
         if self.precisa_abort {
             self.emitir_rotina_fib_abort();
@@ -2476,6 +2569,81 @@ impl NativeCodegen {
             self.emissor.mov_reg_imm32(Reg::Rdi, 1);
             self.emissor.syscall();
         }
+        self.emissor.leave();
+        self.emissor.ret();
+    }
+
+    /// `_array_empurrar(rdi = old_hdr, rsi = valor) -> rax = new_hdr`: retorna
+    /// um NOVO array (cabeçalho + buffer) com os elementos antigos copiados e
+    /// `valor` acrescentado — semântica de valor da VM (o array original não é
+    /// alterado).
+    fn emitir_rotina_array_empurrar(&mut self) {
+        self.rotulo_auxiliar("_array_empurrar");
+        self.emissor.push(Reg::Rbp);
+        self.emissor.mov_reg_reg(Reg::Rbp, Reg::Rsp);
+        self.emissor.bytes(&[0x48, 0x83, 0xEC, 0x50]); // sub rsp, 80
+        // Slots: -8 old_hdr, -16 valor, -24 len, -32 old_data, -40 new_hdr,
+        //        -48 new_data, -56 new_len.
+        self.emissor.mov_mem_reg(Reg::Rbp, -8, Reg::Rdi);
+        self.emissor.mov_mem_reg(Reg::Rbp, -16, Reg::Rsi);
+
+        // len = [old_hdr + 8]
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::Rbp, -8);
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::Rax, 8);
+        self.emissor.mov_mem_reg(Reg::Rbp, -24, Reg::Rax);
+        // old_data = [old_hdr + 0]
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::Rbp, -8);
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::Rax, 0);
+        self.emissor.mov_mem_reg(Reg::Rbp, -32, Reg::Rax);
+        // new_len = len + 1
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::Rbp, -24);
+        self.emissor.inc_reg(Reg::Rax);
+        self.emissor.mov_mem_reg(Reg::Rbp, -56, Reg::Rax);
+
+        // new_hdr = malloc(24)
+        self.emissor.mov_reg_imm32(Reg::Rdi, 24);
+        self.emissor.and_reg_imm32(Reg::Rsp, -16i32);
+        self.emissor.call_alvo("__plt_malloc");
+        self.emissor.mov_mem_reg(Reg::Rbp, -40, Reg::Rax);
+
+        // new_data = malloc(new_len * 8)
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::Rbp, -56);
+        self.emissor.shl_reg_imm8(Reg::Rax, 3);
+        self.emissor.mov_reg_reg(Reg::Rdi, Reg::Rax);
+        self.emissor.and_reg_imm32(Reg::Rsp, -16i32);
+        self.emissor.call_alvo("__plt_malloc");
+        self.emissor.mov_mem_reg(Reg::Rbp, -48, Reg::Rax);
+
+        // Copia `len` elementos de old_data para new_data.
+        self.emissor.mov_reg_mem(Reg::R8, Reg::Rbp, -32);  // r8 = old_data
+        self.emissor.mov_reg_mem(Reg::R9, Reg::Rbp, -48);  // r9 = new_data
+        self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rbp, -24); // rcx = len
+        let rot_cp = self.emissor.rotulo_unico("aemp_cp");
+        let rot_cp_fim = self.emissor.rotulo_unico("aemp_cp_fim");
+        self.emissor.rotulo(&rot_cp);
+        self.emissor.test_reg_reg(Reg::Rcx, Reg::Rcx);
+        self.emissor.jcc_alvo(Cond::E, &rot_cp_fim);
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::R8, 0);
+        self.emissor.mov_mem_reg(Reg::R9, 0, Reg::Rax);
+        self.emissor.add_reg_imm32(Reg::R8, 8);
+        self.emissor.add_reg_imm32(Reg::R9, 8);
+        self.emissor.dec_reg(Reg::Rcx);
+        self.emissor.jmp_alvo(&rot_cp);
+        self.emissor.rotulo(&rot_cp_fim);
+
+        // r9 agora aponta para new_data + len*8: grava o valor ali.
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::Rbp, -16);
+        self.emissor.mov_mem_reg(Reg::R9, 0, Reg::Rax);
+
+        // Preenche o cabeçalho: data, len, cap.
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::Rbp, -40); // new_hdr
+        self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rbp, -48); // new_data
+        self.emissor.mov_mem_reg(Reg::Rax, 0, Reg::Rcx);
+        self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rbp, -56); // new_len
+        self.emissor.mov_mem_reg(Reg::Rax, 8, Reg::Rcx);
+        self.emissor.mov_mem_reg(Reg::Rax, 16, Reg::Rcx);
+
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::Rbp, -40);
         self.emissor.leave();
         self.emissor.ret();
     }

@@ -52,11 +52,34 @@ O projeto segue versionamento semântico simplificado (`MAJOR.MINOR.PATCH`):
 - **MINOR**: novos recursos retrocompatíveis.
 - **PATCH**: correções de bugs retrocompatíveis.
 
-Versão atual: **0.12.0** (pré-lançamento, API instável).
+Versão atual: **0.13.0** (pré-lançamento, API instável).
 
 ## 12.4 Changelog
 
-### v0.12.0 (atual) — `try/handle` e `?` no backend nativo (runtime de erros)
+### v0.13.0 (atual) — built-ins de array e structs/arrays como parâmetro/retorno no nativo
+
+Itens menores do runtime nativo, com paridade estrita à VM:
+
+- **`array_tamanho(arr)`** no nativo: lê o campo `len` do cabeçalho do array.
+- **`array_empurrar(arr, valor)`** no nativo: rotina `_array_empurrar` que
+  retorna um **novo** array (cabeçalho + buffer) com os elementos copiados e o
+  valor acrescentado — semântica de valor da VM (o original não muda).
+- **Structs como parâmetro/retorno** no nativo: `Tipo::Nomeado(struct)` vira
+  `Categoria::Ponteiro`; parâmetros de struct carregam o tipo (para `obj.campo`
+  resolver o offset); structs registrados em pré-passagem (função pode usar
+  struct declarado depois).
+- **Arrays (`Vec<T>`) como parâmetro/retorno** no nativo: `Tipo::Vetor` vira
+  `Categoria::Ponteiro`.
+- **Conformidade estrita ampliada**: `array_tamanho_e_empurrar` e
+  `struct_e_array_como_parametro_e_retorno` (17 estritos + 3 com diagnóstico
+  limpo); 86 testes.
+- **Falta (limitação honesta)**: concatenação de float no nativo. A VM usa o
+  *shortest round-trip* do Rust (`format!("{}", f64)`); replicar fielmente exige
+  um algoritmo tipo Ryu/Grisu. A formatação de float impressa (`_print_float`)
+  já usa "arredonda 10 casas + remove zeros", idêntica à VM para valores comuns
+  mas não para todos — a concatenação de float ficará para um passo dedicado.
+
+### v0.12.0 (entregue) — `try/handle` e `?` no backend nativo (runtime de erros)
 
 Primeiro peça do runtime nativo: tratamento de erros capturável.
 
