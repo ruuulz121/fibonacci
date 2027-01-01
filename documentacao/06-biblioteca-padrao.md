@@ -4,8 +4,8 @@
 >
 > **O que existe de verdade** (built-ins globais, testados em `cargo test --release`):
 > `print`, `println`, `ler_linha`, `string_para_inteiro`, `inteiro_para_string`,
-> `array_tamanho`, `array_empurrar`, `canal_novo`, `send`, `recv`, e corrotinas
-> `async fn`/`await`. Exemplos executáveis em `fibonacci-compiler/exemplos/`.
+> `array_tamanho`, `array_empurrar`, `canal_novo`, `send`, `recv`, `dormir`, e
+> corrotinas `async fn`/`await`. Exemplos executáveis em `fibonacci-compiler/exemplos/`.
 >
 > **O que este documento descreve como projeto** (sintaxe com `import` e
 > `módulo::função` — `io::`, `json::`, `net::`, `fs::`, `time::`, `test::`,
@@ -47,6 +47,17 @@ let nome = io::ler_linha();
 io::print("Você digitou: ");
 io::print(nome);
 io::print("\n");
+```
+
+### `dormir(milissegundos: i32): Unit`
+Pausa a execução pelo tempo indicado (em milissegundos). No modelo cooperativo
+de corrotinas, a pausa suspende o programa inteiro (todas as corrotinas), não
+apenas a atual — assim em `fib run` (VM) e no código nativo (`nanosleep`).
+
+```fibonacci
+print("antes\n");
+dormir(1000);   // pausa ~1 segundo
+print("depois\n");
 ```
 
 ### `string_para_inteiro(texto: string): i64`

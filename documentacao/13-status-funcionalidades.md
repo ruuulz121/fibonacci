@@ -1,9 +1,9 @@
-# 13. Status das Funcionalidades (auditoria v0.15.0)
+# 13. Status das Funcionalidades (auditoria v0.16.0)
 
 Este documento confirma, **com testes automatizados e programas de exemplo
 executados**, o status de implementação das construções da linguagem fibonacci
-na versão **0.15.0**. Nada aqui é especulação: cada item marcado com ✅ foi
-verificado nesta versão rodando `cargo test --release` (89 testes) ou
+na versão **0.16.0**. Nada aqui é especulação: cada item marcado com ✅ foi
+verificado nesta versão rodando `cargo test --release` (90 testes) ou
 executando os programas de `exemplos/`.
 
 ## ✅ Funcionalidades completas e testadas
@@ -164,7 +164,7 @@ fn main(): Unit {
 | Dispatch de traits (`impl`) em código nativo | **Gerado desde a v0.14.0**: métodos viram funções `"Tipo.metodo"`, despacho estático pelo tipo do receptor (sem subtipagem na linguagem) |
 | `array_tamanho`/`array_empurrar`, structs/arrays como parâmetro/retorno | **Gerados no nativo desde a v0.13.0** (conformidade estrita) |
 | Concatenação de float no nativo | **Gerada desde a v0.14.0** (`_float_para_string`: arredonda 10 casas + trim, como `formatar_float` da VM) |
-| `dormir()`/sleep | Inexistente (a antiga guia promocionava; removido da documentação) |
+| `dormir(ms)`/sleep | **Implementado desde a v0.16.0** (VM: `thread::sleep`; nativo: `nanosleep` com `timespec` em slots do frame; pausa o programa inteiro — modelo cooperativo) |
 | `Chan<T>::new()` e blocos `async {}` | **Não existem** — sintaxe antiga removida da guia (v0.8.0) |
 | Captura de erros entre frames | Não traversa frames: função chamada dentro de `try` propaga como erro de execução |
 | GC mark-and-sweep | Integrado na v0.9.1: `gc_objetos` registra valores complexos para rastreamento; coleta automática a cada N iterações; valores gerenciados por posse/`Rc` do Rust sem ciclos de referência. `gc.rs` é heap experimental standalone |
@@ -225,14 +225,14 @@ Estado real, sem mito de "precisa de GC" e sem vazamento silencioso:
   atravessam as limpezas sem serem coletados por engano. Programa-peso de
   smoke: 5000 iterações com canal + corrotina em ~1.6 MB de RSS.
 
-## 📊 Resumo de testes (v0.15.0)
+## 📊 Resumo de testes (v0.16.0)
 
-**Total: 89 testes automatizados, todos passando** (`cargo test --release`)
+**Total: 90 testes automatizados, todos passando** (`cargo test --release`)
 
 | Arquivo | Testes | Cobertura |
 |---------|--------|-----------|
 | unitários (`src/main.rs`) | 10 | gc (3), formatter (2), package_manager (1), memória da VM (4) |
-| `conformidade_integracao.rs` | 23 | 23 conformidade estrita VM/nativo — TODOS executam o binário e comparam stdout + código de saída |
+| `conformidade_integracao.rs` | 24 | 24 conformidade estrita VM/nativo — TODOS executam o binário e comparam stdout + código de saída |
 | `ffi_integracao.rs` | 3 | dlopen/dlsym, rand() |
 | `floats_integracao.rs` | 6 | aritmética, promoção, formatação limpa |
 | `arrays_structs_integracao.rs` | 7 | arrays, structs, acesso a campos |

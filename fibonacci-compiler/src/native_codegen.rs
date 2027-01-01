@@ -1124,6 +1124,53 @@ impl NativeCodegen {
             return Ok(Categoria::Unidade);
         }
 
+        // Built-in dormir(ms): pausa a execução (modelo cooperativo, igual à
+        // VM — nanosleep com timespec em slots do frame).
+        if nome == "dormir" {
+            if args.len() != 1 {
+                return Err("dormir espera 1 argumento".to_string());
+            }
+            if self.formato == FormatoObjeto::Pe64 {
+                return Err(
+                    "dormir não suportado no alvo Windows ainda".to_string(),
+                );
+            }
+            if self.formato == FormatoObjeto::Macho64 {
+                self.garantir_externo("nanosleep");
+            }
+            let marca = self.slot_atual;
+            let slot_ms = self.novo_slot();
+            let cat = self.compilar_expressao(&args[0])?;
+            if cat.eh_float() {
+                return Err("dormir espera milissegundos inteiros".to_string());
+            }
+            self.emissor.mov_mem_reg(Reg::Rbp, desloc_slot(slot_ms), Reg::Rax);
+            // tv_sec = ms / 1000
+            self.emissor.mov_reg_mem(Reg::Rax, Reg::Rbp, desloc_slot(slot_ms));
+            self.emissor.mov_reg_imm64(Reg::R10, 1000);
+            self.emissor.xor_reg_reg(Reg::Rdx, Reg::Rdx);
+            self.emissor.div_reg(Reg::R10);
+            let slot_sec = self.novo_slot();
+            let slot_nsec = self.novo_slot();
+            self.emissor.mov_mem_reg(Reg::Rbp, desloc_slot(slot_sec), Reg::Rax);
+            // tv_nsec = (ms % 1000) * 1_000_000
+            self.emissor.mov_reg_reg(Reg::Rax, Reg::Rdx);
+            self.emissor.mov_reg_imm64(Reg::Rdx, 1_000_000);
+            self.emissor.imul_reg_reg(Reg::Rax, Reg::Rdx);
+            self.emissor.mov_mem_reg(Reg::Rbp, desloc_slot(slot_nsec), Reg::Rax);
+            // nanosleep(&timespec, NULL)
+            self.emissor.lea(Reg::Rdi, Reg::Rbp, desloc_slot(slot_sec));
+            self.emissor.xor_reg_reg(Reg::Rsi, Reg::Rsi);
+            if self.formato == FormatoObjeto::Macho64 {
+                self.emissor.call_alvo("__plt_nanosleep");
+            } else {
+                self.emissor.mov_reg_imm32(Reg::Rax, 35); // SYS_nanosleep
+                self.emissor.syscall();
+            }
+            self.slot_atual = marca;
+            return Ok(Categoria::Unidade);
+        }
+
         // Built-in canal_novo(): aloca {buf, len, cap, esperando, entregue}.
         if nome == "canal_novo" {
             self.usou_canais = true;

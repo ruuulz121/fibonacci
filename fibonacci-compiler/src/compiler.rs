@@ -449,7 +449,7 @@ impl Compilador {
             }
             Expressao::Identificador(nome) => {
                 // Funções built-in (print, println, ler_linha) não precisam ser carregadas como variáveis
-                if nome == "print" || nome == "println" || nome == "ler_linha" || nome == "string_para_inteiro" || nome == "inteiro_para_string" || nome == "array_tamanho" || nome == "array_empurrar" {
+                if nome == "print" || nome == "println" || nome == "ler_linha" || nome == "string_para_inteiro" || nome == "inteiro_para_string" || nome == "array_tamanho" || nome == "array_empurrar" || nome == "dormir" {
                     return Ok(());
                 }
                 // Busca o índice da variável local
@@ -568,6 +568,15 @@ impl Compilador {
                         self.emitir_instrucao(Instrucao::ChamadaNativa, 0);
                         self.emitir_byte(6, 0); // 6 = array_empurrar
                         self.emitir_byte(2, 0); // 2 argumentos
+                        return Ok(());
+                    }
+                    if nome == "dormir" {
+                        for arg in argumentos {
+                            self.compilar_expressao(arg)?;
+                        }
+                        self.emitir_instrucao(Instrucao::ChamadaNativa, 0);
+                        self.emitir_byte(7, 0); // 7 = dormir
+                        self.emitir_byte(1, 0); // 1 argumento
                         return Ok(());
                     }
                     if nome == "send" {

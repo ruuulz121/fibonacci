@@ -851,6 +851,26 @@ impl VM {
                             }
                             _ => return Err(ErroExecucao::novo("array_empurrar espera um array")),
                         }
+                    } else if id == 7 {
+                        // Built-in dormir(ms): pausa a execução (modelo
+                        // cooperativo — suspende o programa, não só a corrotina).
+                        if args.len() != 1 {
+                            return Err(ErroExecucao::novo("dormir espera 1 argumento"));
+                        }
+                        let ms = match &args[0] {
+                            Valor::Inteiro(n) => *n,
+                            _ => {
+                                return Err(ErroExecucao::novo(
+                                    "dormir espera um inteiro (milissegundos)",
+                                ))
+                            }
+                        };
+                        if ms < 0 {
+                            return Err(ErroExecucao::novo(
+                                "dormir espera milissegundos não negativos",
+                            ));
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(ms as u64));
                     } else {
                         return Err(ErroExecucao::novo(&format!(
                             "Função nativa desconhecida (id {})",
@@ -859,6 +879,10 @@ impl VM {
                     }
                     // print e println deixam Unidade na pilha (resultado da expressão).
                     if id == 0 || id == 1 {
+                        self.pilha.push(Valor::Unidade);
+                    }
+                    // dormir também deixa Unidade na pilha.
+                    if id == 7 {
                         self.pilha.push(Valor::Unidade);
                     }
                 }

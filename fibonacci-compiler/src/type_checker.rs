@@ -50,6 +50,7 @@ impl ContextoTipos {
         funcoes.insert("canal_novo".to_string(), (vec![], Tipo::Canal(Box::new(Tipo::Primitivo(TipoPrimitivo::Unidade)))));
         funcoes.insert("send".to_string(), (vec![Tipo::Canal(Box::new(Tipo::Primitivo(TipoPrimitivo::Unidade))), Tipo::Primitivo(TipoPrimitivo::Unidade)], Tipo::Primitivo(TipoPrimitivo::Unidade)));
         funcoes.insert("recv".to_string(), (vec![Tipo::Canal(Box::new(Tipo::Primitivo(TipoPrimitivo::Unidade)))], Tipo::Primitivo(TipoPrimitivo::Unidade)));
+        funcoes.insert("dormir".to_string(), (vec![Tipo::Primitivo(TipoPrimitivo::I32)], Tipo::Primitivo(TipoPrimitivo::Unidade)));
 
         let mut variaveis = std::collections::HashMap::new();
         variaveis.insert("print".to_string(), Tipo::Funcao(vec![Tipo::Primitivo(TipoPrimitivo::String)], Box::new(Tipo::Primitivo(TipoPrimitivo::Unidade))));
@@ -62,6 +63,7 @@ impl ContextoTipos {
         variaveis.insert("canal_novo".to_string(), Tipo::Funcao(vec![], Box::new(Tipo::Canal(Box::new(Tipo::Primitivo(TipoPrimitivo::Unidade))))));
         variaveis.insert("send".to_string(), Tipo::Funcao(vec![Tipo::Canal(Box::new(Tipo::Primitivo(TipoPrimitivo::Unidade))), Tipo::Primitivo(TipoPrimitivo::Unidade)], Box::new(Tipo::Primitivo(TipoPrimitivo::Unidade))));
         variaveis.insert("recv".to_string(), Tipo::Funcao(vec![Tipo::Canal(Box::new(Tipo::Primitivo(TipoPrimitivo::Unidade)))], Box::new(Tipo::Primitivo(TipoPrimitivo::Unidade))));
+        variaveis.insert("dormir".to_string(), Tipo::Funcao(vec![Tipo::Primitivo(TipoPrimitivo::I32)], Box::new(Tipo::Primitivo(TipoPrimitivo::Unidade))));
 
         Self {
             variaveis: vec![variaveis],
@@ -394,7 +396,7 @@ impl TypeChecker {
             Expressao::Chamada { funcao, argumentos } => {
                 // Funções built-in aceitam qualquer tipo nos argumentos
                 if let Expressao::Identificador(nome) = funcao.as_ref() {
-                    if nome == "print" || nome == "println" || nome == "send" || nome == "recv" || nome == "canal_novo" || nome == "ler_linha" || nome == "string_para_inteiro" || nome == "inteiro_para_string" || nome == "array_tamanho" || nome == "array_empurrar" {
+                    if nome == "print" || nome == "println" || nome == "send" || nome == "recv" || nome == "canal_novo" || nome == "ler_linha" || nome == "string_para_inteiro" || nome == "inteiro_para_string" || nome == "array_tamanho" || nome == "array_empurrar" || nome == "dormir" {
                         // array_empurrar retorna o mesmo tipo do array (primeiro arg).
                         if nome == "array_empurrar" {
                             if argumentos.len() != 2 {
@@ -413,6 +415,7 @@ impl TypeChecker {
                             "string_para_inteiro" => return Ok(Tipo::Primitivo(TipoPrimitivo::I64)),
                             "inteiro_para_string" => return Ok(Tipo::Primitivo(TipoPrimitivo::String)),
                             "array_tamanho" => return Ok(Tipo::Primitivo(TipoPrimitivo::I64)),
+                            "dormir" => return Ok(Tipo::Primitivo(TipoPrimitivo::Unidade)),
                             // canal_novo cria um canal dinâmico (Canal(Unidade)),
                             // compatível com qualquer Chan<T> declarado.
                             "canal_novo" => return Ok(Tipo::Canal(Box::new(

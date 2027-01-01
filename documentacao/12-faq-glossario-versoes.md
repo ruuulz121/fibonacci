@@ -52,11 +52,22 @@ O projeto segue versionamento semântico simplificado (`MAJOR.MINOR.PATCH`):
 - **MINOR**: novos recursos retrocompatíveis.
 - **PATCH**: correções de bugs retrocompatíveis.
 
-Versão atual: **0.15.0** (pré-lançamento, API instável).
+Versão atual: **0.16.0** (pré-lançamento, API instável).
 
 ## 12.4 Changelog
 
-### v0.15.0 (atual) — escalonador de corotinas: canais e async/await no nativo
+### v0.16.0 (atual) — `dormir(ms)` na linguagem (VM e nativo)
+
+- **`dormir(milissegundos: i32): Unit`**: pausa a execução — VM com
+  `thread::sleep` e nativo com `nanosleep` (syscall Linux 35; libSystem via
+  PLT no macOS), com `timespec` montado em slots do frame. No modelo
+  cooperativo, a pausa suspende o programa inteiro (todas as corrotinas).
+- Testado com `dormir(2000)` (~2,03 s medidos no binário nativo) e em
+  corrotinas (`async fn` com `dormir` + `await`).
+- Conformidade estrita ampliada: teste `dormir_pausa_execucao` (24 estritos,
+  90 testes).
+
+### v0.15.0 (entregue) — escalonador de corotinas: canais e async/await no nativo
 
 O último grande bloco do runtime nativo, com paridade estrita à VM (todos os
 22 testes de conformidade agora executam o binário e comparam stdout e código

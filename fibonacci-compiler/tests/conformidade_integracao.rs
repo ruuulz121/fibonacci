@@ -672,6 +672,18 @@ fn main(): Unit {
 );
 
 teste_conformidade!(
+    dormir_pausa_execucao,
+    r#"
+package t;
+fn main(): Unit {
+    print("antes\n");
+    dormir(120);
+    print("depois\n");
+}
+"#
+);
+
+teste_conformidade!(
     canal_produtor_consumidor,
     r#"
 package t;
