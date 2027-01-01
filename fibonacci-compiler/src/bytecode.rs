@@ -71,9 +71,10 @@ pub enum Instrucao {
     AcessoCampo,            // objeto.campo
     AtribuirCampo,          // objeto.campo = valor
 
-    // Funções e closures
-    CriarFechamento,        // cria closure com N upvalues
-    FecharUpvalue,
+    // Funções e closures (v0.21.0)
+    CriarFechamento,        // cria closure: func_idx(u8), n(u8), n×(dest_slot u8, src_slot u8)
+    ChamarFechamento,       // chama closure no topo da pilha: n_args(u8)
+    Celular,                // promove local a célula compartilhada: slot(u8) (pop do valor)
 
     // Canais / concorrência (v0.2)
     CanalNovo,              // cria canal com buffer opcional (tamanho no byte seguinte)
@@ -190,9 +191,10 @@ pub enum Opcode {
     CriarEstrutura    = 0x33,
     AcessoCampo       = 0x34,
     AtribuirCampo     = 0x35,
-    // Funções e closures
+    // Funções e closures (v0.21.0)
     CriarFechamento   = 0x40,
-    FecharUpvalue     = 0x41,
+    ChamarFechamento  = 0x41,
+    Celular           = 0x42,
     // Canais / concorrência (v0.2)
     CanalNovo         = 0x50,
     CanalEnviar       = 0x51,

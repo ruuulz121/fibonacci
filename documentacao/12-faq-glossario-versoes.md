@@ -52,11 +52,43 @@ O projeto segue versionamento semântico simplificado (`MAJOR.MINOR.PATCH`):
 - **MINOR**: novos recursos retrocompatíveis.
 - **PATCH**: correções de bugs retrocompatíveis.
 
-Versão atual: **0.20.0** (pré-lançamento, API instável).
+Versão atual: **0.21.0** (pré-lançamento, API instável).
 
 ## 12.4 Changelog
 
-### v0.20.0 (atual) — captura de erros entre frames (unwinding)
+### v0.21.0 (atual) — closures/upvalues na VM
+
+- **Lambdas `fn(params): tipo { corpo }` como expressão**, com captura
+  **por referência** (upvalues): variáveis locais da função envolvente
+  capturadas por closure viram células compartilhadas (`Rc<RefCell<Valor>>`
+  na VM) — leituras/escritas atravessam a célula; dois closures sobre a
+  mesma variável compartilham estado (padrão contador); a célula vive no
+  heap — a closure **sobrevive ao frame criador** (fábricas de closure).
+- **Tipos de função** `fn(T1, ...): TRet` em parâmetros/retornos (parser e
+  type checker — funções de ordem superior).
+- **Lambdas aninhadas** re-exportam capturas (alcançam a função envolvente);
+  `let` dentro do lambda sombreia variável externa.
+- Compiler: análise de capturas (nomes livres × declarados), `CriarFechamento`
+  com descritores (destino, origem), `Celular` na promoção de capturadas
+  (declarações e parâmetros na entrada), emissão **diferida** dos corpos
+  (nunca inline no fluxo de código) e `ChamarFechamento` para chamadas via
+  variável local ou expressão de closure. O opcode `FecharUpvalue` (morto,
+  "não implementado") foi removido — com células no heap não existem
+  upvalues "abertas" a fechar.
+- Erros dentro de closure chamada sob `try/handle` são capturados
+  (unwinding entre frames, v0.20.0).
+- **Nativo**: erro de compilação claro ("disponível apenas na VM") — o
+  suporte nativo é fase futura (células compartilhadas exigem heap e
+  chamada indireta no runtime).
+- Testes: `tests/closures_integracao.rs` (12) — contador compartilhado,
+  fábrica sobrevive ao frame, ordem superior, captura de parâmetro,
+  aninhamento/re-exporto, sombra, captura em laço, erro capturado, erro
+  claro do nativo e round-trip do cache incremental com lambda.
+  **123 testes** no total (conformidade estrita: 31 — closures são VM-only).
+
+## 12.4 Changelog
+
+### v0.20.0 (entregue) — captura de erros entre frames (unwinding)
 
 - **`try/handle` agora captura erros de função chamada dentro do bloco** —
   a limitação "captura não traversa frames" (presente desde a v0.12.0) foi

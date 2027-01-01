@@ -902,6 +902,13 @@ fn resolver_expressao(expr: &Expressao, ctx: &mut ContextoResolucao) -> Result<E
         }
         Expressao::CaminhoModulo { modulo, simbolo } =>
             resolver_caminho_modulo(modulo, simbolo, ctx)?,
+        Expressao::Fechamento { parametros, retorno, corpo } => Expressao::Fechamento {
+            // Lambda (v0.21.0): resolve o corpo (capturas são variáveis
+            // locais — o carregador de módulos não as altera).
+            parametros: parametros.clone(),
+            retorno: retorno.clone(),
+            corpo: resolver_bloco(corpo, ctx)?,
+        },
         Expressao::Metodo { objeto, metodo, argumentos } => {
             // `modulo::funcao(...)` ou `modulo.funcao(...)`: acesso qualificado
             // a um módulo (não é chamada de método com `self`).

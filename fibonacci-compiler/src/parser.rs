@@ -744,6 +744,34 @@ impl Parser {
                 let literal = self.parse_literal()?;
                 Ok(Expressao::Literal(literal))
             }
+            Token::Fn => {
+                // Lambda (fechamento): `fn(params): tipo { corpo }` como
+                // expressão (v0.21.0) — função anônima que captura as
+                // variáveis locais da função envolvente por referência.
+                // Em nível de declaração, `fn` continua sendo função
+                // nomeada (dispatch anterior ao parse de expressões).
+                self.avancar(); // 'fn'
+                self.espera(Token::AbreParentes)?;
+                let mut parametros = Vec::new();
+                if !self.eh(Token::FechaParentes) {
+                    loop {
+                        let nome_param = self.espera_identificador()?;
+                        self.espera(Token::DoisPontos)?;
+                        let tipo_param = self.parse_tipo()?;
+                        parametros.push((nome_param, tipo_param));
+                        if self.eh(Token::Virgula) { self.avancar(); } else { break; }
+                    }
+                }
+                self.espera(Token::FechaParentes)?;
+                let retorno = if self.eh(Token::DoisPontos) {
+                    self.avancar();
+                    Some(Box::new(self.parse_tipo()?))
+                } else {
+                    None
+                };
+                let corpo = self.parse_bloco()?;
+                Ok(Expressao::Fechamento { parametros, retorno, corpo })
+            }
             Token::Identificador(_) => {
                 let nome = self.espera_identificador()?;
                 if self.eh(Token::DuploDoisPontos) {
@@ -1040,6 +1068,28 @@ impl Parser {
                         Ok(tipo_base)
                     }
                 }
+            }
+            Token::Fn => {
+                // Tipo de função: `fn(T1, T2): TRet` (v0.21.0 — parâmetros
+                // e retornos de ordem superior com closures). Retorno
+                // opcional (Unit por padrão), como nas lambdas.
+                self.avancar(); // 'fn'
+                self.espera(Token::AbreParentes)?;
+                let mut params = Vec::new();
+                if !self.eh(Token::FechaParentes) {
+                    loop {
+                        params.push(self.parse_tipo()?);
+                        if self.eh(Token::Virgula) { self.avancar(); } else { break; }
+                    }
+                }
+                self.espera(Token::FechaParentes)?;
+                let retorno = if self.eh(Token::DoisPontos) {
+                    self.avancar();
+                    self.parse_tipo()?
+                } else {
+                    Tipo::Primitivo(TipoPrimitivo::Unidade)
+                };
+                Ok(Tipo::Funcao(params, Box::new(retorno)))
             }
             Token::AbreColchete => {
                 self.avancar();

@@ -201,6 +201,18 @@ pub enum Expressao {
     ReceberCanal(Box<Expressao>), // recv expr
     /// Caminho qualificado `modulo::simbolo` (resolvido pelo carregador de módulos).
     CaminhoModulo { modulo: String, simbolo: String },
+    /// Lambda (fechamento): `fn(params): tipo { corpo }` como expressão
+    /// (v0.21.0). Captura as variáveis locais da função envolvente por
+    /// referência (células compartilhadas — dois closures sobre a mesma
+    /// variável compartilham o estado). O backend nativo ainda não gera
+    /// closures (erro de compilação claro — disponível na VM).
+    Fechamento {
+        parametros: Vec<(String, Tipo)>,
+        // Boxado: `Tipo::Array` carrega `Expressao` inline — um `Option<Tipo>`
+        // direto aqui fecharia um ciclo infinito de tamanhos.
+        retorno: Option<Box<Tipo>>,
+        corpo: Bloco,
+    },
     Retorno { valor: Option<Box<Expressao>> }, // return expr;
 }
 

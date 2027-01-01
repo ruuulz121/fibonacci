@@ -24,6 +24,14 @@ pub enum Valor {
     Nulo,
     Unidade,
     Funcao(usize), // índice da função na tabela de símbolos
+    /// Closure (v0.21.0): índice da função + células capturadas
+    /// `(slot_destino, célula)` — as células são compartilhadas com o frame
+    /// definidor e com outras closures criadas sobre as mesmas variáveis.
+    Fechamento(usize, Vec<(usize, Rc<RefCell<Valor>>)>),
+    /// Interna: célula de heap de variável local capturada por closure —
+    /// transparente em `obter_local`/`definir_local` (leitura/escrita
+    /// atravessam a célula); nunca chega ao código do usuário.
+    Celula(Rc<RefCell<Valor>>),
     Array(Vec<Valor>),
     /// Estrutura com o NOME do tipo (para dispatch de métodos em runtime):
     /// `Estrutura("Quadrado", { "lado": Inteiro(2) })`.
@@ -1198,11 +1206,80 @@ impl VM {
                         _ => return Err(ErroExecucao::novo("Atribuição de campo apenas em structs")),
                     }
                 }
-                // Opcones realmente não implementados
-                Opcode::CriarFechamento | Opcode::FecharUpvalue => {
-                    return Err(ErroExecucao::novo(
-                        &format!("Opcode {:?} não implementado na VM", opcode)
-                    ));
+                Opcode::CriarFechamento => {
+                    // CriarFechamento <func_idx> <n> (<dest> <src>)×n: monta a
+                    // closure a partir das células do frame atual. O slot `src`
+                    // precisa guardar uma célula (o compilador promove
+                    // variáveis capturadas no momento da declaração — Celular);
+                    // a leitura é BRUTA (obter_local desembrulharia a célula).
+                    let func_idx = self.ler_byte(frame_idx)? as usize;
+                    let n = self.ler_byte(frame_idx)? as usize;
+                    let mut captures = Vec::with_capacity(n);
+                    for _ in 0..n {
+                        let dest = self.ler_byte(frame_idx)? as usize;
+                        let src = self.ler_byte(frame_idx)? as usize;
+                        let celula = match self.frames[frame_idx].locais.get(src) {
+                            Some(Valor::Celula(c)) => c.clone(),
+                            _ => {
+                                return Err(ErroExecucao::novo(
+                                    "captura de variável sem célula (erro interno do compilador)",
+                                ))
+                            }
+                        };
+                        captures.push((dest, celula));
+                    }
+                    self.pilha.push(Valor::Fechamento(func_idx, captures));
+                }
+                Opcode::ChamarFechamento => {
+                    // ChamarFechamento <n_args>: desempilha a closure e os
+                    // argumentos; cria o frame com parâmetros nos slots
+                    // 0..n_args e as células capturadas em seus slots.
+                    let num_args = self.ler_byte(frame_idx)? as usize;
+                    let mut args = Vec::with_capacity(num_args);
+                    for _ in 0..num_args {
+                        args.push(self.pilha.pop().ok_or_else(|| ErroExecucao::novo("Pilha vazia"))?);
+                    }
+                    args.reverse();
+                    let fechamento = self.pilha.pop().ok_or_else(|| ErroExecucao::novo("Pilha vazia"))?;
+                    let (func_idx, captures) = match fechamento {
+                        Valor::Fechamento(f, c) => (f, c),
+                        _ => {
+                            return Err(ErroExecucao::novo(
+                                "ChamarFechamento sobre valor que não é closure",
+                            ))
+                        }
+                    };
+                    let endereco_funcao = self.chunk.enderecos_funcoes.get(func_idx)
+                        .copied()
+                        .ok_or_else(|| ErroExecucao::novo(&format!(
+                            "Função {} não encontrada no chunk", func_idx
+                        )))?;
+                    let chamador = self.frame_atual;
+                    let prof = self.handlers_erro.len();
+                    let mut locais = args;
+                    // Células capturadas nos slots correspondentes (expandindo
+                    // com Nulo, como definir_local).
+                    for (slot, celula) in captures {
+                        if slot >= locais.len() {
+                            locais.resize(slot + 1, Valor::Nulo);
+                        }
+                        locais[slot] = Valor::Celula(celula);
+                    }
+                    self.frames.push(Frame {
+                        ip: endereco_funcao,
+                        locais,
+                        handlers_profundidade: prof,
+                        chamador,
+                        futuro_associado: None,
+                    });
+                    self.frame_atual = Some(self.frames.len() - 1);
+                }
+                Opcode::Celular => {
+                    // Celular <slot>: desempilha o valor e guarda uma célula
+                    // no slot (promoção de variável capturada por closure).
+                    let indice = self.ler_byte(frame_idx)? as usize;
+                    let valor = self.pilha.pop().ok_or_else(|| ErroExecucao::novo("Pilha vazia"))?;
+                    self.definir_local(frame_idx, indice, Valor::Celula(Rc::new(RefCell::new(valor))));
                 }
             }
         Ok(SaidaOpcode::Continuar)
@@ -1380,7 +1457,12 @@ impl VM {
         if indice >= locais.len() {
             return Ok(Valor::Nulo);
         }
-        Ok(locais[indice].clone())
+        // Variável capturada por closure vive numa célula: leitura
+        // transparente através dela (a célula nunca vaza ao usuário).
+        match &locais[indice] {
+            Valor::Celula(celula) => Ok(celula.borrow().clone()),
+            outro => Ok(outro.clone()),
+        }
     }
 
     /// Define uma variável local, expandindo o vetor se necessário.
@@ -1389,7 +1471,14 @@ impl VM {
         if indice >= locais.len() {
             locais.resize(indice + 1, Valor::Nulo);
         }
-        locais[indice] = valor;
+        // Write-through: se o slot guarda uma célula (variável capturada),
+        // a atribuição atravessa a célula — toda closure que a compartilha
+        // vê o novo valor (padrão contador).
+        if let Valor::Celula(celula) = &locais[indice] {
+            *celula.borrow_mut() = valor;
+        } else {
+            locais[indice] = valor;
+        }
     }
 
     fn pilha_pop_numero(&mut self) -> Result<i64, ErroExecucao> {
@@ -1516,6 +1605,8 @@ fn tamanho_aproximado_valor(v: &Valor) -> usize {
         Valor::Texto(s) => 16 + s.len(),
         Valor::Nulo | Valor::Unidade => 4,
         Valor::Funcao(_) => 8,
+        Valor::Fechamento(_, caps) => 8 + caps.len() * 16,
+        Valor::Celula(_) => 8,
         Valor::Array(e) => 16 + e.iter().map(tamanho_aproximado_valor).sum::<usize>(),
         Valor::Estrutura(t, c) => {
             16 + t.len() + c.iter().map(|(k, v)| k.len() + tamanho_aproximado_valor(v)).sum::<usize>()
@@ -1572,6 +1663,8 @@ fn print_nativa(args: Vec<Valor>, nova_linha: bool) -> Valor {
             Valor::Array(_) => print!("array"),
             Valor::Estrutura(tipo, _) => print!("struct {}", tipo),
             Valor::Funcao(_) => print!("funcao"),
+            Valor::Fechamento(..) => print!("funcao"),
+            Valor::Celula(_) => print!("celula"),
             Valor::Canal(_) => print!("canal"),
             Valor::Futuro(_) => print!("futuro"),
         }
@@ -1648,7 +1741,8 @@ impl Opcode {
             0x34 => Some(Opcode::AcessoCampo),
             0x35 => Some(Opcode::AtribuirCampo),
             0x40 => Some(Opcode::CriarFechamento),
-            0x41 => Some(Opcode::FecharUpvalue),
+            0x41 => Some(Opcode::ChamarFechamento),
+            0x42 => Some(Opcode::Celular),
             0x50 => Some(Opcode::CanalNovo),
             0x51 => Some(Opcode::CanalEnviar),
             0x52 => Some(Opcode::CanalReceber),

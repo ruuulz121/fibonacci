@@ -267,8 +267,9 @@ fn main(): Unit {
 ### Funções assíncronas
 
 Uma `async fn` chamada cria uma **corrotina** e devolve um `Futuro`; `await`
-espera o resultado. Não existe `dormir()`/sleep nativo (v0.8.0) — a corrotina
-completa no próximo ponto de bloqueio. Detalhes e exemplos na seção 4.9.
+espera o resultado. A corrotina completa no próximo ponto de bloqueio
+(`await`, `recv` ou `dormir` — este pausa o programa inteiro, modelo
+cooperativo). Detalhes e exemplos na seção 4.9.
 
 ```fibonacci
 async fn buscar(id: i32): string {
@@ -281,6 +282,43 @@ fn main(): Unit {
     print(r);            // "item_7"
 }
 ```
+
+### Closures (lambdas)
+
+Função anônima `fn(params): tipo { corpo }` como expressão (v0.21.0).
+Closures capturam variáveis locais da função envolvente **por referência**
+(células compartilhadas): dois closures sobre a mesma variável compartilham
+estado, e a closure **sobrevive ao frame** que a criou (a célula vive no
+heap — padrão fábrica funciona).
+
+```fibonacci
+fn contador(): fn(): i32 {
+    let n = 0;                      // capturada por referência
+    return fn(): i32 {
+        n = n + 1;                  // escrita atravessa a célula compartilhada
+        return n;
+    };
+}
+
+fn main(): Unit {
+    let c = contador();
+    print(c());   // 1
+    print("\n");
+    print(c());   // 2 — o estado sobreviveu ao fim de `contador`
+    print("\n");
+}
+```
+
+- **Tipos de função**: `fn(i32): i32` em parâmetros e retornos
+  (funções de ordem superior).
+- **Aninhamento**: lambda dentro de lambda alcança variáveis da função
+  envolvente (a captura intermediária é re-exportada); `let` dentro do
+  lambda declara variável própria (sombra a externa).
+- **Erros** dentro de closure chamada sob `try/handle` são capturados
+  (unwinding entre frames).
+- **Limitações**: disponíveis na **VM** (`fib run`) — o backend nativo ainda
+  não gera closures (erro de compilação claro; suporte é fase futura).
+  Recursão via closure e closures `async` não são suportadas.
 
 ### Arrays
 

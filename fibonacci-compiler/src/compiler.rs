@@ -5,7 +5,7 @@
 //!   - Cada função compila para seu próprio bloco de bytecode
 //!   - ChamarFuncao salta para o endereço da função, RetornarFuncao restaura o frame
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::ast::*;
 use crate::builtins::{self, ExecucaoBuiltin};
@@ -58,6 +58,221 @@ pub struct Compilador {
     /// Posições (no chunk pré-deslocamento) dos operandos de IP dos `Tentar`.
     /// São corrigidas em +3 após a inserção do Pulo inicial no início do `compilar`.
     posicoes_tentar: Vec<usize>,
+    /// Closures aguardando emissão diferida (v0.21.0): o corpo é emitido
+    /// após todo o código de topo — a execução linear nunca pode cair dentro
+    /// do corpo de um lambda (a entrada é só via `ChamarFechamento`).
+    fechamentos_pendentes: Vec<FechamentoPendente>,
+    /// Contador de nomes anônimos únicos (`<fechamento_N>`).
+    contador_fechamentos: usize,
+    /// Variáveis locais a promover a células compartilhadas no momento da
+    /// declaração (capturadas por uma closure na função/lambda atual).
+    locais_promover: std::collections::HashSet<String>,
+}
+
+/// Closure aguardando emissão diferida do corpo (v0.21.0).
+struct FechamentoPendente {
+    /// Índice da função anônima na tabela de símbolos.
+    idx_simbolo: usize,
+    nome: String,
+    parametros: Vec<(String, Tipo)>,
+    /// Capturas: (nome, slot_destino, slot_origem) — os destinos começam
+    /// após os parâmetros (slots 0..n são os parâmetros do frame).
+    captures: Vec<(String, usize, usize)>,
+    /// Variáveis locais desta closure capturadas por closures aninhadas —
+    /// promovidas a células no frame desta closure.
+    promotion: std::collections::HashSet<String>,
+    corpo: Bloco,
+}
+
+// ---------------------------------------------------------------------------
+// Análise de capturas de closures (v0.21.0)
+//
+// Duas passadas puras sobre o AST, antes da emissão:
+// 1. `coletar_declaracoes_local` — nomes declarados (params + `let`s) sem
+//    descer em closures aninhadas (os `let`s delas pertencem a elas);
+// 2. `coletar_livres_*` — nomes livres (identificadores crus não declarados
+//    no nível; identificadores em posição de chamada são funções, resolvidas
+//    em runtime; `alvo` de atribuição é referência — padrão contador
+//    `n = n + 1`). Closures aninhadas contribuem com os próprios nomes
+//    livres (re-exportados para o nível atual).
+// ---------------------------------------------------------------------------
+
+fn push_livre(free: &mut Vec<String>, declared: &HashSet<String>, nome: &str) {
+    if !declared.contains(nome) && !free.iter().any(|f| f == nome) {
+        free.push(nome.to_string());
+    }
+}
+
+/// Nomes declarados em um bloco (`let`s), sem descer em closures aninhadas.
+fn coletar_declaracoes_local(bloco: &Bloco, declared: &mut HashSet<String>) {
+    for cmd in &bloco.comandos {
+        match cmd {
+            Comando::DeclaracaoLocal { nome, .. } => {
+                declared.insert(nome.clone());
+            }
+            Comando::Expressao(e) => coletar_declaracoes_expr_local(e, declared),
+            Comando::While { corpo, .. } => coletar_declaracoes_local(corpo, declared),
+            Comando::Loop { corpo, .. } => coletar_declaracoes_local(corpo, declared),
+            Comando::Quebra | Comando::Continuar => {}
+        }
+    }
+}
+
+/// Descendentes de blocos DENTRO de expressões (if/try/match/bloco) — sem
+/// descer em closures aninhadas (os `let`s delas pertencem a elas).
+fn coletar_declaracoes_expr_local(expr: &Expressao, declared: &mut HashSet<String>) {
+    match expr {
+        Expressao::Bloco(b) => coletar_declaracoes_local(b, declared),
+        Expressao::If { entao, senao, .. } => {
+            coletar_declaracoes_local(entao, declared);
+            if let Some(s) = senao {
+                coletar_declaracoes_local(s, declared);
+            }
+        }
+        Expressao::Try { bloco, tratamentos, senao } => {
+            coletar_declaracoes_local(bloco, declared);
+            for (_, h) in tratamentos {
+                coletar_declaracoes_local(h, declared);
+            }
+            if let Some(s) = senao {
+                coletar_declaracoes_local(s, declared);
+            }
+        }
+        Expressao::Match { ramos, .. } => {
+            for ramo in ramos {
+                coletar_declaracoes_expr_local(&ramo.corpo, declared);
+            }
+        }
+        Expressao::Fechamento { .. } => {}
+        _ => {}
+    }
+}
+
+/// Nomes livres de uma expressão (referências a variáveis deste nível).
+fn coletar_livres_expr(expr: &Expressao, declared: &HashSet<String>, free: &mut Vec<String>) {
+    match expr {
+        Expressao::Identificador(n) => push_livre(free, declared, n),
+        Expressao::Chamada { funcao, argumentos } => {
+            // Identificador em posição de chamada = função (tabela de
+            // símbolos, resolvida em runtime) — não é variável.
+            if !matches!(funcao.as_ref(), Expressao::Identificador(_)) {
+                coletar_livres_expr(funcao, declared, free);
+            }
+            for a in argumentos {
+                coletar_livres_expr(a, declared, free);
+            }
+        }
+        Expressao::Fechamento { parametros, corpo, .. } => {
+            // Closure aninhada: os nomes livres dela (menos os declarados
+            // nela mesma) são referências deste nível. A exclusão por
+            // `declared` NÃO se aplica aqui: uma referência da closure
+            // aninhada a um nome declarado neste nível é exatamente o que
+            // alimenta a promoção a célula (captura por referência) e o
+            // re-exporto para níveis externos.
+            let mut d_inner: HashSet<String> =
+                parametros.iter().map(|(n, _)| n.clone()).collect();
+            coletar_declaracoes_local(corpo, &mut d_inner);
+            let mut f_inner: Vec<String> = Vec::new();
+            coletar_livres_bloco(corpo, &d_inner, &mut f_inner);
+            for n in f_inner {
+                if !free.iter().any(|f| *f == n) {
+                    free.push(n);
+                }
+            }
+        }
+        Expressao::Metodo { objeto, .. } => coletar_livres_expr(objeto, declared, free),
+        Expressao::Campo { objeto, .. } => coletar_livres_expr(objeto, declared, free),
+        Expressao::Indexacao { objeto, indice } => {
+            coletar_livres_expr(objeto, declared, free);
+            coletar_livres_expr(indice, declared, free);
+        }
+        Expressao::Binario { esquerda, direita, .. } => {
+            coletar_livres_expr(esquerda, declared, free);
+            coletar_livres_expr(direita, declared, free);
+        }
+        Expressao::Unario { operando, .. } => coletar_livres_expr(operando, declared, free),
+        Expressao::PropagarErro(inner)
+        | Expressao::Esperar(inner)
+        | Expressao::EnviarCanal(inner)
+        | Expressao::ReceberCanal(inner) => {
+            coletar_livres_expr(inner, declared, free);
+        }
+        Expressao::Atribuicao { alvo, valor } => {
+            // O alvo é referência: `n = n + 1` dentro de closure captura `n`.
+            push_livre(free, declared, alvo);
+            coletar_livres_expr(valor, declared, free);
+        }
+        Expressao::AtribuicaoComposta { alvo, valor, .. } => {
+            push_livre(free, declared, alvo);
+            coletar_livres_expr(valor, declared, free);
+        }
+        Expressao::If { condicao, entao, senao } => {
+            coletar_livres_expr(condicao, declared, free);
+            coletar_livres_bloco(entao, declared, free);
+            if let Some(s) = senao {
+                coletar_livres_bloco(s, declared, free);
+            }
+        }
+        Expressao::Try { bloco, tratamentos, senao } => {
+            coletar_livres_bloco(bloco, declared, free);
+            for (_, h) in tratamentos {
+                coletar_livres_bloco(h, declared, free);
+            }
+            if let Some(s) = senao {
+                coletar_livres_bloco(s, declared, free);
+            }
+        }
+        Expressao::Match { expressao, ramos } => {
+            coletar_livres_expr(expressao, declared, free);
+            for ramo in ramos {
+                coletar_livres_expr(&ramo.corpo, declared, free);
+            }
+        }
+        Expressao::ConstrucaoEstrutura { campos, .. } => {
+            for (_, v) in campos {
+                coletar_livres_expr(v, declared, free);
+            }
+        }
+        Expressao::ConstrucaoArray { elementos, .. } => {
+            for e in elementos {
+                coletar_livres_expr(e, declared, free);
+            }
+        }
+        Expressao::ArrayRepetido { elemento, tamanho } => {
+            coletar_livres_expr(elemento, declared, free);
+            coletar_livres_expr(tamanho, declared, free);
+        }
+        Expressao::ConstrucaoEnum { argumentos, .. } => {
+            for a in argumentos {
+                coletar_livres_expr(a, declared, free);
+            }
+        }
+        Expressao::Bloco(b) => coletar_livres_bloco(b, declared, free),
+        Expressao::Retorno { valor } => {
+            if let Some(v) = valor {
+                coletar_livres_expr(v, declared, free);
+            }
+        }
+        Expressao::Literal(_) | Expressao::CaminhoModulo { .. } => {}
+    }
+}
+
+/// Nomes livres de um bloco.
+fn coletar_livres_bloco(bloco: &Bloco, declared: &HashSet<String>, free: &mut Vec<String>) {
+    for cmd in &bloco.comandos {
+        match cmd {
+            Comando::DeclaracaoLocal { valor, .. } => {
+                coletar_livres_expr(valor, declared, free)
+            }
+            Comando::Expressao(e) => coletar_livres_expr(e, declared, free),
+            Comando::While { condicao, corpo } => {
+                coletar_livres_expr(condicao, declared, free);
+                coletar_livres_bloco(corpo, declared, free);
+            }
+            Comando::Loop { corpo } => coletar_livres_bloco(corpo, declared, free),
+            Comando::Quebra | Comando::Continuar => {}
+        }
+    }
 }
 
 impl Compilador {
@@ -72,6 +287,9 @@ impl Compilador {
             pendentes_salto: Vec::new(),
             pilha_lacos: Vec::new(),
             posicoes_tentar: Vec::new(),
+            fechamentos_pendentes: Vec::new(),
+            contador_fechamentos: 0,
+            locais_promover: std::collections::HashSet::new(),
         }
     }
 
@@ -143,6 +361,14 @@ impl Compilador {
         // Segunda passagem: emitir bytecode para cada declaração
         for decl in declaracoes {
             self.compilar_declaracao(decl)?;
+        }
+
+        // Corpos de closures diferidos (v0.21.0): emitidos após todo o
+        // código de topo. Closures aninhadas são registradas durante a
+        // emissão do corpo externo — processa até esvaziar.
+        while !self.fechamentos_pendentes.is_empty() {
+            let pend = self.fechamentos_pendentes.remove(0);
+            self.emitir_fechamento(&pend)?;
         }
 
         // Preencher endereços_funcoes no chunk com os endereços reais
@@ -226,6 +452,30 @@ impl Compilador {
                     simbolo.endereco = self.chunk.codigo.len();
                 }
 
+                // Análise de capturas de closures (v0.21.0): nomes livres de
+                // lambdas no corpo que são declarados nesta função viram
+                // células no momento da declaração (captura por referência).
+                let mut declared_fn: HashSet<String> =
+                    parametros.iter().map(|(n, _)| n.clone()).collect();
+                coletar_declaracoes_local(corpo, &mut declared_fn);
+                let mut free_fn: Vec<String> = Vec::new();
+                coletar_livres_bloco(corpo, &declared_fn, &mut free_fn);
+                self.locais_promover = free_fn
+                    .iter()
+                    .filter(|n| declared_fn.contains(*n))
+                    .cloned()
+                    .collect();
+                // Parâmetros capturados por closure: promovidos a célula na
+                // entrada da função (o valor já está no slot).
+                for (i, (nome_p, _)) in parametros.iter().enumerate() {
+                    if self.locais_promover.contains(nome_p) {
+                        self.emitir_instrucao(Instrucao::CarregarLocal, 0);
+                        self.emitir_byte(i as u8, 0);
+                        self.emitir_instrucao(Instrucao::Celular, 0);
+                        self.emitir_byte(i as u8, 0);
+                    }
+                }
+
                 // Compila o corpo da função (parâmetros já estão nos locais do frame)
                 self.compilar_bloco(corpo)?;
 
@@ -304,13 +554,151 @@ impl Compilador {
         Ok(())
     }
 
+    // --------- Closures (v0.21.0) ---------
+
+    /// Compila um lambda (fechamento): analisa as capturas, registra a
+    /// função anônima na tabela de símbolos, emite `CriarFechamento` na
+    /// posição atual (a VM resolve o endereço em runtime via
+    /// `enderecos_funcoes` — sem patching) e enfileira o corpo para
+    /// emissão diferida (a execução linear nunca pode cair no corpo).
+    fn compilar_fechamento(
+        &mut self,
+        parametros: &[(String, Tipo)],
+        corpo: &Bloco,
+    ) -> Result<(), ErroCompilacao> {
+        // 1. Escaneamento: nomes declarados dentro do lambda e nomes livres.
+        let mut declared: HashSet<String> =
+            parametros.iter().map(|(n, _)| n.clone()).collect();
+        coletar_declaracoes_local(corpo, &mut declared);
+        let mut free: Vec<String> = Vec::new();
+        coletar_livres_bloco(corpo, &declared, &mut free);
+
+        // 2. Capturas: nomes livres resolvíveis no contexto atual (variáveis
+        //    locais da função/lambda envolvente). Os slots de destino começam
+        //    após os parâmetros (0..n_params são os parâmetros do frame).
+        let n_params = parametros.len();
+        let mut captures: Vec<(String, usize, usize)> = Vec::new();
+        for nome in &free {
+            if let Some(&src) = self.variaveis_locais.get(nome) {
+                let dest = n_params + captures.len();
+                captures.push((nome.clone(), dest, src));
+            }
+        }
+
+        // 3. Promoção: variáveis locais deste lambda capturadas por closures
+        //    aninhadas viram células no frame deste lambda (o re-exporto para
+        //    a função envolvente já está em `captures`, via nomes livres).
+        let promotion: HashSet<String> = free
+            .iter()
+            .filter(|n| declared.contains(*n))
+            .cloned()
+            .collect();
+
+        // 4. Função anônima na tabela de símbolos.
+        self.contador_fechamentos += 1;
+        let nome = format!("<fechamento_{}>", self.contador_fechamentos);
+        self.tabela_simbolos.push(SimboloFuncao {
+            nome: nome.clone(),
+            endereco: 0, // preenchido na emissão diferida
+            num_parametros: n_params,
+            eh_externa: false,
+            indice_externo: None,
+            eh_async: false,
+        });
+        let idx_simbolo = self.tabela_simbolos.len() - 1;
+
+        // 5. CriarFechamento na posição atual (deixa a closure na pilha).
+        self.emitir_instrucao(Instrucao::CriarFechamento, 0);
+        self.emitir_byte(idx_simbolo as u8, 0);
+        self.emitir_byte(captures.len() as u8, 0);
+        for (_, dest, src) in &captures {
+            self.emitir_byte(*dest as u8, 0);
+            self.emitir_byte(*src as u8, 0);
+        }
+
+        // 6. Corpo diferido.
+        self.fechamentos_pendentes.push(FechamentoPendente {
+            idx_simbolo,
+            nome,
+            parametros: parametros.to_vec(),
+            captures,
+            promotion,
+            corpo: corpo.clone(),
+        });
+        Ok(())
+    }
+
+    /// Emite o corpo diferido de uma closure: frame com parâmetros (0..n),
+    /// capturas (n..n+k) e novos locais. Chamado após todo o código de topo.
+    fn emitir_fechamento(&mut self, pend: &FechamentoPendente) -> Result<(), ErroCompilacao> {
+        // Estado da função envolvente (restaurado ao fim).
+        let saved_vars = self.variaveis_locais.clone();
+        let saved_contador = self.contador_locais;
+        let saved_promover = self.locais_promover.clone();
+        let saved_funcao = self.funcao_atual.clone();
+        let saved_lacos = self.pilha_lacos.clone();
+
+        // Endereço da função anônima na tabela de símbolos.
+        self.tabela_simbolos[pend.idx_simbolo].endereco = self.chunk.codigo.len();
+
+        // Contexto do frame da closure: parâmetros em 0..n, capturas em n..n+k.
+        self.variaveis_locais.clear();
+        for (i, (nome_p, _)) in pend.parametros.iter().enumerate() {
+            self.variaveis_locais.insert(nome_p.clone(), i);
+        }
+        for (nome, dest, _) in &pend.captures {
+            self.variaveis_locais.insert(nome.clone(), *dest);
+        }
+        self.contador_locais = pend.parametros.len() + pend.captures.len();
+        self.locais_promover = pend.promotion.clone();
+        self.funcao_atual = Some(pend.nome.clone());
+        // Loops de `break`/`continue` não atravessam closures: cada corpo
+        // começa com a pilha de laços vazia.
+        self.pilha_lacos.clear();
+
+        // Parâmetros capturados: promovidos a célula na entrada (o valor já
+        // está no slot — carrega e "celulariza").
+        for (i, (nome_p, _)) in pend.parametros.iter().enumerate() {
+            if pend.promotion.contains(nome_p) {
+                self.emitir_instrucao(Instrucao::CarregarLocal, 0);
+                self.emitir_byte(i as u8, 0);
+                self.emitir_instrucao(Instrucao::Celular, 0);
+                self.emitir_byte(i as u8, 0);
+            }
+        }
+
+        self.compilar_bloco(&pend.corpo)?;
+
+        // Retorno padrão se o corpo não terminar em RetornarFuncao.
+        let ultimo = self.chunk.codigo.last();
+        if ultimo != Some(&(Opcode::RetornarFuncao as u8)) {
+            self.emitir_instrucao(Instrucao::RetornarFuncao, 0);
+        }
+
+        // Restaura o estado da função envolvente.
+        self.variaveis_locais = saved_vars;
+        self.contador_locais = saved_contador;
+        self.locais_promover = saved_promover;
+        self.funcao_atual = saved_funcao;
+        self.pilha_lacos = saved_lacos;
+        Ok(())
+    }
+
     fn compilar_comando(&mut self, comando: &Comando) -> Result<(), ErroCompilacao> {
         match comando {
             Comando::DeclaracaoLocal { nome, valor, .. } => {
                 self.compilar_expressao(valor)?;
                 let indice = self.contador_locais;
                 self.variaveis_locais.insert(nome.clone(), indice);
-                self.emitir_instrucao(Instrucao::ArmazenarLocal, 0);
+                if self.locais_promover.contains(nome) {
+                    // Variável capturada por closure: guardada como célula
+                    // compartilhada (o valor está na pilha — Celular consome).
+                    // Leituras/escritas atravessam a célula (VM): closures
+                    // que a compartilham veem o mesmo estado.
+                    self.emitir_instrucao(Instrucao::Celular, 0);
+                } else {
+                    self.emitir_instrucao(Instrucao::ArmazenarLocal, 0);
+                }
                 self.emitir_byte(indice as u8, 0);
                 self.contador_locais += 1;
                 Ok(())
@@ -554,6 +942,35 @@ impl Compilador {
                         }
                         return Ok(());
                     }
+                }
+
+                // Chamada de closure (v0.21.0): variável local que guarda
+                // uma closure ou expressão de closure. A closure é
+                // empilhada ANTES dos argumentos (ChamarFechamento desempilha
+                // os argumentos e depois a closure). Funções nomeadas
+                // continuam pelo caminho da tabela de símbolos abaixo.
+                let eh_chamada_closure = match funcao.as_ref() {
+                    Expressao::Identificador(nome) => {
+                        !self.tabela_simbolos.iter().any(|s| s.nome == *nome)
+                            && self.variaveis_locais.contains_key(nome)
+                    }
+                    _ => true,
+                };
+                if eh_chamada_closure {
+                    match funcao.as_ref() {
+                        Expressao::Identificador(nome) => {
+                            let slot = self.variaveis_locais.get(nome).cloned().unwrap_or(0);
+                            self.emitir_instrucao(Instrucao::CarregarLocal, 0);
+                            self.emitir_byte(slot as u8, 0);
+                        }
+                        _ => self.compilar_expressao(funcao)?,
+                    }
+                    for arg in argumentos {
+                        self.compilar_expressao(arg)?;
+                    }
+                    self.emitir_instrucao(Instrucao::ChamarFechamento, 0);
+                    self.emitir_byte(argumentos.len() as u8, 0);
+                    return Ok(());
                 }
 
                 // Empilha os argumentos da esquerda para a direita
@@ -903,6 +1320,12 @@ impl Compilador {
                 self.emitir_instrucao(Instrucao::CanalReceber, 0);
                 Ok(())
             }
+            Expressao::Fechamento { parametros, corpo, .. } => {
+                // Lambda (v0.21.0): `CriarFechamento` deixa a closure na
+                // pilha; o corpo é emitido de forma diferida.
+                self.compilar_fechamento(parametros, corpo)?;
+                Ok(())
+            }
             _ => Err(ErroCompilacao::novo("Expressão não suportada pelo compilador nesta versão")),
         }
     }
@@ -993,7 +1416,8 @@ fn instrucao_para_opcode(instrucao: &Instrucao) -> Opcode {
         Instrucao::AcessoCampo => Opcode::AcessoCampo,
         Instrucao::AtribuirCampo => Opcode::AtribuirCampo,
         Instrucao::CriarFechamento => Opcode::CriarFechamento,
-        Instrucao::FecharUpvalue => Opcode::FecharUpvalue,
+        Instrucao::ChamarFechamento => Opcode::ChamarFechamento,
+        Instrucao::Celular => Opcode::Celular,
         Instrucao::CanalNovo => Opcode::CanalNovo,
         Instrucao::CanalEnviar => Opcode::CanalEnviar,
         Instrucao::CanalReceber => Opcode::CanalReceber,

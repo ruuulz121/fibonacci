@@ -464,6 +464,15 @@ fn escrever_expressao(e: &mut Escritor, expr: &Expressao) {
         Expressao::Retorno { valor } => {
             e.u8(23); e.opcao(valor, |e, v| escrever_expressao(e, v));
         }
+        Expressao::Fechamento { parametros, retorno, corpo } => {
+            e.u8(24);
+            escrever_parametros(e, parametros);
+            match retorno {
+                Some(t) => { e.u8(1); escrever_tipo(e, t); }
+                None => { e.u8(0); }
+            }
+            escrever_bloco(e, corpo);
+        }
     }
 }
 
@@ -541,6 +550,11 @@ fn ler_expressao(l: &mut Leitor) -> Result<Expressao, String> {
         21 => Expressao::ReceberCanal(Box::new(ler_expressao(l)?)),
         22 => Expressao::CaminhoModulo { modulo: l.texto()?, simbolo: l.texto()? },
         23 => Expressao::Retorno { valor: l.opcao(ler_expressao)?.map(Box::new) },
+        24 => Expressao::Fechamento {
+            parametros: ler_parametros(l)?,
+            retorno: ler_opcao_tipo(l)?.map(Box::new),
+            corpo: ler_bloco(l)?,
+        },
         t => return Err(format!("expressão desconhecida no cache: {}", t)),
     })
 }

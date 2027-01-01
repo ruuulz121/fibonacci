@@ -688,6 +688,27 @@ impl TypeChecker {
                 // Retorno não produz um valor; o tipo depende do contexto da função
                 Ok(Tipo::Primitivo(TipoPrimitivo::Unidade))
             }
+            Expressao::Fechamento { parametros, retorno, corpo } => {
+                // Lambda (v0.21.0): tipado como função. O corpo é verificado
+                // em escopo novo com os parâmetros; o tipo de retorno do
+                // lambda sombreia o da função envolvente para `return`s do
+                // corpo. Capturas são variáveis locais da função envolvente
+                // (sem tipo especial — a captura é por referência em runtime).
+                let tipos_param: Vec<Tipo> =
+                    parametros.iter().map(|(_, t)| t.clone()).collect();
+                let tipo_ret = retorno.clone().map(|t| *t)
+                    .unwrap_or(Tipo::Primitivo(TipoPrimitivo::Unidade));
+                let ret_anterior = self.funcao_atual_retorno.clone();
+                self.funcao_atual_retorno = tipo_ret.clone();
+                self.contexto.escopo_novo();
+                for (nome_p, tipo_p) in parametros {
+                    self.contexto.definir_variavel(nome_p, tipo_p.clone());
+                }
+                self.verificar_bloco(corpo)?;
+                self.contexto.escopo_sair();
+                self.funcao_atual_retorno = ret_anterior;
+                Ok(Tipo::Funcao(tipos_param, Box::new(tipo_ret)))
+            }
             _ => Err(ErroTipo::novo("Expressão não suportada pelo verificador de tipos nesta versão")),
         }
     }

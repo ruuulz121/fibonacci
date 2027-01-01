@@ -1062,6 +1062,12 @@ impl NativeCodegen {
                 self.emissor.jmp_alvo(&self.rotulo_retorno.clone());
                 Ok(Categoria::Unidade)
             }
+            Expressao::Fechamento { .. } => Err(
+                "closures (fn anônima com captura) estão disponíveis apenas \
+                 na VM (fib run) — o suporte nativo é uma fase futura \
+                 (células compartilhadas exigem heap e chamada indireta no runtime)"
+                    .to_string(),
+            ),
             outra => Err(format!(
                 "expressão não suportada em código nativo (v0.5.3): {:?}",
                 outra
