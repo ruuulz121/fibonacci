@@ -98,6 +98,9 @@ pub const ID_TIME_AGORA: u8 = 8;
 pub const ID_FS_LER_ARQUIVO: u8 = 9;
 pub const ID_FS_ESCREVER_ARQUIVO: u8 = 10;
 pub const ID_FS_EXISTE: u8 = 11;
+/// Paralelismo real (v0.23.0): `join(h)` espera o isolate `h`. Na VM espera
+/// o isolate de verdade (thread); o nativo dá erro claro (fase futura).
+pub const ID_JOIN: u8 = 12;
 
 // ---------------------------------------------------------------------------
 // Tabela
@@ -241,6 +244,15 @@ pub fn todos() -> &'static [Builtin] {
                     retorno: RetornoBuiltin::Fixo(t_bool()),
                     execucao: ExecucaoBuiltin::Nativa(ID_FS_EXISTE),
                 },
+                // --- Paralelismo real (v0.23.0) ---
+                // join(h): resultado dinâmico (o que o isolate devolver).
+                Builtin {
+                    nome: "join",
+                    aridade: 1,
+                    parametros: vec![t_i64()],
+                    retorno: RetornoBuiltin::Fixo(Tipo::Dinamico("join".to_string())),
+                    execucao: ExecucaoBuiltin::Nativa(ID_JOIN),
+                },
             ]
         })
         .as_slice()
@@ -279,7 +291,7 @@ mod testes {
         for b in todos() {
             if let ExecucaoBuiltin::Nativa(id) = b.execucao {
                 assert!(vistos.insert(id), "id nativo duplicado: {}", id);
-                assert!(id <= ID_FS_EXISTE, "id {} fora do intervalo conhecido", id);
+                assert!(id <= ID_JOIN, "id {} fora do intervalo conhecido", id);
             }
         }
         // Compatibilidade de bytecode: os ids históricos não podem mudar.
@@ -295,6 +307,7 @@ mod testes {
         assert_eq!(ID_FS_LER_ARQUIVO, 9);
         assert_eq!(ID_FS_ESCREVER_ARQUIVO, 10);
         assert_eq!(ID_FS_EXISTE, 11);
+        assert_eq!(ID_JOIN, 12);
     }
 
     #[test]

@@ -744,6 +744,23 @@ impl Parser {
                 let literal = self.parse_literal()?;
                 Ok(Expressao::Literal(literal))
             }
+            Token::Spawn => {
+                // spawn nome(args) — paralelismo real (v0.23.0): roda a
+                // função nomeada em um isolate (thread + VM própria) e
+                // devolve o identificador para join(h).
+                self.avancar(); // 'spawn'
+                let nome = self.espera_identificador()?;
+                self.espera(Token::AbreParentes)?;
+                let mut argumentos = Vec::new();
+                if !self.eh(Token::FechaParentes) {
+                    loop {
+                        argumentos.push(self.parse_expressao()?);
+                        if self.eh(Token::Virgula) { self.avancar(); } else { break; }
+                    }
+                }
+                self.espera(Token::FechaParentes)?;
+                Ok(Expressao::Spawn { nome, argumentos })
+            }
             Token::Fn => {
                 // Lambda (fechamento): `fn(params): tipo { corpo }` como
                 // expressão (v0.21.0) — função anônima que captura as

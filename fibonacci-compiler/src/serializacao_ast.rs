@@ -473,6 +473,10 @@ fn escrever_expressao(e: &mut Escritor, expr: &Expressao) {
             }
             escrever_bloco(e, corpo);
         }
+        Expressao::Spawn { nome, argumentos } => {
+            e.u8(25); e.texto(nome);
+            e.lista(argumentos, escrever_expressao);
+        }
     }
 }
 
@@ -554,6 +558,10 @@ fn ler_expressao(l: &mut Leitor) -> Result<Expressao, String> {
             parametros: ler_parametros(l)?,
             retorno: ler_opcao_tipo(l)?.map(Box::new),
             corpo: ler_bloco(l)?,
+        },
+        25 => Expressao::Spawn {
+            nome: l.texto()?,
+            argumentos: l.lista(ler_expressao)?,
         },
         t => return Err(format!("expressão desconhecida no cache: {}", t)),
     })

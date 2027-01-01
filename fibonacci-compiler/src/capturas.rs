@@ -180,6 +180,12 @@ pub fn coletar_livres_expr(expr: &Expressao, declared: &HashSet<String>, free: &
             }
         }
         Expressao::Bloco(b) => coletar_livres_bloco(b, declared, free),
+        Expressao::Spawn { argumentos, .. } => {
+            // O nome é função (tabela de símbolos); os argumentos são referências.
+            for a in argumentos {
+                coletar_livres_expr(a, declared, free);
+            }
+        }
         Expressao::Retorno { valor } => {
             if let Some(v) = valor {
                 coletar_livres_expr(v, declared, free);

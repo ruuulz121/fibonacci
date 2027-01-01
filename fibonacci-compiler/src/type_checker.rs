@@ -709,6 +709,35 @@ impl TypeChecker {
                 self.funcao_atual_retorno = ret_anterior;
                 Ok(Tipo::Funcao(tipos_param, Box::new(tipo_ret)))
             }
+            Expressao::Spawn { nome, argumentos } => {
+                // spawn nome(args): roda a função nomeada em um ISOLATE
+                // (thread + instância própria de VM) e devolve o identificador
+                // do isolate (i64, para join(h)). Argumentos portáveis:
+                // escalares, texto, array/struct de portáveis e canais.
+                let (params, _retorno) = self
+                    .contexto
+                    .funcoes
+                    .get(nome)
+                    .cloned()
+                    .ok_or_else(|| {
+                        ErroTipo::novo(&format!(
+                            "função '{}' não encontrada para spawn",
+                            nome
+                        ))
+                    })?;
+                if argumentos.len() != params.len() {
+                    return Err(ErroTipo::novo(&format!(
+                        "spawn '{}': espera {} argumento(s), recebeu {}",
+                        nome,
+                        params.len(),
+                        argumentos.len()
+                    )));
+                }
+                for arg in argumentos {
+                    self.verificar_expressao(arg)?;
+                }
+                Ok(Tipo::Primitivo(TipoPrimitivo::I64))
+            }
             _ => Err(ErroTipo::novo("Expressão não suportada pelo verificador de tipos nesta versão")),
         }
     }

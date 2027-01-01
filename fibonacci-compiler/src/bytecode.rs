@@ -75,6 +75,7 @@ pub enum Instrucao {
     CriarFechamento,        // cria closure: func_idx(u8), n(u8), n×(dest_slot u8, src_slot u8)
     ChamarFechamento,       // chama closure no topo da pilha: n_args(u8)
     Celular,                // promove local a célula compartilhada: slot(u8) (pop do valor)
+    Spawn,                  // paralelismo real (v0.23.0): func_idx(u8), n_args(u8) — cria isolate
 
     // Canais / concorrência (v0.2)
     CanalNovo,              // cria canal com buffer opcional (tamanho no byte seguinte)
@@ -195,6 +196,8 @@ pub enum Opcode {
     CriarFechamento   = 0x40,
     ChamarFechamento  = 0x41,
     Celular           = 0x42,
+    // Paralelismo real (v0.23.0)
+    Spawn             = 0x43,
     // Canais / concorrência (v0.2)
     CanalNovo         = 0x50,
     CanalEnviar       = 0x51,

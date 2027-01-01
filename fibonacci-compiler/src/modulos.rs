@@ -909,6 +909,19 @@ fn resolver_expressao(expr: &Expressao, ctx: &mut ContextoResolucao) -> Result<E
             retorno: retorno.clone(),
             corpo: resolver_bloco(corpo, ctx)?,
         },
+        Expressao::Spawn { nome, argumentos } => Expressao::Spawn {
+            // spawn nome(args): o nome passa pela resolução de símbolos —
+            // funções são mangled por módulo ("@m<hash>.nome"); o nome
+            // literal é mantido só para diagnóstico posterior (o type
+            // checker reporta "função não encontrada para spawn").
+            nome: match ctx.simbolos.get(nome) {
+                Some((mangled, _)) => mangled.clone(),
+                None => nome.clone(),
+            },
+            argumentos: argumentos.iter()
+                .map(|a| resolver_expressao(a, ctx))
+                .collect::<Result<Vec<_>, _>>()?,
+        },
         Expressao::Metodo { objeto, metodo, argumentos } => {
             // `modulo::funcao(...)` ou `modulo.funcao(...)`: acesso qualificado
             // a um módulo (não é chamada de método com `self`).

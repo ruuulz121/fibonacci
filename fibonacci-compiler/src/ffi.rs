@@ -389,7 +389,7 @@ fn converter_pointer_string(bruto: &RetornoBruto) -> Valor {
     let texto = unsafe { CStr::from_ptr(endereco as *const c_char) }
         .to_string_lossy()
         .into_owned();
-    Valor::Texto(std::rc::Rc::new(texto))
+    Valor::Texto(std::sync::Arc::new(texto))
 }
 
 fn extrair_i64(bruto: &RetornoBruto, bytes: usize) -> i64 {

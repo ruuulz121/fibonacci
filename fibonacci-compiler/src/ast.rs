@@ -213,6 +213,14 @@ pub enum Expressao {
         retorno: Option<Box<Tipo>>,
         corpo: Bloco,
     },
+    /// `spawn nome(args)` — paralelismo real (v0.23.0): roda a função
+    /// nomeada em um ISOLATE (thread + instância própria de VM) e devolve o
+    /// identificador do isolate (para `join(h)`). Comunicação com o isolate:
+    /// canais compartilhados (Canal é portável) ou o resultado em `join`.
+    Spawn {
+        nome: String,
+        argumentos: Vec<Expressao>,
+    },
     Retorno { valor: Option<Box<Expressao>> }, // return expr;
 }
 

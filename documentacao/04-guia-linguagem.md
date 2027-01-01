@@ -657,3 +657,43 @@ verificador, mas o valor em runtime é o que foi enviado).
 |------|-------|---------|
 | `await fora de função async` | Usar `await` em `fn` normal | Declare `async fn` |
 | `canal bloqueado` | `recv` em canal vazio sem remetente | Garanta que alguém faça `send` antes |
+
+### Paralelismo real (isolates — v0.23.0)
+
+Corrotinas são cooperativas (uma roda por vez). Para paralelismo de verdade
+(múltiplos núcleos), a linguagem tem **isolates**: `spawn nome(args)` roda a
+função nomeada em um novo isolate (thread + instância própria de VM — modelo
+Erlang/Web Workers, sem compartilhamento de memória) e devolve um
+identificador; `join(h)` espera o isolate e devolve seu resultado.
+
+```fibonacci
+fn dobra(x: i32): i32 {
+    return x * 2;
+}
+
+fn main(): Unit {
+    let h1 = spawn dobra(21);   // isolate em uma thread
+    let h2 = spawn dobra(21);   // outro isolate, em paralelo
+    print(join(h1));            // 42
+    print(" ");
+    print(join(h2));            // 42
+    print("\n");
+}
+```
+
+- **Comunicação só por canais** (message passing — modelo seguro): `Canal` é
+  portável entre isolates (ids no registro compartilhado); `recv` entre
+  isolates bloqueia a thread (Condvar) — corrotinas locais mantêm a
+  semântica de suspensão.
+- **Erros**: falha dentro do isolate vira erro de execução no `join` —
+  capturável com `try/handle`.
+- **Argumentos portáveis**: escalares, texto, array/struct de portáveis e
+  canais. Closures/células/futuros pertencem ao isolate de origem (erro
+  claro). `join` devolve tipo dinâmico (o verificador não conhece o tipo de
+  retorno do isolate).
+- **Interleaving não é determinístico** — use `join`/rendezvous de canal
+  para saída determinística.
+- **Limitações**: disponíveis na **VM** (`fib run`) — o backend nativo ainda
+  não tem threads (erro de compilação claro; fase futura: clone/pthread +
+  canais com sincronização). Isolates podem criar isolates (aninhado), mas
+  `spawn` referencia função nomeada (não closures).

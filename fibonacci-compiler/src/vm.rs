@@ -11,27 +11,31 @@ use crate::bytecode::{Chunk, Instrucao, Opcode, ValorConstante};
 use crate::ffi::Ffi;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::cell::RefCell;
 
 /// Valor em tempo de execução na VM.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub enum Valor {
     Inteiro(i64),
     Flutuante(f64),
     Booleano(bool),
     Caractere(char),
-    Texto(Rc<String>),
+    Texto(Arc<String>),
     Nulo,
     Unidade,
     Funcao(usize), // índice da função na tabela de símbolos
     /// Closure (v0.21.0): índice da função + células capturadas
     /// `(slot_destino, célula)` — as células são compartilhadas com o frame
     /// definidor e com outras closures criadas sobre as mesmas variáveis.
-    Fechamento(usize, Vec<(usize, Rc<RefCell<Valor>>)>),
+    Fechamento(usize, Vec<(usize, Arc<Mutex<Valor>>)>),
     /// Interna: célula de heap de variável local capturada por closure —
+    /// `Arc<Mutex<…>>` (não `Arc<RefCell>`: `Send` exige `Sync`, e o Mutex
+    /// aqui marca a fronteira de thread — células nunca são compartilhadas
+    /// entre isolates em runtime; o lock é só garantia de tipo).
     /// transparente em `obter_local`/`definir_local` (leitura/escrita
     /// atravessam a célula); nunca chega ao código do usuário.
-    Celula(Rc<RefCell<Valor>>),
+    Celula(Arc<Mutex<Valor>>),
     Array(Vec<Valor>),
     /// Estrutura com o NOME do tipo (para dispatch de métodos em runtime):
     /// `Estrutura("Quadrado", { "lado": Inteiro(2) })`.
@@ -63,6 +67,42 @@ struct Frame {
     futuro_associado: Option<usize>,
 }
 
+impl PartialEq for Valor {
+    fn eq(&self, other: &Self) -> bool {
+        fn celulas_iguais(a: &Arc<Mutex<Valor>>, b: &Arc<Mutex<Valor>>) -> bool {
+            match (a.lock(), b.lock()) {
+                (Ok(x), Ok(y)) => *x == *y,
+                (Err(x), Err(y)) => *x.into_inner() == *y.into_inner(),
+                _ => false,
+            }
+        }
+        match (self, other) {
+            (Valor::Inteiro(a), Valor::Inteiro(b)) => a == b,
+            (Valor::Flutuante(a), Valor::Flutuante(b)) => a == b,
+            (Valor::Booleano(a), Valor::Booleano(b)) => a == b,
+            (Valor::Caractere(a), Valor::Caractere(b)) => a == b,
+            (Valor::Texto(a), Valor::Texto(b)) => a == b,
+            (Valor::Nulo, Valor::Nulo) => true,
+            (Valor::Unidade, Valor::Unidade) => true,
+            (Valor::Funcao(a), Valor::Funcao(b)) => a == b,
+            (Valor::Canal(a), Valor::Canal(b)) => a == b,
+            (Valor::Futuro(a), Valor::Futuro(b)) => a == b,
+            (Valor::Array(a), Valor::Array(b)) => a == b,
+            (Valor::Estrutura(t1, m1), Valor::Estrutura(t2, m2)) => t1 == t2 && m1 == m2,
+            (Valor::Celula(a), Valor::Celula(b)) => celulas_iguais(a, b),
+            (Valor::Fechamento(i1, c1), Valor::Fechamento(i2, c2)) => {
+                i1 == i2
+                    && c1.len() == c2.len()
+                    && c1
+                        .iter()
+                        .zip(c2.iter())
+                        .all(|((s1, x), (s2, y))| s1 == s2 && celulas_iguais(x, y))
+            }
+            _ => false,
+        }
+    }
+}
+
 /// Sinal de controle de fluxo devolvido pela execução de um opcode.
 enum SaidaOpcode {
     /// Execução normal: continuar para o próximo opcode.
@@ -78,6 +118,15 @@ enum SaidaOpcode {
 struct Canal {
     buffer: Vec<Valor>,
     capacidade: usize,
+}
+
+/// Registro de canais COMPARTILHADO entre isolates (v0.23.0): vive atrás de
+/// `Arc<Mutex<…>>` — canais atravessam fronteiras de thread com ids globais
+/// únicos (Counter no registro). O mutex nunca é segurado através de
+/// suspensão de corrotina; `Condvar::wait` libera o lock durante a espera.
+struct RegistryCanais {
+    canais: HashMap<usize, Canal>,
+    proximo_id: usize,
 }
 
 /// Futuro (promise) para corrotinas async.
@@ -117,7 +166,18 @@ pub struct VM {
     pilha: Vec<Valor>,
     globais: HashMap<String, Valor>,
     frames: Vec<Frame>,
-    canais: HashMap<usize, Canal>,
+    // Registro de canais compartilhado com os isolates (Arc<Mutex>).
+    canais: Arc<Mutex<RegistryCanais>>,
+    // Condvar global de canais: um send bufferizado acorda receptores
+    // bloqueados de OUTROS isolates (recv entre isolates bloqueia a thread).
+    condvar_canais: Arc<Condvar>,
+    // Isolates vivos (spawn sem join): handles de thread + resultado.
+    isolates: HashMap<usize, std::thread::JoinHandle<Result<Valor, String>>>,
+    /// Contagem de isolates não encerrados (join decrementa) — gate do
+    /// bloqueio em recv entre isolates e da varredura de canais no GC.
+    isolates_vivos: usize,
+    /// Próximo identificador de isolate (spawn).
+    proximo_id_isolate: usize,
     futuros: HashMap<usize, Futuro>,
     proximo_id_canal: usize,
     proximo_id_futuro: usize,
@@ -150,7 +210,14 @@ impl VM {
             pilha: Vec::new(),
             globais: HashMap::new(),
             frames: Vec::new(),
-            canais: HashMap::new(),
+            canais: Arc::new(Mutex::new(RegistryCanais {
+                canais: HashMap::new(),
+                proximo_id: 1,
+            })),
+            condvar_canais: Arc::new(Condvar::new()),
+            isolates: HashMap::new(),
+            isolates_vivos: 0,
+            proximo_id_isolate: 0,
             futuros: HashMap::new(),
             proximo_id_canal: 0,
             proximo_id_futuro: 0,
@@ -183,7 +250,53 @@ impl VM {
         });
         self.frame_atual = Some(0);
 
-        // Loop principal do executor
+        self.loop_principal()
+    }
+
+    /// Ponto de entrada de um ISOLATE (v0.23.0): executa `func_idx` com os
+    /// argumentos (frame único — sem main) até o frame terminar (ou as
+    /// corrotinas fire-and-forget do isolate completarem) e devolve o valor
+    /// do topo da pilha (o `RetornarFuncao` do frame final o empilha).
+    pub fn executar_funcao(
+        &mut self,
+        func_idx: usize,
+        args: Vec<Valor>,
+    ) -> Result<Valor, ErroExecucao> {
+        let endereco = self
+            .chunk
+            .enderecos_funcoes
+            .get(func_idx)
+            .copied()
+            .ok_or_else(|| ErroExecucao::novo("função não encontrada no chunk"))?;
+        self.frames.push(Frame {
+            ip: endereco,
+            locais: args,
+            handlers_profundidade: 0,
+            chamador: None,
+            futuro_associado: None,
+        });
+        self.frame_atual = Some(0);
+        self.loop_principal()?;
+        Ok(self.pilha.pop().unwrap_or(Valor::Unidade))
+    }
+
+    /// VM de um isolate (v0.23.0): chunk próprio (clone — `Rc` não atravessa
+    /// threads) e registro de canais + Condvar compartilhados com o isolate
+    /// de origem.
+    fn novo_isolante(
+        chunk: Chunk,
+        canais: Arc<Mutex<RegistryCanais>>,
+        condvar: Arc<Condvar>,
+    ) -> Self {
+        let mut vm = Self::novo();
+        vm.chunk = Rc::new(chunk);
+        vm.canais = canais;
+        vm.condvar_canais = condvar;
+        vm
+    }
+
+    /// Loop principal do executor.
+    fn loop_principal(&mut self) -> Result<(), ErroExecucao> {
         loop {
             let mut frame_idx = match self.frame_atual {
                 Some(idx) => idx,
@@ -245,7 +358,7 @@ impl VM {
                             // Tentar (equivalente a um unwind do bloco try).
                             self.pilha.truncate(marca_pilha);
                             self.frames[frame_idx].ip = handler_ip;
-                            self.pilha.push(Valor::Texto(Rc::new(erro.mensagem.clone())));
+                            self.pilha.push(Valor::Texto(Arc::new(erro.mensagem.clone())));
                             break;
                         }
                         // Fronteira de corrotina: erro não capturado dentro
@@ -353,7 +466,7 @@ impl VM {
                     if eh_texto {
                         let sa = valor_para_texto_concat(a)?;
                         let sb = valor_para_texto_concat(b)?;
-                        self.pilha.push(Valor::Texto(Rc::new(format!("{}{}", sa, sb))));
+                        self.pilha.push(Valor::Texto(Arc::new(format!("{}{}", sa, sb))));
                     } else {
                         let na = valor_para_numero(a)?;
                         let nb = valor_para_numero(b)?;
@@ -675,18 +788,28 @@ impl VM {
                 // ===== CANAIS CSP (v0.2) =====
                 Opcode::CanalNovo => {
                     let capacidade = self.ler_byte(frame_idx)? as usize;
-                    let id = self.proximo_id_canal;
-                    self.proximo_id_canal += 1;
-                    self.canais.insert(id, Canal {
-                        buffer: Vec::new(),
-                        capacidade,
-                    });
+                    // Id alocado no registro COMPARTILHADO: únicos entre
+                    // isolates (canais atravessam fronteiras de thread).
+                    let id = {
+                        let mut reg = self.canais.lock().unwrap();
+                        let id = reg.proximo_id;
+                        reg.proximo_id += 1;
+                        reg.canais.insert(id, Canal {
+                            buffer: Vec::new(),
+                            capacidade,
+                        });
+                        id
+                    };
+                    self.proximo_id_canal = self.proximo_id_canal.max(id + 1);
                     // Empilha ANTES da limpeza: o valor na pilha é raiz de
                     // marcação e protege o canal recém-criado.
                     self.pilha.push(Valor::Canal(id));
                     // Limpeza amortizada dos registros: evita crescimento
-                    // ilimitado em laços que criam muitos canais.
-                    if self.canais.len() >= LIMITE_REGISTROS {
+                    // ilimitado em laços que criam muitos canais. (A varredura
+                    // de canais em si só roda sem isolates vivos — ver
+                    // limpar_registros.)
+                    let n_canais = { self.canais.lock().unwrap().canais.len() };
+                    if n_canais >= LIMITE_REGISTROS {
                         self.limpar_registros();
                     }
                 }
@@ -697,43 +820,72 @@ impl VM {
                         _ => return Err(ErroExecucao::novo("Enviar em não-canal")),
                     };
 
-                    if let Some(canal) = self.canais.get_mut(&id_canal) {
-                        if canal.capacidade == 0 {
-                            // Canal síncrono: se há receptor bloqueado, entrega o
-                            // valor direto a ele (rendezvous CSP). A pilha
-                            // compartilhada recebe primeiro o Unit do emissor
-                            // (resultado do send quando ele retomar) e depois o
-                            // valor do receptor (no topo, para ser consumido).
-                            // O receptor retoma antes do emissor (FIFO).
-                            let receptor = self
-                                .fila_bloqueados_recebimento
-                                .get_mut(&id_canal)
-                                .and_then(|fila| fila.pop());
-                            if let Some(idx_receptor) = receptor {
-                                self.pilha.push(Valor::Unidade);
-                                self.pilha.push(valor);
-                                self.fila_corrotinas.push(idx_receptor);
-                                self.fila_corrotinas.push(frame_idx);
-                                self.proximo_frame_disponivel();
-                                return Ok(SaidaOpcode::Pausado);
+                    // Canal inexistente: no-op (comportamento legado). Lock
+                    // CURTO no registro — o mutex nunca é segurado através de
+                    // suspensão de corrotina.
+                    let capacidade = {
+                        let reg = self.canais.lock().unwrap();
+                        match reg.canais.get(&id_canal) {
+                            Some(canal) => canal.capacidade,
+                            None => return Ok(SaidaOpcode::Continuar),
+                        }
+                    };
+
+                    if capacidade == 0 {
+                        // Canal síncrono: se há receptor bloqueado (corrotina
+                        // local), entrega o valor direto a ele (rendezvous CSP).
+                        // A pilha compartilhada recebe primeiro o Unit do emissor
+                        // (resultado do send quando ele retomar) e depois o
+                        // valor do receptor (no topo, para ser consumido).
+                        // O receptor retoma antes do emissor (FIFO).
+                        let receptor = self
+                            .fila_bloqueados_recebimento
+                            .get_mut(&id_canal)
+                            .and_then(|fila| fila.pop());
+                        if let Some(idx_receptor) = receptor {
+                            self.pilha.push(Valor::Unidade);
+                            self.pilha.push(valor);
+                            self.fila_corrotinas.push(idx_receptor);
+                            self.fila_corrotinas.push(frame_idx);
+                            self.proximo_frame_disponivel();
+                            return Ok(SaidaOpcode::Pausado);
+                        }
+                        // Ninguém esperando: bufferiza e ACORDA receptores de
+                        // OUTROS isolates (recv entre isolates bloqueia a
+                        // thread no Condvar).
+                        {
+                            let mut reg = self.canais.lock().unwrap();
+                            if let Some(canal) = reg.canais.get_mut(&id_canal) {
+                                canal.buffer.push(valor);
                             }
-                            // Ninguém esperando: bufferiza o valor.
-                            canal.buffer.push(valor);
-                            // send é expressão: deixa o resultado Unit na pilha.
-                            self.pilha.push(Valor::Unidade);
-                        } else if canal.buffer.len() < canal.capacidade {
-                            canal.buffer.push(valor);
-                            self.pilha.push(Valor::Unidade);
-                        } else {
+                        }
+                        self.condvar_canais.notify_all();
+                        // send é expressão: deixa o resultado Unit na pilha.
+                        self.pilha.push(Valor::Unidade);
+                    } else {
+                        // Canal com buffer (v1: canal_novo é sempre síncrono —
+                        // mantido por paridade com o legado).
+                        let mut valor_opt = Some(valor);
+                        {
+                            let mut reg = self.canais.lock().unwrap();
+                            if let Some(canal) = reg.canais.get_mut(&id_canal) {
+                                if canal.buffer.len() < canal.capacidade {
+                                    if let Some(v) = valor_opt.take() {
+                                        canal.buffer.push(v);
+                                    }
+                                }
+                            }
+                        }
+                        // O Unit do resultado fica na pilha para o Pop do
+                        // contexto de expressão quando o emissor retomar.
+                        self.pilha.push(Valor::Unidade);
+                        if let Some(v) = valor_opt {
                             // Buffer cheio: bloqueia guardando o valor pendente,
                             // que será entregue a um receptor quando houver espaço.
-                            // O Unit do resultado fica na pilha para o Pop do
-                            // contexto de expressão quando o emissor retomar.
-                            self.pilha.push(Valor::Unidade);
                             self.fila_bloqueados_envio
                                 .entry(id_canal)
                                 .or_default()
-                                .push((frame_idx, valor));
+                                .push((frame_idx, v));
                             // Salta para próxima corrotina disponível
                             self.proximo_frame_disponivel();
                             return Ok(SaidaOpcode::Pausado);
@@ -746,19 +898,36 @@ impl VM {
                         _ => return Err(ErroExecucao::novo("Receber em não-canal")),
                     };
 
-                    if let Some(canal) = self.canais.get_mut(&id_canal) {
-                        if let Some(valor) = canal.buffer.first() {
-                            let valor = canal.buffer.remove(0);
-
+                    loop {
+                        // Tenta o buffer (lock curto — nunca atravessa suspensão).
+                        let valor = {
+                            let mut reg = self.canais.lock().unwrap();
+                            reg.canais
+                                .get_mut(&id_canal)
+                                .and_then(|canal| {
+                                    if canal.buffer.is_empty() {
+                                        None
+                                    } else {
+                                        Some(canal.buffer.remove(0))
+                                    }
+                                })
+                        };
+                        if let Some(valor) = valor {
                             // Abriu espaço no buffer: libera um emissor bloqueado
-                            // e move o valor pendente dele para o buffer. Se há
-                            // emissor sendo desbloqueado, o Unit do resultado dele
-                            // vai para a pilha abaixo do valor do receptor (o
-                            // emissor retoma depois e consome o Unit com seu Pop).
+                            // (corrotina local) e move o valor pendente dele para
+                            // o buffer. Se há emissor desbloqueado, o Unit do
+                            // resultado dele vai para a pilha abaixo do valor do
+                            // receptor (o emissor retoma depois e consome o Unit
+                            // com seu Pop).
                             let mut desbloqueou_emissor = false;
                             if let Some(bloqueados) = self.fila_bloqueados_envio.get_mut(&id_canal) {
                                 if let Some((bloqueado_idx, valor_emissor)) = bloqueados.pop() {
-                                    canal.buffer.push(valor_emissor);
+                                    {
+                                        let mut reg = self.canais.lock().unwrap();
+                                        if let Some(canal) = reg.canais.get_mut(&id_canal) {
+                                            canal.buffer.push(valor_emissor);
+                                        }
+                                    }
                                     self.fila_corrotinas.push(bloqueado_idx);
                                     desbloqueou_emissor = true;
                                 }
@@ -767,18 +936,73 @@ impl VM {
                                 self.pilha.push(Valor::Unidade);
                             }
                             self.pilha.push(valor);
-                        } else if canal.capacidade == 0 {
-                            // Canal síncrono vazio: suspende até alguém enviar
+                            break;
+                        }
+
+                        // Buffer vazio:
+                        let capacidade = {
+                            let reg = self.canais.lock().unwrap();
+                            match reg.canais.get(&id_canal) {
+                                Some(canal) => canal.capacidade,
+                                None => 0, // inexistente: no-op legado abaixo
+                            }
+                        };
+                        let existe = {
+                            let reg = self.canais.lock().unwrap();
+                            reg.canais.contains_key(&id_canal)
+                        };
+                        if !existe {
+                            break; // canal inexistente: no-op (legado)
+                        }
+                        if capacidade > 0 {
+                            // Canal com buffer vazio: retorna Nulo (não bloqueia nesta versão).
+                            self.pilha.push(Valor::Nulo);
+                            break;
+                        }
+
+                        // Canal síncrono vazio:
+                        if !self.fila_corrotinas.is_empty() {
+                            // Há corrotina local que pode enviar: suspende o
+                            // receptor até o send chegar (rendezvous CSP local).
                             self.fila_bloqueados_recebimento
                                 .entry(id_canal)
                                 .or_default()
                                 .push(frame_idx);
                             self.proximo_frame_disponivel();
                             return Ok(SaidaOpcode::Pausado);
-                        } else {
-                            // Canal com buffer vazio: retorna Nulo (não bloqueia nesta versão)
-                            self.pilha.push(Valor::Nulo);
                         }
+                        if self.isolates_vivos > 0 {
+                            // Sem corrotina local rodável e há isolates vivos:
+                            // bloqueia a THREAD no Condvar até um send de outro
+                            // isolate (recv entre isolates não suspende
+                            // corrotina — quem bloqueia é a thread).
+                            while self.isolates_vivos > 0 {
+                                let chegou = {
+                                    let reg = self.canais.lock().unwrap();
+                                    reg.canais.get(&id_canal)
+                                        .map(|c| !c.buffer.is_empty())
+                                        .unwrap_or(false)
+                                };
+                                if chegou { break; }
+                                let reg = self.canais.lock().unwrap();
+                                // Dupla checagem sob o lock (evita lost wakeup).
+                                let chegou = reg.canais.get(&id_canal)
+                                    .map(|c| !c.buffer.is_empty())
+                                    .unwrap_or(false);
+                                if chegou { break; }
+                                let _guard = self.condvar_canais.wait(reg);
+                            }
+                            continue; // reavalia no topo (tira do buffer)
+                        }
+                        // Sem isolates e sem corrotina local: suspende (o
+                        // escalonador local decide — comportamento legado,
+                        // inclusive o encerramento silencioso sem produtores).
+                        self.fila_bloqueados_recebimento
+                            .entry(id_canal)
+                            .or_default()
+                            .push(frame_idx);
+                        self.proximo_frame_disponivel();
+                        return Ok(SaidaOpcode::Pausado);
                     }
                 }
                 // ===== ASYNC / AWAIT (v0.2) =====
@@ -893,7 +1117,7 @@ impl VM {
                             return Err(ErroExecucao::novo("inteiro_para_string espera 1 argumento"));
                         }
                         match &args[0] {
-                            Valor::Inteiro(n) => self.pilha.push(Valor::Texto(Rc::new(n.to_string()))),
+                            Valor::Inteiro(n) => self.pilha.push(Valor::Texto(Arc::new(n.to_string()))),
                             _ => return Err(ErroExecucao::novo("inteiro_para_string espera um inteiro")),
                         }
                     } else if id == builtins::ID_ARRAY_TAMANHO as usize {
@@ -975,7 +1199,7 @@ impl VM {
                         };
                         match std::fs::read_to_string(&caminho) {
                             Ok(conteudo) => {
-                                self.pilha.push(Valor::Texto(Rc::new(conteudo)))
+                                self.pilha.push(Valor::Texto(Arc::new(conteudo)))
                             }
                             Err(e) => {
                                 return Err(ErroExecucao::novo(&format!(
@@ -1037,6 +1261,39 @@ impl VM {
                         };
                         let existe = std::path::Path::new(&caminho).exists();
                         self.pilha.push(Valor::Booleano(existe));
+                    } else if id == builtins::ID_JOIN as usize {
+                        // Built-in join(h): espera o isolate terminar e devolve
+                        // seu resultado. Erro dentro do isolate vira erro de
+                        // execução aqui — capturável com try/handle.
+                        if args.len() != 1 {
+                            return Err(ErroExecucao::novo("join espera 1 argumento"));
+                        }
+                        let id = match &args[0] {
+                            Valor::Inteiro(n) if *n > 0 => *n as usize,
+                            _ => {
+                                return Err(ErroExecucao::novo(
+                                    "join espera um identificador de isolate (inteiro > 0)",
+                                ))
+                            }
+                        };
+                        let handle = self.isolates.remove(&id).ok_or_else(|| {
+                            ErroExecucao::novo(&format!(
+                                "join: isolate {} inexistente ou já encerrado",
+                                id
+                            ))
+                        })?;
+                        self.isolates_vivos = self.isolates_vivos.saturating_sub(1);
+                        match handle.join() {
+                            Ok(Ok(valor)) => self.pilha.push(valor),
+                            Ok(Err(mensagem)) => {
+                                return Err(ErroExecucao::novo(&format!("isolate: {}", mensagem)))
+                            }
+                            Err(_) => {
+                                return Err(ErroExecucao::novo(
+                                    "isolate: falha interna (thread terminou anormalmente)",
+                                ))
+                            }
+                        }
                     } else {
                         return Err(ErroExecucao::novo(&format!(
                             "Função nativa desconhecida (id {})",
@@ -1279,7 +1536,57 @@ impl VM {
                     // no slot (promoção de variável capturada por closure).
                     let indice = self.ler_byte(frame_idx)? as usize;
                     let valor = self.pilha.pop().ok_or_else(|| ErroExecucao::novo("Pilha vazia"))?;
-                    self.definir_local(frame_idx, indice, Valor::Celula(Rc::new(RefCell::new(valor))));
+                    self.definir_local(frame_idx, indice, Valor::Celula(Arc::new(Mutex::new(valor))));
+                }
+                // ===== PARALELISMO REAL (v0.23.0) =====
+                Opcode::Spawn => {
+                    // Spawn <func_idx> <n_args>: cria um ISOLATE (thread +
+                    // instância própria de VM) executando `func_idx` com os
+                    // argumentos portáveis (escalares, texto, array/struct de
+                    // portáveis e CANAIS — ids do registro compartilhado).
+                    // Closures/células/futuros ficam no isolate de origem
+                    // (erro claro). O identificador do isolate (i64) vai para
+                    // a pilha; `join(h)` espera o resultado.
+                    let func_idx = self.ler_byte(frame_idx)? as usize;
+                    let num_args = self.ler_byte(frame_idx)? as usize;
+                    let mut args = Vec::with_capacity(num_args);
+                    for _ in 0..num_args {
+                        args.push(self.pilha.pop().ok_or_else(|| ErroExecucao::novo("Pilha vazia"))?);
+                    }
+                    args.reverse();
+                    for arg in &args {
+                        match arg {
+                            Valor::Celula(_) | Valor::Fechamento(..)
+                            | Valor::Futuro(_) | Valor::Funcao(_) => {
+                                return Err(ErroExecucao::novo(
+                                    "spawn: argumento não portável entre isolates \
+                                     (closures, células e futuros pertencem ao isolate \
+                                     de origem; canais são aceitos)",
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
+                    // Cada isolate clona o chunk (Rc não atravessa threads) e
+                    // compartilha o registro de canais + Condvar.
+                    let chunk = (*self.chunk).clone();
+                    let canais = Arc::clone(&self.canais);
+                    let condvar = Arc::clone(&self.condvar_canais);
+                    self.proximo_id_isolate += 1;
+                    let id = self.proximo_id_isolate;
+                    let handle = std::thread::Builder::new()
+                        .name(format!("fib-isolate-{}", id))
+                        .stack_size(4 * 1024 * 1024)
+                        .spawn(move || {
+                            let mut vm = VM::novo_isolante(chunk, canais, condvar);
+                            vm.executar_funcao(func_idx, args).map_err(|e| e.mensagem)
+                        })
+                        .map_err(|e| ErroExecucao::novo(&format!(
+                            "spawn: falha ao criar isolate: {}", e
+                        )))?;
+                    self.isolates.insert(id, handle);
+                    self.isolates_vivos += 1;
+                    self.pilha.push(Valor::Inteiro(id as i64));
                 }
             }
         Ok(SaidaOpcode::Continuar)
@@ -1308,7 +1615,7 @@ impl VM {
     /// Limpa os registros de canais e futuros que não são mais alcançáveis.
     ///
     /// Os valores em si (strings, arrays, structs) são geridos por posse e
-    /// `Rc` do Rust: o último dono os libera, sem necessidade de GC. O que
+    /// `Arc` do Rust: o último dono os libera, sem necessidade de GC. O que
     /// precisa de limpeza são os **registros da VM** (`canais` e `futuros`),
     /// que cresceriam sem limite em programas longos com laços que criam
     /// milhares de canais/corrotinas.
@@ -1344,7 +1651,8 @@ impl VM {
         // futuros marcados também são raízes.
         while let Some((tipo, id)) = pendentes.pop() {
             if tipo == 0 {
-                if let Some(canal) = self.canais.get(&id) {
+                let reg = self.canais.lock().unwrap();
+                if let Some(canal) = reg.canais.get(&id) {
                     for valor in canal.buffer.iter() {
                         marcar_valor(valor, &mut pendentes, &mut marcados_canal, &mut marcados_futuro);
                     }
@@ -1370,15 +1678,21 @@ impl VM {
         }
 
         // Varredura dos registros.
-        self.canais.retain(|id, canal| {
-            if *id < marcados_canal.len() && marcados_canal[*id] {
-                return true; // alcançável: mantém
-            }
-            if !canal.buffer.is_empty() || ids_com_bloqueados.contains(id) {
-                return true; // tem pendência de entrega: mantém por segurança
-            }
-            false // inalcançável e vazio: remove
-        });
+        // Canais só são varridos SEM isolates vivos: a VM principal não
+        // conhece as referências dentro dos frames dos isolates — remover um
+        // canal em uso corromperia o programa paralelo. Futuros são locais da
+        // VM — varridos sempre.
+        if self.isolates_vivos == 0 {
+            self.canais.lock().unwrap().canais.retain(|id, canal| {
+                if *id < marcados_canal.len() && marcados_canal[*id] {
+                    return true; // alcançável: mantém
+                }
+                if !canal.buffer.is_empty() || ids_com_bloqueados.contains(id) {
+                    return true; // tem pendência de entrega: mantém por segurança
+                }
+                false // inalcançável e vazio: remove
+            });
+        }
         self.futuros.retain(|id, futuro| {
             if *id < marcados_futuro.len() && marcados_futuro[*id] {
                 return true; // alcançável: mantém
@@ -1406,11 +1720,11 @@ impl VM {
     }
 
     /// Executa coleta de lixo mark-and-sweep simplificada.
-    /// Não há GcRef: valores complexos são gerenciados pelo Rust (posse/Rc).
+    /// Não há GcRef: valores complexos são gerenciados pelo Rust (posse/Arc).
     /// Aqui apenas reiniciamos o contador de iterações.
     /// A limpeza real de canais/futuros é feita por limpar_registros.
     fn gc_coletar_lixo(&mut self) {
-        // Sem objetos GC para coletar: valores são gerenciados pelo Rust (posse/Rc).
+        // Sem objetos GC para coletar: valores são gerenciados pelo Rust (posse/Arc).
         // O gc_objetos Vec é apenas para rastreamento/estatísticas.
     }
 
@@ -1460,7 +1774,9 @@ impl VM {
         // Variável capturada por closure vive numa célula: leitura
         // transparente através dela (a célula nunca vaza ao usuário).
         match &locais[indice] {
-            Valor::Celula(celula) => Ok(celula.borrow().clone()),
+            Valor::Celula(celula) => {
+                Ok(celula.lock().map(|v| v.clone()).unwrap_or_else(|e| e.into_inner().clone()))
+            }
             outro => Ok(outro.clone()),
         }
     }
@@ -1475,7 +1791,8 @@ impl VM {
         // a atribuição atravessa a célula — toda closure que a compartilha
         // vê o novo valor (padrão contador).
         if let Valor::Celula(celula) = &locais[indice] {
-            *celula.borrow_mut() = valor;
+            let mut celula = celula.lock().unwrap_or_else(|e| e.into_inner());
+            *celula = valor;
         } else {
             locais[indice] = valor;
         }
@@ -1687,7 +2004,7 @@ fn ler_linha_nativa() -> Valor {
                     linha.pop();
                 }
             }
-            Valor::Texto(Rc::new(linha))
+            Valor::Texto(Arc::new(linha))
         }
         Err(_) => Valor::Nulo,
     }
@@ -1699,7 +2016,7 @@ fn valor_da_constante(c: &ValorConstante) -> Valor {
         ValorConstante::Inteiro(n) => Valor::Inteiro(*n),
         ValorConstante::Flutuante(f) => Valor::Flutuante(*f),
         ValorConstante::Booleano(b) => Valor::Booleano(*b),
-        ValorConstante::Texto(s) => Valor::Texto(Rc::new(s.clone())),
+        ValorConstante::Texto(s) => Valor::Texto(Arc::new(s.clone())),
         ValorConstante::Nulo => Valor::Nulo,
         ValorConstante::Unidade => Valor::Unidade,
     }
@@ -1743,6 +2060,7 @@ impl Opcode {
             0x40 => Some(Opcode::CriarFechamento),
             0x41 => Some(Opcode::ChamarFechamento),
             0x42 => Some(Opcode::Celular),
+            0x43 => Some(Opcode::Spawn),
             0x50 => Some(Opcode::CanalNovo),
             0x51 => Some(Opcode::CanalEnviar),
             0x52 => Some(Opcode::CanalReceber),
@@ -1767,7 +2085,7 @@ impl Opcode {
 mod testes_memoria {
     //! Testes de gerenciamento de memória (v0.8.1).
     //!
-    //! Os valores (strings/arrays/structs) são geridos por posse e `Rc` do
+    //! Os valores (strings/arrays/structs) são geridos por posse e `Arc` do
     //! Rust — o último dono libera, sem ciclos possíveis. Estes testes
     //! verificam que os REGISTROS da VM (canais/futuros) não crescem sem
     //! limite em laços longos, graças à limpeza mark-and-sweep
@@ -1810,9 +2128,9 @@ fn main(): Unit {
 "#;
         let vm = compilar_e_executar(codigo).expect("executar programa de canais");
         assert!(
-            vm.canais.len() < LIMITE_REGISTROS * 2,
+            vm.canais.lock().unwrap().canais.len() < LIMITE_REGISTROS * 2,
             "registro de canais sem limite: {} entradas",
-            vm.canais.len()
+            vm.canais.lock().unwrap().canais.len()
         );
     }
 
@@ -1866,7 +2184,7 @@ fn main(): Unit {
         let vm = compilar_e_executar(codigo).expect("executar programa de canal vivo");
         // A execução só chega ao fim se o canal vivo foi preservado; o valor
         // 999 trafegou corretamente.
-        assert!(!vm.canais.is_empty());
+        assert!(!vm.canais.lock().unwrap().canais.is_empty());
     }
 
     #[test]
@@ -1997,4 +2315,18 @@ fn main(): Unit {
         );
     }
 
+}
+
+#[cfg(test)]
+mod testes_paralelismo {
+    /// `Valor` precisa ser `Send`: é a unidade de mensagem que atravessa
+    /// isolates (spawn/join e canais compartilhados). Células de closure
+    /// (`Arc<RefCell>`) são `Send` no tipo, mas são REJEITADAS nas fronteiras
+    /// (spawn args e send em canal compartilhado) — nunca compartilham estado
+    /// mutável entre threads em runtime.
+    #[test]
+    fn valor_e_send() {
+        fn assert_send<T: Send>() {}
+        assert_send::<super::Valor>();
+    }
 }

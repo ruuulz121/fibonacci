@@ -1613,6 +1613,23 @@ impl NativeCodegen {
             Expressao::Fechamento { parametros, retorno, corpo } => {
                 self.compilar_fechamento_nativo(parametros, retorno.as_deref(), corpo)
             }
+            Expressao::Spawn { nome, .. } => {
+                // Nome desmangled para a mensagem (o resolver aplica o
+                // prefixo de módulo "@m<hash>." nas funções).
+                let nome_limpo = if nome.starts_with("@m") {
+                    nome.rsplit_once('.')
+                        .map(|(_, n)| n.to_string())
+                        .unwrap_or_else(|| nome.clone())
+                } else {
+                    nome.clone()
+                };
+                Err(format!(
+                    "spawn (paralelismo real) não é suportado no backend nativo \
+                     ainda — 'spawn {}' exige threads e canais com sincronização \
+                     (fase futura); disponível apenas na VM (fib run)",
+                    nome_limpo
+                ))
+            }
             outra => Err(format!(
                 "expressão não suportada em código nativo (v0.5.3): {:?}",
                 outra

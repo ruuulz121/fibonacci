@@ -1136,6 +1136,28 @@ impl Compilador {
                 self.compilar_fechamento(parametros, corpo)?;
                 Ok(())
             }
+            Expressao::Spawn { nome, argumentos } => {
+                // spawn nome(args): emite os argumentos e o opcode Spawn com
+                // o índice da função na tabela de símbolos (o isolate clona o
+                // chunk e executa a função num frame próprio).
+                let pos = self
+                    .tabela_simbolos
+                    .iter()
+                    .position(|s| s.nome == *nome)
+                    .ok_or_else(|| {
+                        ErroCompilacao::novo(&format!(
+                            "Função '{}' não encontrada na tabela de símbolos (spawn)",
+                            nome
+                        ))
+                    })?;
+                for arg in argumentos {
+                    self.compilar_expressao(arg)?;
+                }
+                self.emitir_instrucao(Instrucao::Spawn, 0);
+                self.emitir_byte(pos as u8, 0);
+                self.emitir_byte(argumentos.len() as u8, 0);
+                Ok(())
+            }
             _ => Err(ErroCompilacao::novo("Expressão não suportada pelo compilador nesta versão")),
         }
     }
@@ -1228,6 +1250,7 @@ fn instrucao_para_opcode(instrucao: &Instrucao) -> Opcode {
         Instrucao::CriarFechamento => Opcode::CriarFechamento,
         Instrucao::ChamarFechamento => Opcode::ChamarFechamento,
         Instrucao::Celular => Opcode::Celular,
+        Instrucao::Spawn => Opcode::Spawn,
         Instrucao::CanalNovo => Opcode::CanalNovo,
         Instrucao::CanalEnviar => Opcode::CanalEnviar,
         Instrucao::CanalReceber => Opcode::CanalReceber,

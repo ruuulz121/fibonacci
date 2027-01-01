@@ -52,11 +52,46 @@ O projeto segue versionamento semântico simplificado (`MAJOR.MINOR.PATCH`):
 - **MINOR**: novos recursos retrocompatíveis.
 - **PATCH**: correções de bugs retrocompatíveis.
 
-Versão atual: **0.22.0** (pré-lançamento, API instável).
+Versão atual: **0.23.0** (pré-lançamento, API instável).
 
 ## 12.4 Changelog
 
-### v0.22.0 (atual) — closures no nativo + correção do `while` nativo
+### v0.23.0 (atual) — paralelismo real: isolates `spawn`/`join` na VM
+
+- **`spawn nome(args)`**: roda a função nomeada em um **isolate** (thread +
+  instância própria de VM — modelo Erlang/Web Workers, sem compartilhamento
+  de memória) e devolve o identificador (i64). Isolates podem criar isolates
+  (aninhado). `join(h)` espera o isolate e devolve seu resultado (tipo
+  dinâmico — o verificador não conhece o retorno do isolate).
+- **Comunicação por canais** (message passing): o registro de canais virou
+  **compartilhado** (`Arc<Mutex<Registry>>` + ids globais únicos) — `Canal`
+  é portável entre isolates; `recv` entre isolates bloqueia a thread no
+  **Condvar** (corrotinas locais mantêm a semântica de suspensão — recv só
+  bloqueia a thread quando não há corrotina local rodável e há isolates
+  vivos). Sends bufferizados acordam receptores de outros isolates.
+- **`Valor: Send`**: `Texto(Rc<…>)`→`Arc`, `Celula`/células de closure
+  `Arc<RefCell>`→`Arc<Mutex>` (`Arc<RefCell>` não é `Send` — `Send` exige
+  `Sync`). PartialEq manual (Mutex não tem PartialEq) com a mesma semântica
+  estrutural. Células/closures/futuros são **rejeitados como argumento de
+  spawn** (erro claro — pertencem ao isolate de origem); canais são aceitos.
+- **Erros entre isolates**: falha dentro do isolate vira erro de execução no
+  `join` — capturável com `try/handle`.
+- **GC**: varredura de canais só roda sem isolates vivos (a VM principal não
+  conhece referências dentro dos frames dos isolates); futuros são locais —
+  varridos sempre.
+- **Mangling**: `spawn nome` passa pela resolução de módulos (nomes
+  `@m<hash>.funcao`), como chamadas normais.
+- **Nativo**: erro de compilação claro para `spawn` (threads clone/pthread +
+  canais com sincronização são fase futura).
+- Testes: `tests/paralelismo_integracao.rs` (10) — escalar, texto, canal
+  entre isolates (rendezvous + ordem via join), erro capturável, múltiplos
+  isolates, aninhado, argumento não portável, join inválido, cache
+  incremental (tag 25 da serialização) e erro claro do nativo.
+  **143 testes** no total (conformidade estrita: 38 — spawn/join é VM-only).
+
+## 12.4 Changelog
+
+### v0.22.0 (entregue) — closures no nativo + correção do `while` nativo
 
 - **Closures (lambdas) no backend nativo** — paridade estrita com a VM:
   - Closure = ponteiro para objeto `{código, env}` (16 bytes) no heap
