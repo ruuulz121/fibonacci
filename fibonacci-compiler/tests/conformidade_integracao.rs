@@ -1288,3 +1288,80 @@ fn main(): Unit {
 }
 "#
 );
+
+// ===== Closures completas (v0.27.0) =====
+//
+// Chamada imediata `(fn(){...})()`, por índice `fs[0]()`, campo de struct
+// (`let c = p.f; c()`) e RECURSÃO via closure (tipo de retorno anotado)
+// funcionam nos dois backends — a captura por célula (compartilhada) já
+// existia desde a v0.21.0/v0.22.0.
+
+teste_conformidade!(
+    closure_imediata,
+    r#"
+package t;
+fn main(): Unit {
+    let r = (fn(): i32 { return 1; })();
+    print(r);
+    print("\n");
+}
+"#
+);
+
+teste_conformidade!(
+    closure_indice,
+    r#"
+package t;
+fn main(): Unit {
+    let fs = [fn(): i32 { return 41; }, fn(): i32 { return 1; }];
+    let r = fs[0]() + fs[1]();
+    print(r);
+    print("\n");
+}
+"#
+);
+
+teste_conformidade!(
+    closure_campo,
+    r#"
+package t;
+struct Par { f: fn(): i32 };
+fn main(): Unit {
+    let p = Par{ f: fn(): i32 { return 7; } };
+    let c = p.f;
+    print(c());
+    print("\n");
+}
+"#
+);
+
+teste_conformidade!(
+    closure_recursiva,
+    r#"
+package t;
+fn main(): Unit {
+    let f = fn(n: i32): i32 {
+        if n <= 0 { return 0; }
+        return f(n - 1) + 1;
+    };
+    print(f(5));
+    print("\n");
+}
+"#
+);
+
+teste_conformidade!(
+    closure_recursiva_captura,
+    r#"
+package t;
+fn main(): Unit {
+    let base = 10;
+    let f = fn(n: i32): i32 {
+        if n <= 0 { return 0; }
+        return f(n - 1) + base;
+    };
+    print(f(3));
+    print("\n");
+}
+"#
+);

@@ -52,11 +52,44 @@ O projeto segue versionamento semântico simplificado (`MAJOR.MINOR.PATCH`):
 - **MINOR**: novos recursos retrocompatíveis.
 - **PATCH**: correções de bugs retrocompatíveis.
 
-Versão atual: **0.26.0** (pré-lançamento, API instável).
+Versão atual: **0.27.0** (pré-lançamento, API instável).
 
 ## 12.4 Changelog
 
-### v0.26.0 (atual) — corrotinas dentro de isolates
+### v0.27.0 (atual) — closures completas nos dois backends
+
+- **Chamadas de closure completas** (VM e nativo): por variável (já
+  existia), **imediata** (`(fn(): i32 { return 1; })()`), **por
+  índice/expressão** (`fs[0]()`) e **por campo de struct** (`let c = p.f;
+  c()` — structs agora aceitam campos `fn(...)`: o layout registra a
+  categoria de retorno da closure em `structs_closures`, e
+  `info_closure_de_valor` propaga `eh_closure`/`closure_ret` para a
+  chamada indireta).
+- **Recursão via closure** (nos dois backends): `let f = fn(n: i32): i32 {
+  ... f(n-1) ... }` funciona — a variável é **pré-registrada como célula
+  antes do inicializador** (VM: `Celular` antecipado; nativo: célula
+  alocada + `VarLocal` registrado), então a closure captura a si mesma por
+  referência e o write-through preenche a célula depois. **Requer tipo de
+  retorno anotado**: sem anotação o tipo pré-registrado é Unit e a
+  aritmética sobre a autochamada falha (o type checker pré-registra o alvo
+  em `let`/`= fn(...)` antes de verificar o corpo).
+- **Scanner de capturas** (`capturas.rs`): o callee de uma chamada passa a
+  ser tratado como nome livre CANDIDATO (antes, identificadores em posição
+  de chamada eram sempre funções nomeadas — a autorreferência nunca era
+  capturada). Funções nomeadas/built-ins seguem filtradas sem efeito
+  colateral (promoção = livres ∩ declaradas locais; resolução de captura =
+  variáveis locais).
+- **Limitações** (documentadas, sem anúncio inflado): closures `async` não
+  são suportadas; closures não atravessam `spawn` (não portáveis — erro
+  claro nos dois backends); no nativo, chamada por expressão com callee
+  não-literal devolve o resultado como Inteiro (fallback — a VM despacha
+  dinamicamente em runtime).
+- Testes: conformidade estrita ampliada para **56** (5 novos:
+  `closure_imediata`, `closure_indice`, `closure_campo`,
+  `closure_recursiva`, `closure_recursiva_captura`). **165 testes** no
+  total.
+
+### v0.26.0 (entregue) — corrotinas dentro de isolates
 
 - **Escalonador por isolate (nativo)**: corrotinas (`async/await`) agora
   rodam DENTRO de isolates. **r15** guarda a base do estado de

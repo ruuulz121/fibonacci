@@ -512,20 +512,42 @@ impl Compilador {
     fn compilar_comando(&mut self, comando: &Comando) -> Result<(), ErroCompilacao> {
         match comando {
             Comando::DeclaracaoLocal { nome, valor, .. } => {
-                self.compilar_expressao(valor)?;
-                let indice = self.contador_locais;
-                self.variaveis_locais.insert(nome.clone(), indice);
-                if self.locais_promover.contains(nome) {
-                    // Variável capturada por closure: guardada como célula
-                    // compartilhada (o valor está na pilha — Celular consome).
-                    // Leituras/escritas atravessam a célula (VM): closures
-                    // que a compartilham veem o mesmo estado.
+                if self.locais_promover.contains(nome)
+                    && matches!(valor, Expressao::Fechamento { .. })
+                {
+                    // v0.27.0: recursão via closure — a célula é CRIADA antes
+                    // do inicializador (CriarFechamento lê a célula do slot;
+                    // na autorreferência a variável ainda não existe). O
+                    // ArmazenarLocal seguinte atravessa a célula (definir_local
+                    // é ciente de célula) — a closure capturada vê o valor.
+                    let indice = self.contador_locais;
+                    self.variaveis_locais.insert(nome.clone(), indice);
+                    let idx_unidade =
+                        self.chunk.adicionar_constante(ValorConstante::Unidade);
+                    self.emitir_instrucao(Instrucao::CarregarConstante, 0);
+                    self.emitir_byte(idx_unidade as u8, 0);
                     self.emitir_instrucao(Instrucao::Celular, 0);
-                } else {
+                    self.emitir_byte(indice as u8, 0);
+                    self.contador_locais += 1;
+                    self.compilar_expressao(valor)?;
                     self.emitir_instrucao(Instrucao::ArmazenarLocal, 0);
+                    self.emitir_byte(indice as u8, 0);
+                } else {
+                    self.compilar_expressao(valor)?;
+                    let indice = self.contador_locais;
+                    self.variaveis_locais.insert(nome.clone(), indice);
+                    if self.locais_promover.contains(nome) {
+                        // Variável capturada por closure: guardada como célula
+                        // compartilhada (o valor está na pilha — Celular consome).
+                        // Leituras/escritas atravessam a célula (VM): closures
+                        // que a compartilham veem o mesmo estado.
+                        self.emitir_instrucao(Instrucao::Celular, 0);
+                    } else {
+                        self.emitir_instrucao(Instrucao::ArmazenarLocal, 0);
+                    }
+                    self.emitir_byte(indice as u8, 0);
+                    self.contador_locais += 1;
                 }
-                self.emitir_byte(indice as u8, 0);
-                self.contador_locais += 1;
                 Ok(())
             }
             Comando::Expressao(expressao) => {

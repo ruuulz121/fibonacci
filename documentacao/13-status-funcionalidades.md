@@ -179,7 +179,7 @@ fn main(): Unit {
 | Captura de erros entre frames | **Implementado desde a v0.20.0** (unwinding): erro em função chamada dentro de `try` é capturado pelo handler do frame chamador (o mais próximo vence). VM: desempilha frames e propaga ao chamador (campo `chamador` no `Frame` — corrotinas suspensas ficam intercaladas na pilha, então o chamador não pode ser inferido do topo). Nativo: `_fib_error` percorre a cadeia de `rbp` consultando o registro global de blocos `try` (`__registro_tries`, endereços absolutos via fixups). **Corrotinas são fronteiras**: erro não capturado dentro de corrotina é erro do programa (exit 1). Conformidade estrita: 6 testes novos (captura aninhada, handler mais próximo, erro não capturado, corrotina) |
 | GC mark-and-sweep | Integrado na v0.9.1: `gc_objetos` registra valores complexos para rastreamento; coleta automática a cada N iterações; valores gerenciados por posse/`Rc` do Rust sem ciclos de referência. `gc.rs` é heap experimental standalone |
 | Traits/generics | Sintaxe aceita pelo parser; `impl Trait for Tipo` verificado, generics não verificados |
-| Closures/upvalues | **Implementadas na VM desde a v0.21.0**: lambdas `fn(params): tipo { ... }` com captura **por referência** (células compartilhadas — `Rc<RefCell>`; dois closures sobre a mesma variável compartilham estado; a closure sobrevive ao frame criador). Tipos de função `fn(...): ...` em parâmetros/retornos; re-exporto em lambdas aninhadas; sombra; erro capturado por `try/handle`. Opcodes `CriarFechamento`/`ChamarFechamento`/`Celular` (o `FecharUpvalue` antigo foi removido — a célula já vive no heap). **Nativo desde a v0.22.0**: closure = ponteiro para `{código, env}` no heap (`_fib_alloc`); captura = célula de 8 bytes compartilhada; env = `{n, célula...}`; chamada indireta com env em r10; corpo emitido de forma diferida. Conformidade estrita VM/nativo: 7 testes (contador, fábrica, ordem superior, aninhamento, erro capturado, float, `while` mutável) |
+| Closures/upvalues | **Implementadas na VM desde a v0.21.0**: lambdas `fn(params): tipo { ... }` com captura **por referência** (células compartilhadas — `Rc<RefCell>`; dois closures sobre a mesma variável compartilham estado; a closure sobrevive ao frame criador). Tipos de função `fn(...): ...` em parâmetros/retornos; re-exporto em lambdas aninhadas; sombra; erro capturado por `try/handle`. Opcodes `CriarFechamento`/`ChamarFechamento`/`Celular` (o `FecharUpvalue` antigo foi removido — a célula já vive no heap). **Nativo desde a v0.22.0**: closure = ponteiro para `{código, env}` no heap (`_fib_alloc`); captura = célula de 8 bytes compartilhada; env = `{n, célula...}`; chamada indireta com env em r10; corpo emitido de forma diferida. **v0.27.0 — chamadas completas nos dois backends**: imediata (`(fn(){...})()`), por índice/expressão (`fs[0]()`), por campo de struct (`let c = p.f; c()` — structs aceitam campos `fn(...)`) e **recursão via closure** (auto-referência: a variável é pré-registrada como célula antes do inicializador; requer tipo de retorno anotado — sem ele o tipo é Unit e a aritmética da autochamada falha; o scanner de capturas passa a tratar o callee de chamada como livre candidato). Conformidade estrita VM/nativo: 12 testes (contador, fábrica, ordem superior, aninhamento, erro capturado, float, `while` mutável + imediata, índice, campo, recursiva, recursiva com captura) |
 | JIT | Inexistente |
 
 ### Conformidade VM × Nativo verificada por execução real (v0.10.1)
@@ -235,14 +235,14 @@ Estado real, sem mito de "precisa de GC" e sem vazamento silencioso:
   atravessam as limpezas sem serem coletados por engano. Programa-peso de
   smoke: 5000 iterações com canal + corrotina em ~1.6 MB de RSS.
 
-## 📊 Resumo de testes (v0.26.0)
+## 📊 Resumo de testes (v0.27.0)
 
-**Total: 160 testes automatizados, todos passando** (`cargo test --release`)
+**Total: 165 testes automatizados, todos passando** (`cargo test --release`)
 
 | Arquivo | Testes | Cobertura |
 |---------|--------|-----------|
 | unitários (`src/*.rs`) | 21 | gc (3), formatter (2), package_manager (1), memória da VM (8), paralelismo da VM (1 — `Valor: Send`), tabela de built-ins (6, v0.17.1: unicidade de nomes/ids, aridade, ids estáveis) |
-| `conformidade_integracao.rs` | 51 | 51 conformidade estrita VM/nativo — TODOS executam o binário e comparam stdout + código de saída (spawn/join e canal entre isolates desde a v0.24.0; join tipado — bool/char/float/string/aritmética — desde a v0.25.0; corrotinas dentro de isolate desde a v0.26.0) |
+| `conformidade_integracao.rs` | 56 | 56 conformidade estrita VM/nativo — TODOS executam o binário e comparam stdout + código de saída (spawn/join e canal entre isolates desde a v0.24.0; join tipado — bool/char/float/string/aritmética — desde a v0.25.0; corrotinas dentro de isolate desde a v0.26.0; closures completas — imediata/índice/campo/recursiva — desde a v0.27.0) |
 | `ffi_integracao.rs` | 3 | dlopen/dlsym, rand() |
 | `floats_integracao.rs` | 6 | aritmética, promoção, formatação limpa |
 | `arrays_structs_integracao.rs` | 7 | arrays, structs, acesso a campos |
@@ -326,9 +326,18 @@ Estado real, sem mito de "precisa de GC" e sem vazamento silencioso:
 - **Desde a v0.22.0** closures também no **nativo**: objeto `{código, env}`
   no heap, células de captura compartilhadas, chamada indireta (`call *rax`
   com env em r10), corpo diferido (rótulo `<fechamento_N>`), promoção de
-  parâmetros/lets a célula na entrada/declaração. Limitações: chamada
-  imediata (`fn(){}()`) e via campo/expressão só na VM; recursão via
-  closure e closures `async` não suportadas
+  parâmetros/lets a célula na entrada/declaração
+- **Desde a v0.27.0** closures completas no **nativo** (e na VM): chamada
+  imediata (`(fn(){...})()`) e por expressão/índice (`fs[0]()` — resultado
+  Inteiro como fallback; literal de closure usa a anotação), campos
+  `fn(...)` em structs (`let c = p.f; c()` — `structs_closures` registra a
+  categoria de retorno) e **recursão via closure** (a variável é
+  pré-registrada como célula antes do inicializador — o corpo diferido
+  captura a si mesma; requer retorno anotado). O scanner de capturas
+  (`capturas.rs`) passou a tratar o callee de uma chamada como nome livre
+  CANDIDATO (funções nomeadas/built-ins são filtradas pela promoção e pela
+  resolução de captura). Ainda não suportadas: closures `async` e closures
+  atravessando `spawn` (não portáveis — erro claro)
 - **Desde a v0.20.0** a captura de erros **atravessa frames** nos dois
   backends (unwinding): VM desempilha frames até o handler (campo `chamador`
   no frame; corrotinas são fronteiras); nativo usa `_fib_error` (cadeia de

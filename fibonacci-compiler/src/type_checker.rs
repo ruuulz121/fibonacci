@@ -318,6 +318,8 @@ impl TypeChecker {
     fn verificar_comando(&mut self, comando: &Comando) -> Result<(), ErroTipo> {
         match comando {
             Comando::DeclaracaoLocal { mutavel: _, nome, tipo, valor } => {
+                // v0.27.0: recursão via closure (pré-registro do alvo).
+                self.pre_registrar_fechamento(nome, valor);
                 let tipo_inferido = self.verificar_expressao(valor)?;
                 let tipo_final = match tipo {
                     Some(t) => {
@@ -375,6 +377,24 @@ impl TypeChecker {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// v0.27.0: recursão via closure — pré-registra a variável que recebe um
+    /// literal de closure com o tipo da closure ANTES de verificar o corpo
+    /// (a autorreferência `let f = fn(x): i32 { ... f(x-1) ... }` precisa de
+    /// `f` no escopo). Recursão exige tipo de retorno anotado: sem anotação o
+    /// tipo pré-registrado é Unit e aritmética sobre a autochamada falha.
+    fn pre_registrar_fechamento(&mut self, nome: &str, valor: &Expressao) {
+        if let Expressao::Fechamento { parametros, retorno, .. } = valor {
+            let tipos_param: Vec<Tipo> =
+                parametros.iter().map(|(_, t)| t.clone()).collect();
+            let tipo_ret = retorno
+                .clone()
+                .map(|t| *t)
+                .unwrap_or(Tipo::Primitivo(TipoPrimitivo::Unidade));
+            self.contexto
+                .definir_variavel(nome, Tipo::Funcao(tipos_param, Box::new(tipo_ret)));
         }
     }
 
@@ -655,6 +675,9 @@ impl TypeChecker {
             Expressao::Atribuicao { alvo, valor } => {
                 let tipo_var = self.contexto.buscar_variavel(alvo)
                     .ok_or_else(|| ErroTipo::novo(&format!("Variável '{}' não declarada", alvo)))?;
+                // v0.27.0: recursão via closure (pré-registro; a comparação
+                // acima usa o tipo ANTIGO da variável).
+                self.pre_registrar_fechamento(alvo, valor);
                 let tipo_valor = self.verificar_expressao(valor)?;
                 if tipo_var != tipo_valor {
                     return Err(ErroTipo::novo(&format!(
@@ -821,6 +844,8 @@ impl TypeChecker {
         for comando in &bloco.comandos {
             match comando {
                 Comando::DeclaracaoLocal { nome, tipo, valor, .. } => {
+                    // v0.27.0: recursão via closure (pré-registro do alvo).
+                    self.pre_registrar_fechamento(nome, valor);
                     let tipo_inferido = self.verificar_expressao(valor)?;
                     let tipo_final = match tipo {
                         Some(t) => {

@@ -318,9 +318,20 @@ fn main(): Unit {
   (unwinding entre frames).
 - Suporte nos dois backends (VM desde a v0.21.0; nativo desde a v0.22.0 —
   célula de captura no heap compartilhada entre closures).
-- **Limitações**: recursão via closure (auto-referência) e closures
-  `async` não são suportadas; no nativo, a chamada imediata (`fn(){}()`) e
-  via campo/expressão não é gerada (use uma variável).
+- **Chamadas** (v0.27.0, nos dois backends): por variável (`f(x)`),
+  imediata (`(fn(): i32 { return 1; })()`), por índice/expressão
+  (`fs[0]()`) e por campo de struct (`let c = p.f; c()` — structs aceitam
+  campos `fn(...)`).
+- **Recursão via closure** (v0.27.0): `let f = fn(n: i32): i32 { ...
+  f(n-1) ... }` funciona — a variável é pré-registrada (célula) antes do
+  inicializador, então a closure captura a si mesma por referência.
+  **Requer tipo de retorno anotado** (sem anotação o tipo pré-registrado é
+  Unit e a aritmética sobre a autochamada falha).
+- **Limitações**: closures `async` não são suportadas; closures não
+  atravessam `spawn` (não portáveis — erro claro nos dois backends); no
+  nativo, a chamada imediata/por expressão com callee não-literal devolve
+  o resultado como inteiro (a VM despacha dinamicamente) — use literais de
+  closure (tipo anotado) ou variável.
 
 ### Arrays
 

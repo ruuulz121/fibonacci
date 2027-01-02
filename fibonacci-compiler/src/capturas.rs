@@ -85,10 +85,16 @@ pub fn coletar_livres_expr(expr: &Expressao, declared: &HashSet<String>, free: &
     match expr {
         Expressao::Identificador(n) => push_livre(free, declared, n),
         Expressao::Chamada { funcao, argumentos } => {
-            // Identificador em posição de chamada = função (tabela de
-            // símbolos, resolvida em runtime) — não é variável.
-            if !matches!(funcao.as_ref(), Expressao::Identificador(_)) {
-                coletar_livres_expr(funcao, declared, free);
+            // Identificador em posição de chamada: função nomeada (tabela de
+            // símbolos) OU variável local guardando closure (v0.27.0:
+            // autorreferência em recursão via closure — `let f = fn(x) {
+            // ... f(x-1) ... }`). O scanner não conhece escopos: empurra o
+            // nome como livre CANDIDATO — a promoção (free ∩ declaradas) e a
+            // resolução de captura (variáveis locais) filtram funções
+            // nomeadas/built-ins sem efeito colateral.
+            match funcao.as_ref() {
+                Expressao::Identificador(nome) => push_livre(free, declared, nome),
+                outra => coletar_livres_expr(outra, declared, free),
             }
             for a in argumentos {
                 coletar_livres_expr(a, declared, free);

@@ -198,6 +198,10 @@ pub struct NativeCodegen {
     funcoes: HashMap<String, Assinatura>,
     /// Layout de structs: nome -> [(campo, categoria)]; campo i fica no offset i*8.
     structs: HashMap<String, Vec<(String, Categoria)>>,
+    /// Campos de struct com tipo `fn(...)` (v0.27.0): struct -> campo ->
+    /// categoria de retorno da closure — `let c = p.f` propaga
+    /// `eh_closure`/`closure_ret` para a chamada indireta.
+    structs_closures: HashMap<String, HashMap<String, Categoria>>,
     externas: Vec<ExternoNativo>,
     externas_indice: HashMap<String, usize>,
     funcoes_definidas: Vec<String>,
@@ -273,6 +277,7 @@ impl NativeCodegen {
             tamanho_bss: 0,
             funcoes: HashMap::new(),
             structs: HashMap::new(),
+            structs_closures: HashMap::new(),
             externas: Vec::new(),
             externas_indice: HashMap::new(),
             funcoes_definidas: Vec::new(),
@@ -385,12 +390,7 @@ impl NativeCodegen {
         // depois dela como parâmetro/retorno.
         for decl in declaracoes {
             if let Declaracao::Estrutura { nome, campos, .. } = decl {
-                let mut layout = Vec::with_capacity(campos.len());
-                for (campo, tipo) in campos {
-                    let cat = categoria_do_tipo(tipo)?;
-                    layout.push((campo.clone(), cat));
-                }
-                self.structs.insert(nome.clone(), layout);
+                self.registrar_struct(nome, campos)?;
             }
         }
 
@@ -482,14 +482,7 @@ impl NativeCodegen {
                     ));
                 }
                 Declaracao::Estrutura { nome, campos, .. } => {
-                    // Registra o layout do struct: cada campo ocupa 8 bytes,
-                    // na ordem de declaração (offset = índice * 8).
-                    let mut layout = Vec::with_capacity(campos.len());
-                    for (campo, tipo) in campos {
-                        let cat = categoria_do_tipo(tipo)?;
-                        layout.push((campo.clone(), cat));
-                    }
-                    self.structs.insert(nome.clone(), layout);
+                    self.registrar_struct(nome, campos)?;
                 }
                 Declaracao::Impl { tipo_alvo, metodos, .. } => {
                     // Métodos de `impl` são funções com nome "Tipo.metodo";
@@ -638,6 +631,32 @@ impl NativeCodegen {
         }
 
         self.finalizar()
+    }
+
+    /// Registra o layout do struct: cada campo ocupa 8 bytes na ordem de
+    /// declaração (offset = índice * 8). Campos `fn(...)` são registrados em
+    /// `structs_closures` (categoria de retorno da closure — v0.27.0). Usa
+    /// `categoria_de_tipo` (Funcao/Canal → Ponteiro), não a versão estrita.
+    fn registrar_struct(
+        &mut self,
+        nome: &str,
+        campos: &[(String, Tipo)],
+    ) -> Result<(), String> {
+        let mut layout = Vec::with_capacity(campos.len());
+        for (campo, tipo) in campos {
+            let cat = self.categoria_de_tipo(tipo)?;
+            layout.push((campo.clone(), cat));
+            if let Tipo::Funcao(_, ret) = tipo {
+                let cat_ret =
+                    self.categoria_de_tipo(ret).unwrap_or(Categoria::Unidade);
+                self.structs_closures
+                    .entry(nome.to_string())
+                    .or_default()
+                    .insert(campo.clone(), cat_ret);
+            }
+        }
+        self.structs.insert(nome.to_string(), layout);
+        Ok(())
     }
 
     fn validar_nome_funcao(nome: &str) -> Result<(), String> {
@@ -989,15 +1008,40 @@ impl NativeCodegen {
         Ok(Categoria::Ponteiro)
     }
 
-    /// Chamada de closure: avalia os argumentos em slots temporários
-    /// (classificação por valor — o type checker já garantiu os tipos),
-    /// carrega o objeto {código, env} e faz a chamada indireta com o env
-    /// em r10 (registrador livre da ABI System V).
+    /// Chamada de closure a partir de variável local (v0.22.0): a variável
+    /// pode guardar o objeto numa célula (closure capturada — dereência
+    /// extra). Copia o ponteiro para um slot temporário e usa o helper
+    /// compartilhado.
     fn compilar_chamada_closure(
         &mut self,
         nome: &str,
         var: &VarLocal,
         args: &[Expressao],
+    ) -> Result<Categoria, String> {
+        let marca = self.slot_atual;
+        let slot_tmp = self.novo_slot();
+        self.emissor.mov_reg_mem(Reg::R11, Reg::Rbp, desloc_slot(var.slot));
+        if var.celula {
+            self.emissor.mov_reg_mem(Reg::R11, Reg::R11, 0);
+        }
+        self.emissor.mov_mem_reg(Reg::Rbp, desloc_slot(slot_tmp), Reg::R11);
+        let cat_ret = var.closure_ret.unwrap_or(Categoria::Inteiro);
+        self.emitir_chamada_closure_slot(nome, slot_tmp, args, cat_ret)?;
+        self.slot_atual = marca;
+        Ok(cat_ret)
+    }
+
+    /// Chamada indireta de closure cujo objeto {código, env} está em
+    /// `slot_closure` (ponteiro cru): avalia os argumentos em slots
+    /// temporários (classificação por valor — o type checker já garantiu os
+    /// tipos) e carrega os registradores da ABI System V — o env vai em r10
+    /// (registrador livre da ABI; o corpo da closure o recebe lá).
+    fn emitir_chamada_closure_slot(
+        &mut self,
+        nome: &str,
+        slot_closure: usize,
+        args: &[Expressao],
+        cat_ret: Categoria,
     ) -> Result<Categoria, String> {
         let marca = self.slot_atual;
         let mut slots: Vec<usize> = Vec::with_capacity(args.len());
@@ -1011,12 +1055,7 @@ impl NativeCodegen {
             // Locais de blocos internos já saíram de escopo; libera os slots.
             self.slot_atual = slot + 1;
         }
-        // r11 = closure (objeto {código, env}); variável capturada guarda a
-        // closure numa célula (dereência extra).
-        self.emissor.mov_reg_mem(Reg::R11, Reg::Rbp, desloc_slot(var.slot));
-        if var.celula {
-            self.emissor.mov_reg_mem(Reg::R11, Reg::R11, 0);
-        }
+        self.emissor.mov_reg_mem(Reg::R11, Reg::Rbp, desloc_slot(slot_closure));
         self.emissor.mov_reg_mem(Reg::R10, Reg::R11, 8); // env
         self.emissor.mov_reg_mem(Reg::Rax, Reg::R11, 0); // código
         // Argumentos nos registradores da ABI (classificação por valor).
@@ -1046,7 +1085,7 @@ impl NativeCodegen {
         }
         self.emissor.call_reg(Reg::Rax);
         self.slot_atual = marca;
-        Ok(var.closure_ret.unwrap_or(Categoria::Inteiro))
+        Ok(cat_ret)
     }
 
     /// Emite o corpo diferido de uma closure: frame próprio com parâmetros
@@ -1222,6 +1261,59 @@ impl NativeCodegen {
         match cmd {
             Comando::DeclaracaoLocal { nome, tipo, valor, .. } => {
                 let slot = self.novo_slot();
+                // v0.27.0: recursão via closure — variável capturada
+                // declarada com literal de closure é PRÉ-REGISTRADA (como
+                // célula) antes do inicializador: o corpo diferido resolve a
+                // autorreferência com os metadados certos (slot, eh_closure,
+                // closure_ret). A célula começa vazia (0) e recebe o valor
+                // via write-through depois do inicializador.
+                if self.locais_promover.contains(nome)
+                    && matches!(valor, Expressao::Fechamento { .. })
+                {
+                    self.garantir_heap();
+                    let (eh_closure, closure_ret) =
+                        match self.info_closure_de_valor(valor) {
+                            Some(c) => (true, c),
+                            None => (false, None),
+                        };
+                    let cat_pre = match tipo {
+                        Some(t) => self.categoria_de_tipo(t)?,
+                        None => Categoria::Ponteiro, // objeto closure
+                    };
+                    self.emissor.mov_reg_imm32(Reg::Rdi, 8);
+                    self.emissor.call_alvo("_fib_alloc"); // rax = célula
+                    self.emissor.mov_mem_imm32(Reg::Rax, 0, 0); // célula = 0 (vazia)
+                    self.emissor.mov_mem_reg(Reg::Rbp, desloc_slot(slot), Reg::Rax);
+                    self.escopos
+                        .last_mut()
+                        .ok_or_else(|| "escopo local ausente".to_string())?
+                        .insert(
+                            nome.clone(),
+                            VarLocal {
+                                slot,
+                                categoria: cat_pre,
+                                structa: None,
+                                futuro_cat: None,
+                                celula: true,
+                                eh_closure,
+                                closure_ret,
+                                isolate_ret: None,
+                            },
+                        );
+                    let categoria = self.compilar_expressao(valor)?;
+                    if let Some(t) = tipo {
+                        let esperada = self.categoria_de_tipo(t)?;
+                        if esperada.eh_float() != categoria.eh_float() {
+                            return Err(format!(
+                                "declaração local '{}': tipo {:?} incompatível com o valor gerado",
+                                nome, t
+                            ));
+                        }
+                    }
+                    self.armazenar_slot_cel(slot, cat_pre);
+                    self.slot_atual = slot; // libera os slots temporários
+                    return Ok(cat_pre);
+                }
                 let categoria = self.compilar_expressao(valor)?;
                 // Detecta o tipo de struct (da anotação ou da construção).
                 let mut structa: Option<String> = None;
@@ -1495,6 +1587,21 @@ impl NativeCodegen {
                 }
                 _ => None,
             },
+            Expressao::Campo { objeto, campo } => {
+                // Campo de struct com tipo closure (v0.27.0): `let c = p.f` —
+                // resolve o struct do objeto (identificador) e a categoria
+                // de retorno registrada no registro de structs.
+                let n = match objeto.as_ref() {
+                    Expressao::Identificador(n) => n.clone(),
+                    _ => return None,
+                };
+                let var = self.resolver_variavel(&n)?;
+                let tipo = var.structa?;
+                self.structs_closures
+                    .get(&tipo)?
+                    .get(campo)
+                    .map(|c| Some(*c))
+            }
             _ => None,
         }
     }
@@ -1524,11 +1631,39 @@ impl NativeCodegen {
                 }
             }
             Expressao::Chamada { funcao, argumentos } => {
-                let nome = match funcao.as_ref() {
-                    Expressao::Identificador(n) => n.clone(),
-                    _ => return Err("chamada indireta não suportada em código nativo".to_string()),
-                };
-                self.compilar_chamada(&nome, argumentos)
+                match funcao.as_ref() {
+                    Expressao::Identificador(n) => self.compilar_chamada(n, argumentos),
+                    // v0.27.0: chamada via expressão — imediata
+                    // `(fn(){...})()`, por índice `fs[0]()`, etc.: compila o
+                    // callee para um slot temporário (objeto closure) e faz a
+                    // chamada indireta. Tipo de retorno: literal de closure →
+                    // anotação; outras expressões → Inteiro (fallback — a VM
+                    // despacha dinamicamente em runtime).
+                    outra => {
+                        let marca = self.slot_atual;
+                        let slot = self.novo_slot();
+                        let cat_callee = self.compilar_expressao(outra)?;
+                        if !matches!(cat_callee, Categoria::Ponteiro | Categoria::Inteiro) {
+                            return Err(
+                                "chamada via expressão: o callee não é uma closure".to_string(),
+                            );
+                        }
+                        self.armazenar_slot(slot, cat_callee);
+                        let cat_ret = match outra {
+                            Expressao::Fechamento { retorno, .. } => {
+                                let t = retorno.clone().map(|t| *t)
+                                    .unwrap_or(Tipo::Primitivo(TipoPrimitivo::Unidade));
+                                self.categoria_de_tipo(&t).unwrap_or(Categoria::Inteiro)
+                            }
+                            _ => Categoria::Inteiro,
+                        };
+                        let cat = self.emitir_chamada_closure_slot(
+                            "<expressão>", slot, argumentos, cat_ret,
+                        )?;
+                        self.slot_atual = marca;
+                        Ok(cat)
+                    }
+                }
             }
             Expressao::Binario { esquerda, operador, direita } => {
                 self.compilar_binario(esquerda, *operador, direita)
