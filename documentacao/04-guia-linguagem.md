@@ -658,7 +658,7 @@ verificador, mas o valor em runtime é o que foi enviado).
 | `await fora de função async` | Usar `await` em `fn` normal | Declare `async fn` |
 | `canal bloqueado` | `recv` em canal vazio sem remetente | Garanta que alguém faça `send` antes |
 
-### Paralelismo real (isolates — v0.23.0 na VM, v0.24.0 no nativo)
+### Paralelismo real (isolates — v0.23.0 na VM, v0.24.0 no nativo, join tipado na v0.25.0)
 
 Corrotinas são cooperativas (uma roda por vez). Para paralelismo de verdade
 (múltiplos núcleos), a linguagem tem **isolates**: `spawn nome(args)` roda a
@@ -689,9 +689,27 @@ fn main(): Unit {
   capturável com `try/handle`.
 - **Argumentos portáveis**: escalares, texto, array/struct de portáveis e
   canais. Closures/células/futuros pertencem ao isolate de origem (erro
-  claro). Na VM `join` devolve tipo dinâmico (o verificador não conhece o
-  tipo de retorno do isolate); no nativo o join é tipado estaticamente como
-  inteiro.
+  claro).
+- **Join tipado (v0.25.0)**: quando o handle é rastreado — `let h =
+  spawn f(...)` (ou `join(spawn f())` direto) — `join(h)` devolve o
+  resultado com o **tipo de retorno de `f`**: aritmética e impressão com o
+  tipo certo nos dois backends. Handle que passa por variável não
+  rastreada (ex.: parâmetro de função) cai no tipo dinâmico (VM)/inteiro
+  (nativo).
+
+```fibonacci
+fn sauda(): string { return "olá, isolate"; }
+fn meta(): f64 { return 2.5; }
+
+fn main(): Unit {
+    let h1 = spawn sauda();
+    print(join(h1));          // olá, isolate — string
+    print("\n");
+    let h2 = spawn meta();
+    print(join(h2) + 0.5);    // 3 — aritmética com o tipo do retorno
+    print("\n");
+}
+```
 - **Interleaving não é determinístico** — use `join`/rendezvous de canal
   para saída determinística.
 - **Nos dois backends** (v0.24.0): a VM roda o isolate em uma thread com
@@ -701,10 +719,12 @@ fn main(): Unit {
   nativo via buffer sob spinlock). Isolates podem criar isolates (aninhado),
   mas `spawn` referencia função nomeada (não closures).
 - **Limitações do nativo** (erro de compilação claro quando violadas): o
-  retorno do alvo deve ser escalar inteiro ou Unit (`join` é tipado como
-  Inteiro — retorno flutuante/string não é recuperável); no máximo 6
-  argumentos inteiros/ponteiro + 8 flutuantes; alvo não pode ser
+  retorno do alvo pode ser escalar (inteiro/bool/char/f64), string ou Unit
+  (struct/array dão erro claro); no máximo 6 argumentos
+  inteiros/ponteiro + 8 flutuantes; alvo não pode ser
   `async`/externa/variádica; Windows (PE) ainda não suportado. Corrotinas
   dentro de isolate não são suportadas (o escalonador de corrotinas é do
   processo principal). Pilhas de isolate não são devolvidas ao término e
-  `join` com handle inválido é comportamento indefinido.
+  `join` com handle inválido é comportamento indefinido. O join tipado
+  exige handle rastreado (`let h = spawn f(...)` ou `join(spawn f())`);
+  handle não rastreado devolve inteiro.

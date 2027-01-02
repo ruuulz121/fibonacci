@@ -137,6 +137,11 @@ struct VarLocal {
     eh_closure: bool,
     /// Categoria do valor de retorno desta closure (quando `eh_closure`).
     closure_ret: Option<Categoria>,
+    /// Handle de isolate rastreado (v0.25.0 — join tipado): a variável
+    /// guarda o identificador de um `spawn f(...)`; `join(h)` devolve o
+    /// resultado com a categoria de retorno de `f` (None = não rastreado —
+    /// join cai em Inteiro).
+    isolate_ret: Option<Categoria>,
 }
 
 /// Closure com corpo de emissão diferida (v0.22.0 — nativo). O corpo é
@@ -219,12 +224,13 @@ pub struct NativeCodegen {
     /// Contador de rótulos de corpo anônimo (`<fechamento_N>`).
     contador_fechamentos: usize,
     /// Corpos de isolate com emissão diferida (v0.24.0): um por site de
-    /// `spawn` — `(rótulo, argumentos, zerar_resultado)`, onde cada
-    /// argumento é `(offset_no_ctx, eh_float, índice_do_registrador)` e
+    /// `spawn` — `(rótulo, argumentos, zerar_resultado, ret_float)`, onde
+    /// cada argumento é `(offset_no_ctx, eh_float, índice_do_registrador)`,
     /// `zerar_resultado` é verdadeiro quando o alvo retorna Unit (o join
-    /// devolve 0). O corpo carrega os argumentos do contexto do isolate e
-    /// chama a função alvo.
-    spawns_pendentes: Vec<(String, Vec<(i64, bool, usize)>, bool)>,
+    /// devolve 0) e `ret_float` quando o alvo retorna flutuante (o resultado
+    /// é gravado a partir de xmm0 — bits em [ctx+40]). O corpo carrega os
+    /// argumentos do contexto do isolate e chama a função alvo.
+    spawns_pendentes: Vec<(String, Vec<(i64, bool, usize)>, bool, bool)>,
     /// Contador de rótulos de corpo de isolate (`_fib_corpo_iso_N`).
     contador_spawns: usize,
     /// Variáveis locais a promover a células no momento da declaração/entrada
@@ -820,6 +826,7 @@ impl NativeCodegen {
                     celula: celula_param,
                     eh_closure,
                     closure_ret,
+                    isolate_ret: None,
                 },
             );
         }
@@ -1114,6 +1121,7 @@ impl NativeCodegen {
                     celula: celula_param,
                     eh_closure,
                     closure_ret,
+                    isolate_ret: None,
                 },
             );
         }
@@ -1148,6 +1156,7 @@ impl NativeCodegen {
                     celula: true,
                     eh_closure: *eh_closure,
                     closure_ret: *closure_ret,
+                    isolate_ret: None,
                 },
             );
         }
@@ -1249,6 +1258,19 @@ impl NativeCodegen {
                     Some(c) => (true, c),
                     None => (false, None),
                 };
+                // v0.25.0: handle de isolate rastreado (join tipado) —
+                // `let h = spawn f()` registra a categoria de retorno do
+                // alvo; `let h2 = h` propaga o rastreamento.
+                let isolate_ret = match valor {
+                    Expressao::Spawn { nome: alvo_fn, .. } => self
+                        .funcoes
+                        .get(alvo_fn)
+                        .and_then(|a| self.categoria_de_tipo(&a.retorno).ok()),
+                    Expressao::Identificador(v) => {
+                        self.resolver_variavel(v).and_then(|vl| vl.isolate_ret)
+                    }
+                    _ => None,
+                };
                 if self.locais_promover.contains(nome) {
                     // Variável capturada por closure: o slot guarda uma
                     // célula (heap) — leituras/escritas atravessam a célula;
@@ -1282,6 +1304,7 @@ impl NativeCodegen {
                                 celula: true,
                                 eh_closure,
                                 closure_ret,
+                                isolate_ret,
                             },
                         );
                 } else {
@@ -1299,6 +1322,7 @@ impl NativeCodegen {
                                 celula: false,
                                 eh_closure,
                                 closure_ret,
+                                isolate_ret,
                             },
                         );
                 }
@@ -1530,6 +1554,25 @@ impl NativeCodegen {
                         }
                     }
                 }
+                // v0.25.0: propagação de handle de isolate (join tipado):
+                // `h = spawn f()` / `h2 = h` atualizam o rastreamento.
+                let novo_iso = match &**valor {
+                    Expressao::Spawn { nome: alvo_fn, .. } => self
+                        .funcoes
+                        .get(alvo_fn)
+                        .and_then(|a| self.categoria_de_tipo(&a.retorno).ok()),
+                    Expressao::Identificador(v) => {
+                        self.resolver_variavel(v).and_then(|vl| vl.isolate_ret)
+                    }
+                    _ => None,
+                };
+                if let Some(iso) = novo_iso {
+                    if let Some(escopo) = self.escopos.last_mut() {
+                        if let Some(v) = escopo.get_mut(alvo) {
+                            v.isolate_ret = Some(iso);
+                        }
+                    }
+                }
                 Ok(var.categoria)
             }
             Expressao::AtribuicaoComposta { operador, alvo, valor } => {
@@ -1726,7 +1769,10 @@ impl NativeCodegen {
                 self.emissor.call_alvo("_print_int");
             }
             Categoria::Unidade => {
-                return Err("print/println de valor Unit não é suportado no código nativo".to_string());
+                // v0.25.0: paridade com a VM — `print(Unit)` imprime "()"
+                // (necessário p/ join tipado de isolate sem retorno).
+                self.emitir_string_ptr(Reg::Rdi, "()");
+                self.emissor.call_alvo("_print_string");
             }
         }
         Ok(())
@@ -1957,9 +2003,11 @@ impl NativeCodegen {
             }
         }
 
-        // Built-in join(h) (v0.24.0): espera o isolate terminar e devolve o
-        // resultado (tipado estaticamente como Inteiro — ver as limitações de
-        // spawn). Erro dentro do isolate é relançado aqui como erro dinâmico
+        // Built-in join(h) (v0.24.0; join tipado desde a v0.25.0): espera o
+        // isolate terminar e devolve o resultado com o tipo de retorno do
+        // alvo do spawn quando o handle é rastreado (`let h = spawn f(...)`
+        // ou `join(spawn f())` direto); handle não rastreado cai em Inteiro.
+        // Erro dentro do isolate é relançado aqui como erro dinâmico
         // capturável ("isolate: <msg>"), mesma semântica da VM. O handle é o
         // ctx do isolate: status em +32 (polling), resultado em +40.
         if nome == "join" {
@@ -1986,6 +2034,26 @@ impl NativeCodegen {
                 );
             }
             self.armazenar_slot(slot_h, cat);
+            // v0.25.0: join tipado — a categoria do resultado acompanha o
+            // retorno do alvo do spawn (handle rastreado); senão Inteiro.
+            let mut cat_resultado = Categoria::Inteiro;
+            match &args[0] {
+                Expressao::Spawn { nome: alvo_fn, .. } => {
+                    if let Some(a) = self.funcoes.get(alvo_fn) {
+                        if let Ok(c) = self.categoria_de_tipo(&a.retorno) {
+                            cat_resultado = c;
+                        }
+                    }
+                }
+                Expressao::Identificador(v) => {
+                    if let Some(vl) = self.resolver_variavel(v) {
+                        if let Some(c) = vl.isolate_ret {
+                            cat_resultado = c;
+                        }
+                    }
+                }
+                _ => {}
+            }
             let slot_st = self.novo_slot(); // status de saída (wait4)
             let slot_sec = self.novo_slot(); // timespec do polling
             let slot_nsec = self.novo_slot();
@@ -2006,10 +2074,14 @@ impl NativeCodegen {
             self.emissor.jcc_alvo(Cond::E, &rot_j_sono);
             self.emissor.cmp_reg_imm32(Reg::Rcx, 2);
             self.emissor.jcc_alvo(Cond::E, &rot_j_err);
-            // Concluído: limpa e devolve o resultado ([ctx+40]).
+            // Concluído: limpa e devolve o resultado ([ctx+40]) — flutuante
+            // volta em xmm0 (bits gravados pelo corpo do isolate).
             self.emitir_join_limpar(slot_h, slot_st);
             self.emissor.mov_reg_mem(Reg::Rax, Reg::Rbp, desloc_slot(slot_h));
             self.emissor.mov_reg_mem(Reg::Rax, Reg::Rax, 40);
+            if matches!(cat_resultado, Categoria::Flutuante) {
+                self.emissor.movq_xmm_reg(0, Reg::Rax);
+            }
             self.emissor.jmp_alvo(&rot_j_fim);
 
             // Erro: limpa e levanta "isolate: <msg>" aqui (capturável por
@@ -2046,7 +2118,7 @@ impl NativeCodegen {
 
             self.emissor.rotulo(&rot_j_fim);
             self.slot_atual = marca;
-            return Ok(Categoria::Inteiro);
+            return Ok(cat_resultado);
         }
 
         // Built-ins da tabela genérica que este backend ainda não implementa
@@ -2180,11 +2252,15 @@ impl NativeCodegen {
     /// recolhe a thread. Erros dentro do isolate viram erro dinâmico
     /// capturável no join ("isolate: <msg>"), como na VM.
     ///
-    /// Limitações v0.24.0 (erro de compilação claro, nunca divergência
-    /// silenciosa): alvo não pode ser async/externa/variádica; retorno deve
-    /// ser Inteiro/Booleano/Caractere (join é tipado estaticamente como
-    /// Inteiro); parâmetros e argumentos devem ser escalares (máx. 6
-    /// inteiros e 8 flutuantes). PE não suportado.
+    /// Limitações v0.24.0/v0.25.0 (erro de compilação claro, nunca
+    /// divergência silenciosa): alvo não pode ser async/externa/variádica;
+    /// parâmetros e argumentos são escalares, texto ou ponteiros (máx. 6
+    /// inteiros/ponteiro e 8 flutuantes); closures não são portáveis. O
+    /// retorno pode ser escalar (inteiro/bool/char/f64), string ou Unit — o
+    /// join tipado (v0.25.0) devolve o resultado com o tipo de retorno do
+    /// alvo quando o handle é rastreado (`let h = spawn f(...)` ou
+    /// `join(spawn f())`); handle não rastreado cai em Inteiro. Struct/array
+    /// como retorno continuam rejeitados. PE não suportado.
     fn compilar_spawn_nativo(
         &mut self,
         nome: &str,
@@ -2237,10 +2313,13 @@ impl NativeCodegen {
                 args.len()
             ));
         }
-        // Retorno: escalares inteiros ou Unit (join é tipado estaticamente
-        // como Inteiro; Unit devolve 0 — o formato `fn falha()` sem retorno
-        // dos testes de erro da VM depende disso). Retorno flutuante ou de
-        // string/ponteiro não é recuperável com a tipagem estática do join.
+        // Retorno: escalares (inteiros, bool, char, flutuante), string ou
+        // Unit. v0.25.0: o join é tipado — `join(h)` devolve o resultado com
+        // a categoria de retorno do alvo quando o handle é rastreado
+        // (`let h = spawn f(...)` ou `join(spawn f())`); Unit devolve 0 (o
+        // formato `fn falha()` sem retorno dos testes de erro da VM depende
+        // disso). Struct/array como retorno continuam rejeitados (join não
+        // teria como impressões com o tipo concreto).
         let cat_ret = self.categoria_de_tipo(&assinatura.retorno)?;
         if !matches!(
             cat_ret,
@@ -2248,14 +2327,17 @@ impl NativeCodegen {
                 | Categoria::Booleano
                 | Categoria::Caractere
                 | Categoria::Unidade
+                | Categoria::Flutuante
+                | Categoria::Texto
         ) {
             return Err(format!(
                 "spawn '{}': retorno {:?} não é suportado em isolate no backend \
-                 nativo (join é tipado como Inteiro — use i64, bool, char ou Unit)",
+                 nativo (use i64, bool, char, f64, string ou Unit)",
                 nome_limpo, cat_ret
             ));
         }
         let zerar_resultado = matches!(cat_ret, Categoria::Unidade);
+        let ret_float = matches!(cat_ret, Categoria::Flutuante);
         // Parâmetros: escalares + ponteiros (canal/string — qword na lane
         // de inteiros; o espaço de endereçamento é compartilhado, então o
         // dado apontado NÃO é isolado: message passing por canal é o padrão
@@ -2403,7 +2485,7 @@ impl NativeCodegen {
         // Corpo do isolate: emitido após o código de topo (a execução linear
         // nunca cai nele — entrada só via chamada indireta a partir do stub).
         self.spawns_pendentes
-            .push((rot_corpo, plano, zerar_resultado));
+            .push((rot_corpo, plano, zerar_resultado, ret_float));
 
         // Limite suave de isolates vivos (mensagem clara em vez de exaustão).
         self.emitir_heap_global(Reg::R11, Self::HEAP_VIVOS);
@@ -2490,9 +2572,9 @@ impl NativeCodegen {
     /// resultado antes de status — o join lê status e só então resultado).
     fn emitir_corpo_iso(
         &mut self,
-        pend: &(String, Vec<(i64, bool, usize)>, bool),
+        pend: &(String, Vec<(i64, bool, usize)>, bool, bool),
     ) {
-        let (rotulo, plano, zerar) = pend;
+        let (rotulo, plano, zerar, ret_float) = pend;
         self.rotulo_auxiliar(rotulo);
         self.emissor.push(Reg::Rbp);
         self.emissor.mov_reg_reg(Reg::Rbp, Reg::Rsp);
@@ -2511,9 +2593,13 @@ impl NativeCodegen {
         self.emissor.mov_reg_mem(Reg::Rax, Reg::Rbp, -8);
         self.emissor.mov_reg_mem(Reg::Rax, Reg::Rax, 0);
         self.emissor.call_reg(Reg::Rax);
-        // resultado = rax (0 quando o alvo retorna Unit); status = 1
-        // (concluído). Ordens store-store do x86: resultado antes de status
-        // — o join lê status e só então resultado.
+        // resultado = rax (bits de xmm0 quando o alvo retorna flutuante; 0
+        // quando retorna Unit); status = 1 (concluído). Ordens store-store do
+        // x86: resultado antes de status — o join lê status e só então
+        // resultado.
+        if *ret_float {
+            self.emissor.movq_reg_xmm(Reg::Rax, 0);
+        }
         if *zerar {
             self.emissor.xor_reg_reg(Reg::Rax, Reg::Rax);
         }
@@ -2979,7 +3065,7 @@ impl NativeCodegen {
                     self.escopos
                         .last_mut()
                         .ok_or_else(|| "escopo local ausente".to_string())?
-                        .insert(nome.clone(), VarLocal { slot, categoria: cat_sujeito, structa: None, futuro_cat: None, celula: false, eh_closure: false, closure_ret: None });
+                        .insert(nome.clone(), VarLocal { slot, categoria: cat_sujeito, structa: None, futuro_cat: None, celula: false, eh_closure: false, closure_ret: None, isolate_ret: None });
                     // Ramo corresponde se o valor for verdadeiro (não zero).
                     self.emissor.test_reg_reg(Reg::Rax, Reg::Rax);
                     self.emissor.jcc_alvo(Cond::E, &rot_prox);
@@ -3071,7 +3157,7 @@ impl NativeCodegen {
                     .ok_or_else(|| "escopo local ausente".to_string())?
                     .insert(
                         nome.clone(),
-                        VarLocal { slot: msg_slot, categoria: Categoria::Texto, structa: None, futuro_cat: None, celula: false, eh_closure: false, closure_ret: None },
+                        VarLocal { slot: msg_slot, categoria: Categoria::Texto, structa: None, futuro_cat: None, celula: false, eh_closure: false, closure_ret: None, isolate_ret: None },
                     );
                 let cat_h = self.compilar_bloco(handler_bloco)?;
                 self.escopos.pop();

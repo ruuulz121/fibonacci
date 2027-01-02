@@ -1043,7 +1043,8 @@ fn main(): Unit {
 // Os isolates rodam em threads nos dois backends (VM: thread + instância
 // própria de VM; nativo: clone/pthread). O identificador devolvido por
 // `spawn` nunca é impresso (VM: id sequencial; nativo: ponteiro do
-// contexto) — só o resultado de `join(h)` (tipado como inteiro no nativo).
+// contexto) — só o resultado de `join(h)`, que desde a v0.25.0 é tipado
+// (herda o tipo de retorno do alvo quando o handle é rastreado).
 
 teste_conformidade!(
     spawn_join_escalar,
@@ -1146,6 +1147,78 @@ fn main(): Unit {
     print(join(h2));
     print(" ");
     print(join(h3));
+    print("\n");
+}
+"#
+);
+
+// ===== Join tipado (v0.25.0) =====
+//
+// `let h = spawn f(...)` rastreja o handle: `join(h)` devolve o resultado
+// com o tipo de retorno de `f` nos dois backends — aritmética e impressão
+// com o tipo certo (bool/char/float/string inclusive).
+
+teste_conformidade!(
+    join_bool,
+    r#"
+package t;
+fn ok(): bool { return true; }
+fn main(): Unit {
+    let h = spawn ok();
+    print(join(h));
+    print("\n");
+}
+"#
+);
+
+teste_conformidade!(
+    join_char,
+    r#"
+package t;
+fn letra(): char { return 'x'; }
+fn main(): Unit {
+    let h = spawn letra();
+    print(join(h));
+    print("\n");
+}
+"#
+);
+
+teste_conformidade!(
+    join_float,
+    r#"
+package t;
+fn media(): f64 { return 2.5; }
+fn main(): Unit {
+    let h = spawn media();
+    print(join(h));
+    print("\n");
+}
+"#
+);
+
+teste_conformidade!(
+    join_texto,
+    r#"
+package t;
+fn sauda(): string { return "olá"; }
+fn main(): Unit {
+    let h = spawn sauda();
+    print(join(h));
+    print("\n");
+}
+"#
+);
+
+teste_conformidade!(
+    join_aritmetica,
+    r#"
+package t;
+fn base(): i32 { return 20; }
+fn main(): Unit {
+    let h = spawn base();
+    let r = join(h) + 22;
+    print(r);
     print("\n");
 }
 "#

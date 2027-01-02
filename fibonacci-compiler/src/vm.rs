@@ -2039,6 +2039,7 @@ fn valor_da_constante(c: &ValorConstante) -> Valor {
         ValorConstante::Flutuante(f) => Valor::Flutuante(*f),
         ValorConstante::Booleano(b) => Valor::Booleano(*b),
         ValorConstante::Texto(s) => Valor::Texto(Arc::new(s.clone())),
+        ValorConstante::Caractere(c) => Valor::Caractere(*c),
         ValorConstante::Nulo => Valor::Nulo,
         ValorConstante::Unidade => Valor::Unidade,
     }

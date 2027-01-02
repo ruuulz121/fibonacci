@@ -1,6 +1,6 @@
 # fibonacci
 
-Linguagem de programação fibonacci e seu compilador `fib` (versão **0.24.0**), escritos em Rust usando apenas a biblioteca padrão (`std`).
+Linguagem de programação fibonacci e seu compilador `fib` (versão **0.25.0**), escritos em Rust usando apenas a biblioteca padrão (`std`).
 
 ## Recursos
 
@@ -68,6 +68,7 @@ Consulte `documentacao/01-introducao.md` e `fibonacci-compiler/FERRAMENTAS.md` p
 
 ## Changelog resumido
 
+- **v0.25.0** — **Join tipado**: `join(h)` devolve o resultado com o tipo de retorno do alvo do `spawn` quando o handle é rastreado (`let h = spawn f(...)` ou `join(spawn f())`) — aritmética e impressão com o tipo certo (`bool`/`char`/`float`/`string`) nos dois backends; nativo aceita `f64`/`string` como retorno de isolate; **correções**: VM — `print(char)` imprimia o código (agora imprime o caractere); nativo — `print(Unit)` imprime `()` (paridade com a VM); 48 estritos, 157 testes.
 - **v0.24.0** — **Paralelismo real no nativo**: `spawn`/`join` com isolates (threads do SO — `clone` no ELF / `pthread_create` no Mach-O, pilha de 1 MiB); contexto de 256 bytes no heap (status/resultado/erro); `_fib_error` direciona erros de isolate ao contexto (fronteira `MAGIC_ISO` na cadeia de `rbp`) → erro capturável no `join` ("isolate: \<msg\>"); canais entre isolates com spinlock global + heap atômico (`lock cmpxchg`); `join` tipado estaticamente como Inteiro (retorno do alvo escalar/Unit — limitações documentadas). **Correção na VM**: `recv` entre isolates podia descartar mensagem quando o receptor chegava antes do send (contagem de isolates vivos agora é global no registro compartilhado); 43 estritos, 151 testes.
 - **v0.23.0** — **Paralelismo real na VM**: `spawn nome(args)`/`join(h)` com isolates (thread + VM própria, modelo Erlang/Web Workers); registro de canais compartilhado (`Arc<Mutex>` + `Condvar`); `Valor: Send` (`Rc`→`Arc`); erro de isolate capturável no `join`; nativo dá erro claro (fase futura); 143 testes.
 - **v0.22.0** — **Closures no nativo** (paridade estrita: células de captura no heap, env `{n, células}`, chamada indireta com env em r10, corpo diferido) + **correção do bug histórico do `while` nativo** (condição compilada uma vez — laços com condição mutável giravam para sempre; descoberto pelos testes de closure em laço); 38 estritos, 132 testes.
@@ -114,10 +115,10 @@ O projeto segue [Semantic Versioning](https://semver.org/): `MAJOR.MINOR.PATCH`
 | **MINOR** | `0.5.6` → `0.6.0` | Adiciona recurso novo sem quebrar nada (ex: `while`, `ler_linha`) |
 | **PATCH** | `0.5.6` → `0.5.7` | Apenas correção de bugs ou documentação (ex: consertar divisão por zero) |
 
-## Status real dos recursos (v0.24.0)
+## Status real dos recursos (v0.25.0)
 
 Auditoria completa com testes em [`documentacao/13-status-funcionalidades.md`](documentacao/13-status-funcionalidades.md).
-Resumo do que **funciona de verdade** (151 testes automatizados passando):
+Resumo do que **funciona de verdade** (157 testes automatizados passando):
 
 - ✅ Funções, `print`/`println`, `if/else if/else`, `while`, `loop`, **`break`/`continue`**
 - ✅ **`match`** com literais, curinga `_` e identificadores — na VM **e no nativo**
@@ -133,23 +134,23 @@ Resumo do que **funciona de verdade** (151 testes automatizados passando):
 - ✅ **`time::agora(): i64`** (ms desde o epoch) — primeiro built-in com namespace, na VM **e no nativo** (ELF freestanding via syscall 96; Mach-O via libSystem)
 - ✅ **Módulo `fs` na VM**: `fs::ler_arquivo`/`fs::escrever_arquivo`/`fs::existe` (`std::fs`; falha de I/O = erro capturável com `try/handle`) — nativo dá erro de compilação claro apontando para a VM
 - ✅ **Closures/upvalues na VM e no nativo** (v0.21.0/v0.22.0): lambdas `fn(params): tipo { ... }` com captura por referência (células compartilhadas — padrão contador e fábricas), tipos de função `fn(...): ...`, aninhamento com re-exporto; nativo com objeto `{código, env}` no heap e chamada indireta
-- ✅ **Paralelismo real na VM e no nativo** (v0.23.0/v0.24.0): `spawn nome(args)`/`join(h)` com isolates (VM: thread + instância própria de VM; nativo: thread do SO com pilha de 1 MiB — `clone`/`pthread_create`), comunicação por canais compartilhados ou resultado do join; erro de isolate vira erro capturável no `join` nos dois; spawn aninhado funciona. No nativo o retorno do alvo deve ser escalar inteiro ou Unit (join tipado como Inteiro) — limitações em `13-status`
+- ✅ **Paralelismo real na VM e no nativo** (v0.23.0/v0.24.0): `spawn nome(args)`/`join(h)` com isolates (VM: thread + instância própria de VM; nativo: thread do SO com pilha de 1 MiB — `clone`/`pthread_create`), comunicação por canais compartilhados ou resultado do join; erro de isolate vira erro capturável no `join` nos dois; spawn aninhado funciona. **Join tipado** (v0.25.0): handle rastreado (`let h = spawn f(...)`) faz `join(h)` devolver o resultado com o tipo de retorno de `f` — aritmética e impressão com o tipo certo nos dois backends; no nativo o retorno do alvo pode ser escalar (inteiro/bool/char/f64), string ou Unit — limitações em `13-status`
 - ⚠️ `ler_linha()`, `string_para_inteiro`, `inteiro_para_string`: **na VM** — o backend nativo ainda não gera chamadas explícitas a essas três (lacuna pré-existente documentada em `13-status`); a conversão implícita via `+` funciona nos dois
 - ✅ **FFI C real** (`extern "C"`) na VM (dlopen/dlsym) e no compilador nativo
 - ✅ Compilação nativa x86_64: Linux (**ELF64 estático freestanding**), macOS (Mach-O), Windows (PE32+)
-- ✅ **Conformidade VM × nativo verificada por execução real**: TODOS os 43 testes de conformidade executam o binário nativo e comparam stdout **e** código de saída com a VM (funções, controle, aritmética, float, strings, `match`, arrays, structs, concatenação, `try/handle` com captura entre frames, `?`, traits/`impl`, `async/await`, canais, `dormir`, `time::agora`, módulos, `spawn`/`join` com isolates e canal entre isolates)
+- ✅ **Conformidade VM × nativo verificada por execução real**: TODOS os 48 testes de conformidade executam o binário nativo e comparam stdout **e** código de saída com a VM (funções, controle, aritmética, float, strings, `match`, arrays, structs, concatenação, `try/handle` com captura entre frames, `?`, traits/`impl`, `async/await`, canais, `dormir`, `time::agora`, módulos, `spawn`/`join` com isolates, canal entre isolates e join tipado — `bool`/`char`/`float`/`string`/aritmética)
 
 O que ainda é **parcial ou inexistente** (sem anúncio inflado):
 
-- ⚠️ Corrotinas são cooperativas (uma por vez); paralelismo real existe via **isolates** (`spawn`/`join`, v0.23.0 na VM / v0.24.0 no nativo). Na VM `join` devolve tipo dinâmico (aritmética exige valor com tipo concreto); no nativo o join é tipado estaticamente como Inteiro (retorno do alvo deve ser escalar inteiro ou Unit) e corrotinas dentro de isolate não são suportadas
+- ⚠️ Corrotinas são cooperativas (uma por vez); paralelismo real existe via **isolates** (`spawn`/`join`, v0.23.0 na VM / v0.24.0 no nativo). `join` é tipado desde a v0.25.0: handle rastreado (`let h = spawn f(...)` ou `join(spawn f())`) devolve o resultado com o tipo de retorno de `f` — aritmética e impressão com o tipo certo nos dois backends; handle não rastreado (ex.: passado por parâmetro) cai no tipo dinâmico (VM)/Inteiro (nativo). Corrotinas dentro de isolate ainda não são suportadas no nativo (o escalonador de corrotinas é do processo principal)
 - ⚠️ Closures: na VM desde a v0.21.0 e no nativo desde a v0.22.0. Recursão via closure e closures `async` não suportadas; chamadas imediatas (`fn(){}()`) e via campo/expressão só na VM. Closures não atravessam `spawn` (não portáveis — erro claro nos dois backends)
 - ⚠️ GC generacional acoplado aos valores não existe — e não é necessário: posse/`Rc` liberam os valores e os registros canais/futuros têm mark-and-sweep próprio; `gc.rs` é um heap experimental standalone
 - ⚠️ Traits/generics: parser e verificação de `impl Trait for Tipo` existem, mas generics não são verificados. JIT: não existe.
 
-## Limitações conhecidas da v0.24.0
+## Limitações conhecidas da v0.25.0
 
 - Desenvolvido e validado em **macOS x86_64** (o binário nativo macOS executa e passa na conformidade estrita completa). Os binários para Linux (ELF estático) e Windows (PE32+) são gerados no cross-compile; o ELF foi validado estruturalmente (ET_EXEC, sem PT_INTERP/PT_DYNAMIC, desmontagem conferida) mas **não executado aqui** — teste no destino antes de produção. Isso inclui o runtime de isolates no Linux (`clone`/`mmap`/`wait4` validados por desmontagem, não por execução).
-- Isolates no nativo (v0.24.0): o retorno do alvo de `spawn` deve ser escalar inteiro ou Unit (`join` é tipado estaticamente como Inteiro — retorno flutuante/string dá erro de compilação claro); no máximo 6 argumentos inteiros/ponteiro + 8 flutuantes; closures não são portáveis; corrotinas dentro de isolate não são suportadas (o escalonador de corrotinas é do processo principal); pilhas de isolate não são devolvidas ao término; `join` com handle inválido é comportamento indefinido (sem guarda).
+- Isolates no nativo (v0.24.0/v0.25.0): o retorno do alvo de `spawn` pode ser escalar (inteiro/bool/char/f64), string ou Unit (struct/array dão erro de compilação claro); no máximo 6 argumentos inteiros/ponteiro + 8 flutuantes; closures não são portáveis; corrotinas dentro de isolate não são suportadas (o escalonador de corrotinas é do processo principal); pilhas de isolate não são devolvidas ao término; `join` com handle inválido é comportamento indefinido (sem guarda); o join tipado exige handle rastreado (`let h = spawn f(...)` ou `join(spawn f())`) — handle não rastreado devolve Inteiro.
 - Heap nativo (Linux) é **bump allocator sobre `mmap` (64 MiB), sem `free`/GC**: laços que alocam repetidamente (ex: `array_empurrar` em loop longo) podem esgotá-lo — o programa aborta com "fib: heap esgotado" em vez de corromper memória. A VM não tem esse limite (posse/`Rc` liberam valores).
 - Binários nativos gerados em uma plataforma não rodam em outra; execute `fib run` para portabilidade ou compile no alvo desejado.
 - VM: sem mistura de argumentos inteiros/ponteiros e flutuantes na mesma chamada FFI variádica.

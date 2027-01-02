@@ -372,14 +372,32 @@ fn main(): Unit {
 }
 
 #[test]
-fn nativo_spawn_retorno_float_da_erro() {
-    // join é tipado estaticamente como Inteiro: retorno flutuante não é
-    // recuperável — erro de compilação claro (nunca divergência silenciosa).
+fn nativo_spawn_retorno_float_executa() {
+    // v0.25.0: join tipado — retorno flutuante do alvo executa (o join
+    // herda o tipo de retorno do alvo; impressão igual à VM).
     let (ok, stdout, stderr) = executar_nativo(r#"
 package t;
 fn media(): f64 { return 1.5; }
 fn main(): Unit {
     let h = spawn media();
+    print(join(h));
+    print("\n");
+}
+"#);
+    assert!(ok, "stderr: {}", stderr);
+    assert_eq!(stdout.trim(), "1.5", "stdout: {:?}", stdout);
+}
+
+#[test]
+fn nativo_spawn_retorno_struct_da_erro() {
+    // Struct como retorno: o join não teria como imprimir com o tipo
+    // concreto — erro de compilação claro (nunca divergência silenciosa).
+    let (ok, stdout, stderr) = executar_nativo(r#"
+package t;
+struct Ponto { x: i32, y: i32 };
+fn par(): Ponto { return Ponto{x: 1, y: 2}; }
+fn main(): Unit {
+    let h = spawn par();
     print(join(h));
 }
 "#);

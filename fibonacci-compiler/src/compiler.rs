@@ -636,7 +636,10 @@ impl Compilador {
                         self.chunk.adicionar_constante(ValorConstante::Texto(s.clone()))
                     }
                     Literal::Caractere(c) => {
-                        self.chunk.adicionar_constante(ValorConstante::Inteiro(*c as i64))
+                        // v0.25.0: caractere permanece caractere (o print da
+                        // VM imprime 'x', como no nativo — antes virava o
+                        // código inteiro 120).
+                        self.chunk.adicionar_constante(ValorConstante::Caractere(*c))
                     }
                     Literal::Nulo => {
                         self.chunk.adicionar_constante(ValorConstante::Nulo)

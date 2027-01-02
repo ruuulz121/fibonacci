@@ -52,11 +52,39 @@ O projeto segue versionamento semântico simplificado (`MAJOR.MINOR.PATCH`):
 - **MINOR**: novos recursos retrocompatíveis.
 - **PATCH**: correções de bugs retrocompatíveis.
 
-Versão atual: **0.24.0** (pré-lançamento, API instável).
+Versão atual: **0.25.0** (pré-lançamento, API instável).
 
 ## 12.4 Changelog
 
-### v0.24.0 (atual) — paralelismo real no nativo: isolates `spawn`/`join`
+### v0.25.0 (atual) — join tipado + paridade de `print`
+
+- **Join tipado**: `let h = spawn f(...)` rastreia o handle (tabela
+  variável → função alvo, por escopo, no type checker) e `join(h)` devolve
+  o resultado **com o tipo de retorno de `f`** — aritmética
+  (`join(h) + 22`) e impressão com o tipo certo (`bool` → `true`, `char` →
+  `x`, `f64` → `2.5`, `string` → texto) funcionam nos dois backends.
+  `join(spawn f())` (direto) também é tipado; handle não rastreado (ex.:
+  passado por parâmetro de função) cai no tipo dinâmico (VM) / Inteiro
+  (nativo).
+  - **Nativo**: `VarLocal.isolate_ret` (gravado no `spawn`, propagado em
+    `let h2 = h` e `h = spawn f()`); o join carrega o resultado na
+    categoria rastreada — flutuante volta em `xmm0` (o corpo do isolate
+    grava os bits de `xmm0` no contexto). O spawn do nativo passa a
+    aceitar `f64` e `string` como retorno do alvo (struct/array seguem com
+    erro claro).
+- **Correção na VM**: `print(char)` imprimia o código (`120` em vez de
+  `x`) — o literal de caractere virava `Inteiro` no pool de constantes.
+  Agora permanece `Caractere` (paridade com o nativo e com o próprio
+  `print(s[0])`, que já imprimia o caractere).
+- **Correção no nativo**: `print(Unit)` imprime `()` — paridade com a VM
+  (necessário para o join tipado de isolates sem retorno).
+- Testes: conformidade estrita ampliada para **48** (5 novos: `join_bool`,
+  `join_char`, `join_float`, `join_texto`, `join_aritmetica`);
+  `paralelismo_integracao.rs`: retorno flutuante agora executa (substitui o
+  antigo teste de erro) + struct como retorno do alvo dá erro claro.
+  **157 testes** no total.
+
+### v0.24.0 (entregue) — paralelismo real no nativo: isolates `spawn`/`join`
 
 - **Isolates no backend nativo**: `spawn nome(args)` cria uma thread do SO
   com pilha própria (1 MiB) — `clone` (flags VM|FS|FILES|SIGHAND|SYSVSEM,

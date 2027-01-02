@@ -27,6 +27,11 @@ impl std::fmt::Display for ErroTipo {
 #[derive(Debug, Clone)]
 struct ContextoTipos {
     variaveis: Vec<std::collections::HashMap<String, Tipo>>,
+    /// Rastreamento de handles de isolate (v0.25.0 — join tipado): variável
+    /// → função alvo do `spawn` que a produziu. Pilha paralela à de
+    /// `variaveis` (mesmos escopos) — `join(h)` resolve o tipo de retorno do
+    /// alvo quando `h` é um handle rastreado.
+    isolates: Vec<std::collections::HashMap<String, String>>,
     funcoes: std::collections::HashMap<String, (Vec<Tipo>, Tipo)>,
     /// Funções externas cuja assinatura termina em `...`.
     funcoes_variadicas: std::collections::HashSet<String>,
@@ -54,6 +59,7 @@ impl ContextoTipos {
 
         Self {
             variaveis: vec![variaveis],
+            isolates: vec![std::collections::HashMap::new()],
             funcoes,
             funcoes_variadicas: std::collections::HashSet::new(),
             structs: std::collections::HashMap::new(),
@@ -65,11 +71,13 @@ impl ContextoTipos {
 
     fn escopo_novo(&mut self) {
         self.variaveis.push(std::collections::HashMap::new());
+        self.isolates.push(std::collections::HashMap::new());
     }
 
     fn escopo_sair(&mut self) {
         if self.variaveis.len() > 1 {
             self.variaveis.pop();
+            self.isolates.pop();
         }
     }
 
@@ -83,6 +91,25 @@ impl ContextoTipos {
         for escopo in self.variaveis.iter().rev() {
             if let Some(t) = escopo.get(nome) {
                 return Some(t.clone());
+            }
+        }
+        None
+    }
+
+    /// Registra `nome` como handle do isolate criado por `spawn alvo(...)`
+    /// (v0.25.0 — join tipado).
+    fn definir_isolate(&mut self, nome: &str, alvo: &str) {
+        if let Some(escopo) = self.isolates.last_mut() {
+            escopo.insert(nome.to_string(), alvo.to_string());
+        }
+    }
+
+    /// Função alvo de um handle rastreado (varredura dos escopos, como
+    /// `buscar_variavel`).
+    fn buscar_isolate(&self, nome: &str) -> Option<String> {
+        for escopo in self.isolates.iter().rev() {
+            if let Some(alvo) = escopo.get(nome) {
+                return Some(alvo.clone());
             }
         }
         None
@@ -305,6 +332,8 @@ impl TypeChecker {
                     None => tipo_inferido,
                 };
                 self.contexto.definir_variavel(nome, tipo_final);
+                // v0.25.0: rastreamento de handle de isolate (join tipado).
+                self.rastrear_isolate(nome, valor);
                 Ok(())
             }
             Comando::Expressao(expressao) => {
@@ -328,6 +357,38 @@ impl TypeChecker {
             }
             Comando::Quebra | Comando::Continuar => Ok(()),
         }
+    }
+
+    /// Registra o rastreamento de handle de isolate de uma variável
+    /// (v0.25.0 — join tipado): `spawn f(...)` liga a variável ao alvo `f`;
+    /// a atribuição/declaração a partir de outro handle rastreado propaga.
+    /// Outros valores não alteram o rastreamento (caso patológico — handle
+    /// sobrescrito com valor não handle — mantém o último alvo).
+    fn rastrear_isolate(&mut self, nome: &str, valor: &Expressao) {
+        match valor {
+            Expressao::Spawn { nome: alvo, .. } => {
+                self.contexto.definir_isolate(nome, alvo);
+            }
+            Expressao::Identificador(v) => {
+                if let Some(alvo) = self.contexto.buscar_isolate(v) {
+                    self.contexto.definir_isolate(nome, &alvo);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// v0.25.0: tipo de retorno do alvo do spawn para `join(arg)` — o handle
+    /// rastreado (identificador ligado a `spawn f(...)`) ou a própria
+    /// expressão `spawn f(...)` resolvem para o retorno de `f`; qualquer
+    /// outro caso é `None` (o chamador cai no tipo dinâmico do built-in).
+    fn tipo_do_target_join(&self, arg: &Expressao) -> Option<Tipo> {
+        let alvo = match arg {
+            Expressao::Spawn { nome, .. } => Some(nome.clone()),
+            Expressao::Identificador(v) => self.contexto.buscar_isolate(v),
+            _ => None,
+        }?;
+        self.contexto.funcoes.get(&alvo).map(|(_, r)| r.clone())
     }
 
     /// Verifica uma expressão e retorna seu tipo.
@@ -397,6 +458,16 @@ impl TypeChecker {
                             let tipo_array = self.verificar_expressao(&argumentos[0])?;
                             let _tipo_item = self.verificar_expressao(&argumentos[1])?;
                             return Ok(tipo_array);
+                        }
+                        // v0.25.0: join tipado — `join(h)` ganha o tipo de
+                        // retorno do alvo do spawn (handle rastreado: o
+                        // identificador ligado a `spawn f(...)` ou o próprio
+                        // `join(spawn f())`). Não rastreado cai no tipo
+                        // dinâmico da tabela (aritmética exige tipo concreto).
+                        if b.nome == "join" && argumentos.len() == 1 {
+                            let tipo_join = self.tipo_do_target_join(&argumentos[0]);
+                            self.verificar_expressao(&argumentos[0])?;
+                            return Ok(tipo_join.unwrap_or_else(|| b.tipo_referencia()));
                         }
                         for arg in argumentos {
                             self.verificar_expressao(arg)?;
@@ -590,6 +661,8 @@ impl TypeChecker {
                         "Atribuição incompatível: '{}' é {:?}, expressão é {:?}", alvo, tipo_var, tipo_valor
                     )));
                 }
+                // v0.25.0: `h = spawn f()` re-rastreia o handle (join tipado).
+                self.rastrear_isolate(alvo, valor);
                 Ok(tipo_var)
             }
             Expressao::AtribuicaoComposta { alvo, operador, valor } => {
@@ -759,6 +832,8 @@ impl TypeChecker {
                         None => tipo_inferido,
                     };
                     self.contexto.definir_variavel(nome, tipo_final.clone());
+                    // v0.25.0: rastreamento de handle de isolate (join tipado).
+                    self.rastrear_isolate(nome, valor);
                     ultimo_tipo = tipo_final;
                 }
                 Comando::Expressao(e) => {

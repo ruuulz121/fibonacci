@@ -150,6 +150,10 @@ pub enum ValorConstante {
     Flutuante(f64),
     Booleano(bool),
     Texto(String),
+    /// Literal de caractere (v0.25.0): mantido como caractere — o print da
+    /// VM imprime o caractere (antes virava Inteiro e imprimia o código,
+    /// divergindo do nativo e do próprio `print(s[0])`).
+    Caractere(char),
     Nulo,
     Unidade,
 }
