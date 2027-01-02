@@ -311,6 +311,11 @@ impl VM {
 
     /// Loop principal do executor.
     fn loop_principal(&mut self) -> Result<(), ErroExecucao> {
+        // v0.30.1: FIB_DEBUG_VM lido UMA vez antes do laço. Ler a cada
+        // opcode (std::env::var → getenv sob lock global + varredura do
+        // environ) consumia ~65% do tempo da VM em programas de cálculo
+        // (perfilado com `sample`: 10M iterações de laço, 18s → ~1s).
+        let debug_vm = std::env::var("FIB_DEBUG_VM").is_ok();
         loop {
             let mut frame_idx = match self.frame_atual {
                 Some(idx) => idx,
@@ -347,7 +352,7 @@ impl VM {
             // Avança o IP antes de executar
             self.frames[frame_idx].ip += 1;
 
-            if std::env::var("FIB_DEBUG_VM").is_ok() {
+            if debug_vm {
                 eprintln!("[TRACE] ip={} opcode={:?}", self.frames[frame_idx].ip - 1, opcode);
             }
 

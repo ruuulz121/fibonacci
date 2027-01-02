@@ -1,6 +1,6 @@
 # fibonacci
 
-Linguagem de programação fibonacci e seu compilador `fib` (versão **0.30.0**), escritos em Rust usando apenas a biblioteca padrão (`std`).
+Linguagem de programação fibonacci e seu compilador `fib` (versão **0.30.1**), escritos em Rust usando apenas a biblioteca padrão (`std`).
 
 ## Recursos
 
@@ -68,6 +68,7 @@ Consulte `documentacao/01-introducao.md` e `fibonacci-compiler/FERRAMENTAS.md` p
 
 ## Changelog resumido
 
+- **v0.30.1** — **VM 5x mais rápida em cálculo (bug de hot loop)**: a flag de debug `FIB_DEBUG_VM` era lida via `std::env::var` **a cada opcode** do loop de dispatch — cada chamada fazia `getenv` sob lock global + varredura do environ (~60M getenv num laço de 10M iterações; perfilado com `sample`: 65% do tempo da VM). Agora é lida **uma vez** antes do laço (trace continua igual). Laço de 10M iterações: **18,26 s → 3,69 s**; benchmark de corrotinas (4×5M): **96,5 s → 7,34 s**. Mesmos resultados, 181 testes verdes. **Nota honesta de performance**: para cálculo pesado o caminho é o **compilador nativo** — no mesmo laço de 10M, o nativo faz em **0,01 s** (~370x mais rápido que a VM; ~700x no benchmark de corrotinas). A VM é a referência **semântica/portável** (roda em qualquer plataforma com Rust, determinística), não o alvo de performance; otimizações internas da VM continuam bem-vindas, mas nenhuma substituirá o nativo para workload pesado. 181 testes (sem novos — correção de comportamento interno).
 - **v0.30.0** — **Pool de corrotinas paralelas no nativo**: corrotinas de nível main rodam num pool — worker 0 é a própria main thread (wait-loop) + **3 workers** (`clone` com `CLONE_THREAD` no ELF / `pthread_create` no Mach-O) desenfileiram da mesma fila global com spinlock; tabela de futuros do main vira global (spinlock `F_LOCK`); wakes do fluxo principal passam por slot dedicado (`WAKE` — o contexto da main só retoma na thread do main); corrotinas dentro de isolates mantêm o escalonamento local (bloco r15). Quadro da corotina cresce para 224 B (`loop_ctx@216` — o trampolim devolve o controle a quem desenfileirou) e **r12 vira sentinela** de "sou corotina". Correções achadas no caminho: WAKE envenenado (xchg com 1 deixava o slot com 1 → SEGV na próxima iteração), vazamento de `F_LOCK` no caminho "já concluído" do `await` (deadlock com workers — um await de futuro já pronto segurava o lock para sempre), escritas selvagens em `P_TAM`, polaridade invertida no `enfileirar` e vazamento de 8 B por iteração nos laços do escalonador. A VM segue cooperativa (determinística) — paralelismo é propriedade do backend nativo. 4 testes estritos novos (somas determinísticas, await encadeado, canal ordem-FIFO, estresse 16 tarefas): **72 estritos, 181 testes**. Prova de paralelismo: 4 tarefas pesadas (5M iterações cada) — VM 96,5 s vs nativo 0,02 s (user 0,07 s — 4 threads).
 - **v0.29.0** — **Closures async**: `async fn(...)` como expressão nos dois backends — a chamada cria corrotina + futuro (`await` desempacota), fire-and-forget drenado; VM: dispatch em runtime; nativo: rastreamento estático + env no frame da corrotina; corrige `nova_corotina` devolvendo o env no lugar do id do futuro (segundo `await` lia a future errada; capturas causavam segfault); 68 estritos, 177 testes.
 - **v0.28.0** — **Closures: inferência + campo-método + portabilidade**: retorno de closure **sem anotação** inferido nos dois backends (type checker: pontos fixos com rigidez; nativo: espelho sintático — corrige a divergência pré-existente de closures sem anotação); `p.f()` estilo método para campos closure; **closures atravessam `spawn`** nos dois backends (VM: capturas `Arc<Mutex>` no chunk clonado; nativo: heap compartilhado); 62 estritos, 171 testes.
@@ -120,7 +121,7 @@ O projeto segue [Semantic Versioning](https://semver.org/): `MAJOR.MINOR.PATCH`
 | **MINOR** | `0.5.6` → `0.6.0` | Adiciona recurso novo sem quebrar nada (ex: `while`, `ler_linha`) |
 | **PATCH** | `0.5.6` → `0.5.7` | Apenas correção de bugs ou documentação (ex: consertar divisão por zero) |
 
-## Status real dos recursos (v0.30.0)
+## Status real dos recursos (v0.30.1)
 
 Auditoria completa com testes em [`documentacao/13-status-funcionalidades.md`](documentacao/13-status-funcionalidades.md).
 Resumo do que **funciona de verdade** (181 testes automatizados passando):
@@ -152,10 +153,11 @@ O que ainda é **parcial ou inexistente** (sem anúncio inflado):
 - ⚠️ GC generacional acoplado aos valores não existe — e não é necessário: posse/`Rc` liberam os valores e os registros canais/futuros têm mark-and-sweep próprio; `gc.rs` é um heap experimental standalone
 - ⚠️ Traits/generics: parser e verificação de `impl Trait for Tipo` existem, mas generics não são verificados. JIT: não existe.
 
-## Limitações conhecidas da v0.30.0
+## Limitações conhecidas da v0.30.1
 
 - Desenvolvido e validado em **macOS x86_64** (o binário nativo macOS executa e passa na conformidade estrita completa). Os binários para Linux (ELF estático) e Windows (PE32+) são gerados no cross-compile; o ELF foi validado estruturalmente (ET_EXEC, sem PT_INTERP/PT_DYNAMIC, desmontagem conferida) mas **não executado aqui** — teste no destino antes de produção. Isso inclui o runtime de isolates no Linux (`clone`/`mmap`/`wait4` validados por desmontagem, não por execução).
 - Isolates no nativo (v0.24.0–v0.26.0): o retorno do alvo de `spawn` pode ser escalar (inteiro/bool/char/f64), string ou Unit (struct/array dão erro de compilação claro); no máximo 6 argumentos inteiros/ponteiro + 8 flutuantes; closures não são portáveis; pilhas de isolate não são devolvidas ao término; `join` com handle inválido é comportamento indefinido (sem guarda); o join tipado exige handle rastreado (`let h = spawn f(...)` ou `join(spawn f())`) — handle não rastreado devolve Inteiro. Corrotinas rodam dentro de isolates (v0.26.0), mas o rendezvous de canal só existe entre corrotinas do mesmo escalonador — entre isolates as mensagens vão ao buffer (recv em polling/suspensão local).
+- **Performance da VM × nativo (nota honesta, v0.30.1)**: a VM é a referência semântica e portável — para cálculo pesado, o caminho é o **compilador nativo** (~370x mais rápido num laço de 10M iterações: 3,69 s na VM vs 0,01 s no nativo; a v0.30.1 tirou a VM de 18,26 s para 3,69 s nesse laço, mas nenhuma otimização de interpretador alcança a velocidade de código compilado). Programas com processamento intensivo devem usar `fib build-native`.
 - Pool de corrotinas do nativo (v0.30.0): workers extras são **fixos (3)** — não há detecção de núcleos; a fila do pool tem 4096 slots (cheia = produtor pausa girando); pilhas de corotina (256 KiB cada) **não são devolvidas** ao bump heap (stress tests devem ficar modestos — ~100-200 tarefas cabem em 64 MiB); `print` de tarefas paralelas entrelaça na ordem de execução (não determinística — testes estritos usam somas/ordens fixas); corrotinas que compartilham células mutáveis são **responsabilidade do programador** (modelo Go — comunique-se por canais/futuros); o ELF com workers (`CLONE_THREAD`) foi validado por desmontagem, não por execução (sem Linux no ambiente de desenvolvimento).
 - Heap nativo (Linux) é **bump allocator sobre `mmap` (64 MiB), sem `free`/GC**: laços que alocam repetidamente (ex: `array_empurrar` em loop longo) podem esgotá-lo — o programa aborta com "fib: heap esgotado" em vez de corromper memória. A VM não tem esse limite (posse/`Rc` liberam valores).
 - Binários nativos gerados em uma plataforma não rodam em outra; execute `fib run` para portabilidade ou compile no alvo desejado.

@@ -235,9 +235,9 @@ Estado real, sem mito de "precisa de GC" e sem vazamento silencioso:
   atravessam as limpezas sem serem coletados por engano. Programa-peso de
   smoke: 5000 iterações com canal + corrotina em ~1.6 MB de RSS.
 
-## 📊 Resumo de testes (v0.30.0)
+## 📊 Resumo de testes (v0.30.1)
 
-**Total: 181 testes automatizados, todos passando** (`cargo test --release`)
+**Total: 181 testes automatizados, todos passando** (`cargo test --release`). A v0.30.1 corrigiu um bug de hot loop da VM (`FIB_DEBUG_VM` lido a cada opcode via `getenv` — 65% do tempo): laço de 10M iterações foi de 18,26 s para 3,69 s (5x) e o benchmark de corrotinas de 96,5 s para 7,34 s (13x), sem mudança de comportamento. **Nota honesta**: para cálculo pesado o caminho é o compilador nativo (~370x mais rápido que a VM); a VM é a referência semântica/portável, não o alvo de performance.
 
 | Arquivo | Testes | Cobertura |
 |---------|--------|-----------|

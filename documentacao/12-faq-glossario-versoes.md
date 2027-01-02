@@ -52,11 +52,32 @@ O projeto segue versionamento semântico simplificado (`MAJOR.MINOR.PATCH`):
 - **MINOR**: novos recursos retrocompatíveis.
 - **PATCH**: correções de bugs retrocompatíveis.
 
-Versão atual: **0.30.0** (pré-lançamento, API instável).
+Versão atual: **0.30.1** (pré-lançamento, API instável).
 
 ## 12.4 Changelog
 
-### v0.30.0 (atual) — pool de corrotinas paralelas no nativo
+### v0.30.1 (atual) — VM 5x mais rápida em cálculo (bug de hot loop)
+
+- **Bug corrigido**: a flag de debug `FIB_DEBUG_VM` era verificada com
+  `std::env::var` **a cada opcode** do loop de dispatch da VM — cada chamada
+  fazia `getenv` sob lock global + varredura do environ. Num laço de 10M
+  iterações (~60M opcodes), isso consumia **65% do tempo total** (perfilado
+  com `sample`). A leitura agora acontece **uma vez**, antes do laço — o
+  trace (`FIB_DEBUG_VM=1 fib run ...`) continua idêntico.
+- **Números** (mesmos resultados, 181 testes verdes): laço de 10M iterações
+  **18,26 s → 3,69 s** (5x); benchmark de corrotinas (4×5M iterações)
+  **96,5 s → 7,34 s** (13x — o caminho de corrotinas se beneficiou mais, pois o
+  overhead por opcode pesa mais nele).
+- **Nota honesta de performance**: para cálculo pesado o caminho é o
+  **compilador nativo** — no laço de 10M, o nativo executa em **0,01 s**
+  (~370x mais rápido que a VM corrigida; ~700x no benchmark de corrotinas).
+  A VM é a referência **semântica/portável** (determinística, roda em
+  qualquer plataforma com Rust), não o alvo de performance. Otimizações
+  internas da VM (ex.: fast path de aritmética) seguem no horizonte, mas
+  nenhum interpretador alcança código compilado — workload pesado ⇒
+  `fib build-native`.
+
+### v0.30.0 — pool de corrotinas paralelas no nativo
 
 - **Corrotinas de nível main rodam em PARALELO no backend nativo**: um pool
   com fila global (anel de 4096 slots + spinlock) — o **worker 0 é a própria
