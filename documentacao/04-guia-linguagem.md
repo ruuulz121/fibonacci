@@ -283,7 +283,7 @@ fn main(): Unit {
 }
 ```
 
-### Closures (lambdas)
+### Closures (lambdas — v0.21.0; async na v0.29.0)
 
 Função anônima `fn(params): tipo { corpo }` como expressão (v0.21.0).
 Closures capturam variáveis locais da função envolvente **por referência**
@@ -335,12 +335,24 @@ fn main(): Unit {
   (VM: capturas `Arc<Mutex>` + chunk clonado; nativo: heap compartilhado) —
   células compartilhadas entre isolates são seguras (use com critério;
   canais seguem o caminho recomendado).
-- **Limitações**: closures `async` não são suportadas (extensão de
-  linguagem — parser/AST/serialização); no nativo, a chamada imediata/por
-  expressão com callee não-literal devolve o resultado como inteiro (a VM
-  despacha dinamicamente) — use literais de closure (tipo anotado) ou
-  variável; aritmética mista int×float não é suportada no nativo
-  (limitação pré-existente — a VM promove).
+- **Closures async** (v0.29.0): `async fn(params): tipo { corpo }` como
+  expressão — a chamada cria corrotina + futuro e o `await` desempacota o
+  valor, como numa `async fn` nomeada; fire-and-forget é drenado pelo
+  escalonador:
+
+  ```fibonacci
+  let f = async fn(x: i32): i32 { return x * 2; };
+  let r = await f(21);   // 42
+  ```
+
+- **Limitações**: no nativo, closure async **sem rastreamento estático**
+  (fluindo por parâmetro/expressão) cai no caminho síncrono — o corpo roda
+  na hora, sem futuro (a VM despacha em runtime); no `spawn`, o nativo
+  chama a closure async de forma síncrona no isolate. A chamada imediata/por
+  expressão com callee não-literal devolve o resultado como inteiro no
+  nativo (a VM despacha dinamicamente) — use literais de closure (tipo
+  anotado) ou variável; aritmética mista int×float não é suportada no
+  nativo (limitação pré-existente — a VM promove).
 
 ### Arrays
 

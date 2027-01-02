@@ -410,7 +410,7 @@ impl TypeChecker {
         valor: &Expressao,
     ) -> Option<Tipo> {
         let (parametros, corpo) = match valor {
-            Expressao::Fechamento { parametros, retorno: None, corpo } => {
+            Expressao::Fechamento { parametros, retorno: None, corpo, .. } => {
                 (parametros, corpo)
             }
             _ => return None,
@@ -881,8 +881,11 @@ impl TypeChecker {
                 // Retorno não produz um valor; o tipo depende do contexto da função
                 Ok(Tipo::Primitivo(TipoPrimitivo::Unidade))
             }
-            Expressao::Fechamento { parametros, retorno, corpo } => {
-                // Lambda (v0.21.0): tipado como função. O corpo é verificado
+            Expressao::Fechamento { parametros, retorno, corpo, .. } => {
+                // Lambda (v0.21.0): tipado como função. Closure async
+                // (v0.29.0) também: a chamada tipa como o retorno declarado;
+                // o `await` desempacota em runtime (mesma convenção da
+                // `async fn` nomeada). O corpo é verificado
                 // em escopo novo com os parâmetros; o tipo de retorno do
                 // lambda sombreia o da função envolvente para `return`s do
                 // corpo. Capturas são variáveis locais da função envolvente

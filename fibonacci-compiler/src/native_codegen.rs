@@ -142,6 +142,9 @@ struct VarLocal {
     /// resultado com a categoria de retorno de `f` (None = não rastreado —
     /// join cai em Inteiro).
     isolate_ret: Option<Categoria>,
+    /// A variável guarda uma closure ASYNC (v0.29.0): a chamada cria
+    /// corrotina + futuro (o `await` desempacota), como `async fn` nomeada.
+    closure_async: bool,
 }
 
 /// Closure com corpo de emissão diferida (v0.22.0 — nativo). O corpo é
@@ -856,6 +859,7 @@ impl NativeCodegen {
                     celula: celula_param,
                     eh_closure,
                     closure_ret,
+                    closure_async: false,
                     isolate_ret: None,
                 },
             );
@@ -1031,6 +1035,81 @@ impl NativeCodegen {
         Ok(cat_ret)
     }
 
+    /// v0.29.0: chamada de closure ASYNC — cria corrotina + futuro (como a
+    /// `async fn` nomeada): os argumentos passam pelos slots para os
+    /// registradores da ABI; código/env saem do objeto closure
+    /// ({código, env} no heap — env em G_FN_ENV, restaurado em r10 pelo
+    /// trampolim). Devolve o id do futuro (Inteiro) — o `await` desempacota
+    /// o valor. Closure async que flui por parâmetro/expressão (sem
+    /// rastreamento estático) cai no caminho síncrono — o corpo roda na
+    /// hora (documentado).
+    fn compilar_chamada_closure_async(
+        &mut self,
+        nome: &str,
+        var: &VarLocal,
+        args: &[Expressao],
+    ) -> Result<Categoria, String> {
+        self.usou_async = true;
+        self.garantir_globais_async();
+        self.garantir_heap();
+        let marca = self.slot_atual;
+        // Avalia os argumentos em slots temporários.
+        let mut slots: Vec<usize> = Vec::with_capacity(args.len());
+        let mut cats: Vec<Categoria> = Vec::with_capacity(args.len());
+        for arg in args {
+            let slot = self.novo_slot();
+            let categoria = self.compilar_expressao(arg)?;
+            self.armazenar_slot(slot, categoria);
+            slots.push(slot);
+            cats.push(categoria);
+            self.slot_atual = slot + 1;
+        }
+        // Objeto closure → slot_tmp; código → G_FN_PEND; env → G_FN_ENV.
+        let slot_tmp = self.novo_slot();
+        self.emissor.mov_reg_mem(Reg::R11, Reg::Rbp, desloc_slot(var.slot));
+        if var.celula {
+            self.emissor.mov_reg_mem(Reg::R11, Reg::R11, 0);
+        }
+        self.emissor.mov_mem_reg(Reg::Rbp, desloc_slot(slot_tmp), Reg::R11);
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::Rbp, desloc_slot(slot_tmp));
+        self.emissor.mov_reg_mem(Reg::Rdx, Reg::Rax, 0); // código
+        self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rax, 8); // env
+        self.emitir_sched(Reg::Rdi, Self::G_FN_PEND);
+        self.emissor.mov_mem_reg(Reg::Rdi, 0, Reg::Rdx);
+        self.emitir_sched(Reg::Rdi, Self::G_FN_ENV);
+        self.emissor.mov_mem_reg(Reg::Rdi, 0, Reg::Rcx);
+        // Registradores da ABI (nova_corotina salva rdi..r9/xmm0-7 no frame).
+        let mut ig = 0usize;
+        let mut ix = 0usize;
+        for i in 0..slots.len() {
+            if cats[i].eh_float() {
+                if ix >= 8 {
+                    return Err(format!(
+                        "chamada de closure async '{}': mais de 8 argumentos \
+                         flutuantes não são suportados",
+                        nome
+                    ));
+                }
+                self.emissor.movsd_xmm_mem(ix as u8, Reg::Rbp, desloc_slot(slots[i]));
+                ix += 1;
+            } else {
+                if ig >= 6 {
+                    return Err(format!(
+                        "chamada de closure async '{}': mais de 6 argumentos \
+                         inteiros/ponteiro não são suportados",
+                        nome
+                    ));
+                }
+                self.emissor
+                    .mov_reg_mem(REGS_ARG_GPR[ig], Reg::Rbp, desloc_slot(slots[i]));
+                ig += 1;
+            }
+        }
+        self.emissor.call_alvo("_fib_nova_corotina");
+        self.slot_atual = marca;
+        Ok(Categoria::Inteiro)
+    }
+
     /// Chamada indireta de closure cujo objeto {código, env} está em
     /// `slot_closure` (ponteiro cru): avalia os argumentos em slots
     /// temporários (classificação por valor — o type checker já garantiu os
@@ -1179,6 +1258,7 @@ impl NativeCodegen {
                     celula: celula_param,
                     eh_closure,
                     closure_ret,
+                    closure_async: false,
                     isolate_ret: None,
                 },
             );
@@ -1214,6 +1294,7 @@ impl NativeCodegen {
                     celula: true,
                     eh_closure: *eh_closure,
                     closure_ret: *closure_ret,
+                    closure_async: false,
                     isolate_ret: None,
                 },
             );
@@ -1284,6 +1365,9 @@ impl NativeCodegen {
                             Some(c) => (true, c),
                             None => (false, None),
                         };
+                    // v0.29.0: closure async (recursão/promoção).
+                    let closure_async =
+                        matches!(valor, Expressao::Fechamento { assincrono: true, .. });
                     let cat_pre = match tipo {
                         Some(t) => self.categoria_de_tipo(t)?,
                         None => Categoria::Ponteiro, // objeto closure
@@ -1305,6 +1389,7 @@ impl NativeCodegen {
                                 celula: true,
                                 eh_closure,
                                 closure_ret,
+                                closure_async,
                                 isolate_ret: None,
                             },
                         );
@@ -1338,12 +1423,21 @@ impl NativeCodegen {
                     }
                 }
                 // Se o valor é uma chamada `async`, a variável guarda um futuro:
-                // registra a categoria do valor final para o `await`.
+                // registra a categoria do valor final para o `await`
+                // (v0.29.0: inclusive closure async — closure_ret do alvo).
                 let futuro_cat = match valor {
                     Expressao::Chamada { funcao, .. } => match funcao.as_ref() {
                         Expressao::Identificador(n) => {
                             self.funcoes.get(n).filter(|a| a.assincrona).and_then(|a| {
                                 self.categoria_de_tipo(&a.retorno).ok()
+                            }).or_else(|| {
+                                self.resolver_variavel(n).and_then(|v| {
+                                    if v.eh_closure && v.closure_async {
+                                        v.closure_ret
+                                    } else {
+                                        None
+                                    }
+                                })
                             })
                         }
                         _ => None,
@@ -1368,6 +1462,18 @@ impl NativeCodegen {
                 let (eh_closure, closure_ret) = match self.info_closure_de_valor(valor) {
                     Some(c) => (true, c),
                     None => (false, None),
+                }
+;
+                // v0.29.0: closure async — a chamada cria corrotina + futuro
+                // (o `await` desempacota o valor); literal ou propagação de
+                // outra variável já rastreada.
+                let closure_async = match valor {
+                    Expressao::Fechamento { assincrono, .. } => *assincrono,
+                    Expressao::Identificador(v) => self
+                        .resolver_variavel(v)
+                        .map(|vl| vl.closure_async)
+                        .unwrap_or(false),
+                    _ => false,
                 };
                 // v0.25.0: handle de isolate rastreado (join tipado) —
                 // `let h = spawn f()` registra a categoria de retorno do
@@ -1415,6 +1521,7 @@ impl NativeCodegen {
                                 celula: true,
                                 eh_closure,
                                 closure_ret,
+                                closure_async,
                                 isolate_ret,
                             },
                         );
@@ -1433,6 +1540,7 @@ impl NativeCodegen {
                                 celula: false,
                                 eh_closure,
                                 closure_ret,
+                                closure_async,
                                 isolate_ret,
                             },
                         );
@@ -1846,6 +1954,22 @@ impl NativeCodegen {
                         }
                     }
                 }
+                // v0.29.0: propagação de closure async.
+                let novo_async = match &**valor {
+                    Expressao::Fechamento { assincrono, .. } => *assincrono,
+                    Expressao::Identificador(v) => self
+                        .resolver_variavel(v)
+                        .map(|vl| vl.closure_async)
+                        .unwrap_or(false),
+                    _ => false,
+                };
+                if novo_async {
+                    if let Some(escopo) = self.escopos.last_mut() {
+                        if let Some(v) = escopo.get_mut(alvo) {
+                            v.closure_async = true;
+                        }
+                    }
+                }
                 Ok(var.categoria)
             }
             Expressao::AtribuicaoComposta { operador, alvo, valor } => {
@@ -1982,7 +2106,7 @@ impl NativeCodegen {
                 self.emissor.jmp_alvo(&self.rotulo_retorno.clone());
                 Ok(Categoria::Unidade)
             }
-            Expressao::Fechamento { parametros, retorno, corpo } => {
+            Expressao::Fechamento { parametros, retorno, corpo, .. } => {
                 self.compilar_fechamento_nativo(parametros, retorno.as_deref(), corpo)
             }
             Expressao::Spawn { nome, argumentos } => {
@@ -2298,6 +2422,10 @@ impl NativeCodegen {
         if !self.funcoes.contains_key(nome) {
             if let Some(var) = self.resolver_variavel(nome) {
                 if var.eh_closure {
+                    // v0.29.0: closure async → corrotina + futuro.
+                    if var.closure_async {
+                        return self.compilar_chamada_closure_async(nome, &var, args);
+                    }
                     return self.compilar_chamada_closure(nome, &var, args);
                 }
             }
@@ -2527,6 +2655,9 @@ impl NativeCodegen {
             self.emitir_endereco_rotulo(Reg::Rax, nome);
             self.emitir_sched(Reg::Rcx, Self::G_FN_PEND);
             self.emissor.mov_mem_reg(Reg::Rcx, 0, Reg::Rax);
+            // v0.29.0: env só para closures async — funções nomeadas têm 0.
+            self.emitir_sched(Reg::Rcx, Self::G_FN_ENV);
+            self.emissor.mov_mem_imm32(Reg::Rcx, 0, 0);
             self.emissor.call_alvo("_fib_nova_corotina");
             self.slot_atual = marca;
             return Ok(Categoria::Inteiro);
@@ -3383,7 +3514,7 @@ impl NativeCodegen {
                     self.escopos
                         .last_mut()
                         .ok_or_else(|| "escopo local ausente".to_string())?
-                        .insert(nome.clone(), VarLocal { slot, categoria: cat_sujeito, structa: None, futuro_cat: None, celula: false, eh_closure: false, closure_ret: None, isolate_ret: None });
+                        .insert(nome.clone(), VarLocal { slot, categoria: cat_sujeito, structa: None, futuro_cat: None, celula: false, eh_closure: false, closure_ret: None, closure_async: false, isolate_ret: None });
                     // Ramo corresponde se o valor for verdadeiro (não zero).
                     self.emissor.test_reg_reg(Reg::Rax, Reg::Rax);
                     self.emissor.jcc_alvo(Cond::E, &rot_prox);
@@ -3475,7 +3606,7 @@ impl NativeCodegen {
                     .ok_or_else(|| "escopo local ausente".to_string())?
                     .insert(
                         nome.clone(),
-                        VarLocal { slot: msg_slot, categoria: Categoria::Texto, structa: None, futuro_cat: None, celula: false, eh_closure: false, closure_ret: None, isolate_ret: None },
+                        VarLocal { slot: msg_slot, categoria: Categoria::Texto, structa: None, futuro_cat: None, celula: false, eh_closure: false, closure_ret: None, closure_async: false, isolate_ret: None },
                     );
                 let cat_h = self.compilar_bloco(handler_bloco)?;
                 self.escopos.pop();
@@ -3722,7 +3853,11 @@ impl NativeCodegen {
     const G_CORO_PRINC: usize = Self::G_VIVAS + 8;
     const G_FN_PEND: usize = Self::G_CORO_PRINC + 8;
     const G_INICIALIZADO: usize = Self::G_FN_PEND + 8;
-    const BSS_ASYNC_TAM: usize = Self::G_INICIALIZADO + 8;
+    /// Env da corrotina async (v0.29.0): ponteiro do env `{n, células}` da
+    /// closure async (0 nas funções nomeadas) — o trampolim restaura r10
+    /// antes da chamada (o corpo da closure lê o env de r10).
+    const G_FN_ENV: usize = Self::G_INICIALIZADO + 8;
+    const BSS_ASYNC_TAM: usize = Self::G_FN_ENV + 8;
 
     /// Tamanho do contexto salvo (8 registradores callee-saved + rsp + rip).
     const CTX_TAM: usize = 64;
@@ -3854,7 +3989,18 @@ impl NativeCodegen {
                     .funcoes
                     .get(n)
                     .filter(|a| a.assincrona)
-                    .and_then(|a| self.categoria_de_tipo(&a.retorno).ok()),
+                    .and_then(|a| self.categoria_de_tipo(&a.retorno).ok())
+                    .or_else(|| {
+                        // v0.29.0: closure async — a categoria de retorno do
+                        // alvo (VarLocal.closure_ret).
+                        self.resolver_variavel(n).and_then(|v| {
+                            if v.eh_closure && v.closure_async {
+                                v.closure_ret
+                            } else {
+                                None
+                            }
+                        })
+                    }),
                 _ => None,
             },
             _ => None,
@@ -4946,9 +5092,9 @@ impl NativeCodegen {
         self.emissor.and_reg_imm32(Reg::Rsp, -16i32);
         self.emissor.call_alvo("_fib_alloc");
         self.emissor.mov_mem_reg(Reg::Rbp, -8, Reg::Rax);
-        // coro da main: calloc(1, 208).
+        // coro da main: calloc(1, 216) (v0.29.0: env@208).
         self.emissor.mov_reg_imm32(Reg::Rdi, 1);
-        self.emissor.mov_reg_imm32(Reg::Rsi, 208);
+        self.emissor.mov_reg_imm32(Reg::Rsi, 216);
         self.emissor.and_reg_imm32(Reg::Rsp, -16i32);
         self.emissor.call_alvo("_fib_calloc");
         self.emissor.mov_mem_reg(Reg::Rbp, -16, Reg::Rax);
@@ -5098,9 +5244,9 @@ impl NativeCodegen {
         self.emissor.and_reg_imm32(Reg::Rsp, -16i32);
         self.emissor.call_alvo("_fib_alloc");
         self.emissor.mov_mem_reg(Reg::Rbp, -72, Reg::Rax);
-        // coro = calloc(1, 208)
+        // coro = calloc(1, 216) (v0.29.0: env@208)
         self.emissor.mov_reg_imm32(Reg::Rdi, 1);
-        self.emissor.mov_reg_imm32(Reg::Rsi, 208);
+        self.emissor.mov_reg_imm32(Reg::Rsi, 216);
         self.emissor.and_reg_imm32(Reg::Rsp, -16i32);
         self.emissor.call_alvo("_fib_calloc");
         self.emissor.mov_mem_reg(Reg::Rbp, -64, Reg::Rax); // coro
@@ -5145,6 +5291,12 @@ impl NativeCodegen {
         self.emissor.inc_reg(Reg::Rcx);
         self.emitir_sched(Reg::R8, Self::G_FUTUROS_TAM);
         self.emissor.mov_mem_reg(Reg::R8, 0, Reg::Rcx);
+        // v0.29.0: env da closure async (0 nas funções nomeadas) — o
+        // trampolim restaura r10 antes da chamada. DEPOIS do id/tam
+        // (rcx é reusado — antes, o env sobrescrevia o id de retorno).
+        self.emitir_sched(Reg::Rcx, Self::G_FN_ENV);
+        self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rcx, 0);
+        self.emissor.mov_mem_reg(Reg::Rax, 208, Reg::Rcx);
         // enfileira a corotina; vivas++ (rdx guarda o id — preservar!)
         self.emissor.push(Reg::Rdx);
         self.emissor.mov_reg_reg(Reg::Rdi, Reg::Rax);
@@ -5179,6 +5331,9 @@ impl NativeCodegen {
             self.emissor.movsd_xmm_mem(i as u8, Reg::R12, (120 + i * 8) as i32);
         }
         self.emissor.mov_reg_mem(Reg::Rax, Reg::R12, 64);
+        // v0.29.0: env da closure async (funções nomeadas têm 0 — o corpo
+        // não lê r10).
+        self.emissor.mov_reg_mem(Reg::R10, Reg::R12, 208);
         self.emissor.call_reg(Reg::Rax);
         // rax = valor int, xmm0 = valor float → grava no futuro.
         self.emissor.mov_reg_reg(Reg::Rdx, Reg::Rax);

@@ -204,14 +204,17 @@ pub enum Expressao {
     /// Lambda (fechamento): `fn(params): tipo { corpo }` como expressão
     /// (v0.21.0). Captura as variáveis locais da função envolvente por
     /// referência (células compartilhadas — dois closures sobre a mesma
-    /// variável compartilham o estado). O backend nativo ainda não gera
-    /// closures (erro de compilação claro — disponível na VM).
+    /// variável compartilham o estado). Suportado nos dois backends desde a
+    /// v0.22.0 (nativo) — chamadas completas na v0.27.0.
+    /// `assincrono` (v0.29.0): `async fn(...)` — a chamada cria corrotina +
+    /// futuro (o `await` desempacota o valor), como numa `async fn` nomeada.
     Fechamento {
         parametros: Vec<(String, Tipo)>,
         // Boxado: `Tipo::Array` carrega `Expressao` inline — um `Option<Tipo>`
         // direto aqui fecharia um ciclo infinito de tamanhos.
         retorno: Option<Box<Tipo>>,
         corpo: Bloco,
+        assincrono: bool,
     },
     /// `spawn nome(args)` — paralelismo real (v0.23.0): roda a função
     /// nomeada em um ISOLATE (thread + instância própria de VM) e devolve o

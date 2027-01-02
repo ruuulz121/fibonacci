@@ -72,7 +72,7 @@ pub enum Instrucao {
     AtribuirCampo,          // objeto.campo = valor
 
     // Funções e closures (v0.21.0)
-    CriarFechamento,        // cria closure: func_idx(u8), n(u8), n×(dest_slot u8, src_slot u8)
+    CriarFechamento,        // cria closure: func_idx(u8), n(u8), assincrono(u8), n×(dest_slot u8, src_slot u8)
     ChamarFechamento,       // chama closure no topo da pilha: n_args(u8)
     Celular,                // promove local a célula compartilhada: slot(u8) (pop do valor)
     Spawn,                  // paralelismo real (v0.23.0): func_idx(u8), n_args(u8) — cria isolate

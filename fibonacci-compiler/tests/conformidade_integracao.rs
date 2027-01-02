@@ -1447,3 +1447,90 @@ fn main(): Unit {
 }
 "#
 );
+
+// ===== Closures async (v0.29.0) =====
+//
+// `async fn(...)` como expressão: a chamada cria corrotina + futuro (o
+// `await` desempacota), como numa `async fn` nomeada. VM: dispatch em
+// runtime no ChamarFechamento; nativo: rastreamento estático (VarLocal).
+
+teste_conformidade!(
+    closure_async_await,
+    r#"
+package t;
+fn main(): Unit {
+    let f = async fn(x: i32): i32 { return x * 2; };
+    let r = await f(21);
+    print(r);
+    print("\n");
+}
+"#
+);
+
+teste_conformidade!(
+    closure_async_fire_and_forget,
+    r#"
+package t;
+fn main(): Unit {
+    let f = async fn() { print("aviso\n"); };
+    f();
+    print("fim\n");
+}
+"#
+);
+
+teste_conformidade!(
+    closure_async_captura,
+    r#"
+package t;
+fn main(): Unit {
+    let mult = 3;
+    let f = async fn(x: i32): i32 { return x * mult; };
+    print(await f(4));
+    print("\n");
+}
+"#
+);
+
+teste_conformidade!(
+    closure_async_inferida,
+    r#"
+package t;
+fn main(): Unit {
+    let f = async fn(x: i32) { return x > 0; };
+    print(await f(1));
+    print("\n");
+    print(await f(-1));
+    print("\n");
+}
+"#
+);
+
+teste_conformidade!(
+    closure_async_corrotina,
+    r#"
+package t;
+async fn externa(q: i32): i32 {
+    let f = async fn(x: i32): i32 { return x * 3; };
+    return await f(q);
+}
+fn main(): Unit {
+    print(await externa(5));
+    print("\n");
+}
+"#
+);
+
+teste_conformidade!(
+    closure_async_multipla,
+    r#"
+package t;
+fn main(): Unit {
+    let f = async fn(x: i32): i32 { return x + 1; };
+    print(await f(1));
+    print("\n");
+    print(await f(2));
+    print("\n");
+}
+"#
+);

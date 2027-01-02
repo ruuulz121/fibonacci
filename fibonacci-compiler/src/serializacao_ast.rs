@@ -464,13 +464,15 @@ fn escrever_expressao(e: &mut Escritor, expr: &Expressao) {
         Expressao::Retorno { valor } => {
             e.u8(23); e.opcao(valor, |e, v| escrever_expressao(e, v));
         }
-        Expressao::Fechamento { parametros, retorno, corpo } => {
+        Expressao::Fechamento { parametros, retorno, corpo, assincrono } => {
             e.u8(24);
             escrever_parametros(e, parametros);
             match retorno {
                 Some(t) => { e.u8(1); escrever_tipo(e, t); }
                 None => { e.u8(0); }
             }
+            // v0.29.0: flag async (após o retorno, antes do corpo).
+            e.u8(if *assincrono { 1 } else { 0 });
             escrever_bloco(e, corpo);
         }
         Expressao::Spawn { nome, argumentos } => {
@@ -557,6 +559,8 @@ fn ler_expressao(l: &mut Leitor) -> Result<Expressao, String> {
         24 => Expressao::Fechamento {
             parametros: ler_parametros(l)?,
             retorno: ler_opcao_tipo(l)?.map(Box::new),
+            // v0.29.0: flag async (gravada após o retorno, antes do corpo).
+            assincrono: l.u8()? == 1,
             corpo: ler_bloco(l)?,
         },
         25 => Expressao::Spawn {

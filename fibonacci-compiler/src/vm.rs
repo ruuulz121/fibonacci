@@ -28,7 +28,9 @@ pub enum Valor {
     /// Closure (v0.21.0): índice da função + células capturadas
     /// `(slot_destino, célula)` — as células são compartilhadas com o frame
     /// definidor e com outras closures criadas sobre as mesmas variáveis.
-    Fechamento(usize, Vec<(usize, Arc<Mutex<Valor>>)>),
+    // (func_idx, capturas, assincrono — v0.29.0: closure async despacha em
+    // runtime no ChamarFechamento: corrotina + futuro, como a `async fn` nomeada.)
+    Fechamento(usize, Vec<(usize, Arc<Mutex<Valor>>)>, bool),
     /// Interna: célula de heap de variável local capturada por closure —
     /// `Arc<Mutex<…>>` (não `Arc<RefCell>`: `Send` exige `Sync`, e o Mutex
     /// aqui marca a fronteira de thread — células nunca são compartilhadas
@@ -90,7 +92,7 @@ impl PartialEq for Valor {
             (Valor::Array(a), Valor::Array(b)) => a == b,
             (Valor::Estrutura(t1, m1), Valor::Estrutura(t2, m2)) => t1 == t2 && m1 == m2,
             (Valor::Celula(a), Valor::Celula(b)) => celulas_iguais(a, b),
-            (Valor::Fechamento(i1, c1), Valor::Fechamento(i2, c2)) => {
+            (Valor::Fechamento(i1, c1, a1), Valor::Fechamento(i2, c2, a2)) => {
                 i1 == i2
                     && c1.len() == c2.len()
                     && c1
@@ -730,7 +732,7 @@ impl VM {
                         _ => None,
                     };
                     match fechamento {
-                        Some(Valor::Fechamento(func_idx_c, captures)) => {
+                        Some(Valor::Fechamento(func_idx_c, captures, _assincrono)) => {
                             let endereco_funcao =
                                 self.chunk.enderecos_funcoes.get(func_idx_c).copied()
                                     .ok_or_else(|| ErroExecucao::novo(
@@ -1555,6 +1557,7 @@ impl VM {
                     // a leitura é BRUTA (obter_local desembrulharia a célula).
                     let func_idx = self.ler_byte(frame_idx)? as usize;
                     let n = self.ler_byte(frame_idx)? as usize;
+                    let assincrono = self.ler_byte(frame_idx)? != 0; // v0.29.0
                     let mut captures = Vec::with_capacity(n);
                     for _ in 0..n {
                         let dest = self.ler_byte(frame_idx)? as usize;
@@ -1569,7 +1572,7 @@ impl VM {
                         };
                         captures.push((dest, celula));
                     }
-                    self.pilha.push(Valor::Fechamento(func_idx, captures));
+                    self.pilha.push(Valor::Fechamento(func_idx, captures, assincrono));
                 }
                 Opcode::ChamarFechamento => {
                     // ChamarFechamento <n_args>: desempilha a closure e os
@@ -1582,8 +1585,8 @@ impl VM {
                     }
                     args.reverse();
                     let fechamento = self.pilha.pop().ok_or_else(|| ErroExecucao::novo("Pilha vazia"))?;
-                    let (func_idx, captures) = match fechamento {
-                        Valor::Fechamento(f, c) => (f, c),
+                    let (func_idx, captures, assincrono) = match fechamento {
+                        Valor::Fechamento(f, c, a) => (f, c, a),
                         _ => {
                             return Err(ErroExecucao::novo(
                                 "ChamarFechamento sobre valor que não é closure",
@@ -1606,14 +1609,39 @@ impl VM {
                         }
                         locais[slot] = Valor::Celula(celula);
                     }
-                    self.frames.push(Frame {
-                        ip: endereco_funcao,
-                        locais,
-                        handlers_profundidade: prof,
-                        chamador,
-                        futuro_associado: None,
-                    });
-                    self.frame_atual = Some(self.frames.len() - 1);
+                    if assincrono {
+                        // v0.29.0: closure async — cria futuro + corrotina
+                        // (ENFILEIRADA, não executada agora) e empilha o
+                        // Futuro; o `await` (Suspender) desempacota o valor
+                        // ao retomar. Mesma convenção da `async fn` nomeada.
+                        let id_futuro = self.proximo_id_futuro;
+                        self.proximo_id_futuro += 1;
+                        self.futuros.insert(id_futuro, Futuro {
+                            valor: None,
+                            concluido: false,
+                            corrotina_bloqueada: None,
+                            endereco_corrotina: endereco_funcao,
+                        });
+                        let idx_corrotina = self.frames.len();
+                        self.frames.push(Frame {
+                            ip: endereco_funcao,
+                            locais,
+                            handlers_profundidade: prof,
+                            chamador,
+                            futuro_associado: Some(id_futuro),
+                        });
+                        self.fila_corrotinas.push(idx_corrotina);
+                        self.pilha.push(Valor::Futuro(id_futuro));
+                    } else {
+                        self.frames.push(Frame {
+                            ip: endereco_funcao,
+                            locais,
+                            handlers_profundidade: prof,
+                            chamador,
+                            futuro_associado: None,
+                        });
+                        self.frame_atual = Some(self.frames.len() - 1);
+                    }
                 }
                 Opcode::Celular => {
                     // Celular <slot>: desempilha o valor e guarda uma célula
@@ -2019,7 +2047,7 @@ fn tamanho_aproximado_valor(v: &Valor) -> usize {
         Valor::Texto(s) => 16 + s.len(),
         Valor::Nulo | Valor::Unidade => 4,
         Valor::Funcao(_) => 8,
-        Valor::Fechamento(_, caps) => 8 + caps.len() * 16,
+        Valor::Fechamento(_, caps, _) => 8 + caps.len() * 16,
         Valor::Celula(_) => 8,
         Valor::Array(e) => 16 + e.iter().map(tamanho_aproximado_valor).sum::<usize>(),
         Valor::Estrutura(t, c) => {

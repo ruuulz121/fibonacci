@@ -385,6 +385,7 @@ impl Compilador {
         &mut self,
         parametros: &[(String, Tipo)],
         corpo: &Bloco,
+        assincrono: bool,
     ) -> Result<(), ErroCompilacao> {
         // 1. Escaneamento: nomes declarados dentro do lambda e nomes livres.
         let mut declared: HashSet<String> =
@@ -431,6 +432,8 @@ impl Compilador {
         self.emitir_instrucao(Instrucao::CriarFechamento, 0);
         self.emitir_byte(idx_simbolo as u8, 0);
         self.emitir_byte(captures.len() as u8, 0);
+        // v0.29.0: flag async (o ChamarFechamento despacha em runtime).
+        self.emitir_byte(assincrono as u8, 0);
         for (_, dest, src) in &captures {
             self.emitir_byte(*dest as u8, 0);
             self.emitir_byte(*src as u8, 0);
@@ -1178,10 +1181,12 @@ impl Compilador {
                 self.emitir_instrucao(Instrucao::CanalReceber, 0);
                 Ok(())
             }
-            Expressao::Fechamento { parametros, corpo, .. } => {
+            Expressao::Fechamento { parametros, corpo, assincrono, .. } => {
                 // Lambda (v0.21.0): `CriarFechamento` deixa a closure na
-                // pilha; o corpo é emitido de forma diferida.
-                self.compilar_fechamento(parametros, corpo)?;
+                // pilha; o corpo é emitido de forma diferida. v0.29.0: a
+                // flag async viaja no valor (dispatch em runtime no
+                // ChamarFechamento).
+                self.compilar_fechamento(parametros, corpo, *assincrono)?;
                 Ok(())
             }
             Expressao::Spawn { nome, argumentos } => {

@@ -52,11 +52,46 @@ O projeto segue versionamento semântico simplificado (`MAJOR.MINOR.PATCH`):
 - **MINOR**: novos recursos retrocompatíveis.
 - **PATCH**: correções de bugs retrocompatíveis.
 
-Versão atual: **0.28.0** (pré-lançamento, API instável).
+Versão atual: **0.29.0** (pré-lançamento, API instável).
 
 ## 12.4 Changelog
 
-### v0.28.0 (atual) — inferência de retorno, campo-método e closures portáveis
+### v0.29.0 (atual) — closures async
+
+- **`async fn(...)` como expressão** (nos dois backends): a chamada cria
+  corrotina + futuro (o `await` desempacota o valor), como numa `async fn`
+  nomeada; fire-and-forget é drenado pelo escalonador. Sintaxe:
+  `let f = async fn(x: i32): i32 { return x * 2; }; let r = await f(21);`
+  - **VM**: `CriarFechamento` carrega a flag async; `ChamarFechamento`
+    despacha em runtime (async → futuro + corrotina enfileirada +
+    `Valor::Futuro` na pilha — funciona também para closures que fluem por
+    variáveis/parâmetros).
+  - **Nativo**: rastreamento estático (`VarLocal.closure_async` — literal,
+    propagação em `let h2 = h` e `h = async fn`); a chamada passa por
+    `_fib_nova_corotina` com código/env do objeto closure (`G_FN_PEND`/
+    `G_FN_ENV` — novos globais); o frame da corrotina ganha env@208 (216
+    bytes) e o trampolim restaura r10 (o corpo da closure lê o env de lá);
+    `emitir_await` e o `futuro_cat` da declaração conhecem a categoria de
+    retorno da closure (bool/char/float/string imprimem com o tipo certo).
+  - **Parser/AST**: `async fn(params): tipo { corpo }` em posição de
+    expressão; `Fechamento.assincrono` + serialização (tag 24 + flag).
+- **Correções no nativo** (descobertas pelos testes da fase):
+  `nova_corotina` devolvia o ENV no lugar do id do futuro (a inserção do
+  env sobrescrevia rcx antes da preservação do id — o segundo `await` lia a
+  future 0; com capturas, `await(ponteiro_env)` causava segfault);
+  closures async sem anotação com retorno float/bool (inferência de
+  categoria + `cat_retorno` do corpo).
+- **Limitações** (documentadas): closure async que flui por
+  parâmetro/expressão (sem rastreamento estático) cai no caminho síncrono
+  no nativo (o corpo roda na hora); no `spawn`, o nativo chama a closure
+  async de forma síncrona no isolate (a VM despacha em runtime — funciona).
+- Testes: conformidade estrita ampliada para **68** (6 novos:
+  `closure_async_await`, `closure_async_fire_and_forget`,
+  `closure_async_captura`, `closure_async_inferida`,
+  `closure_async_corrotina`, `closure_async_multipla`). **177 testes** no
+  total.
+
+### v0.28.0 (entregue) — inferência de retorno, campo-método e closures portáveis
 
 - **Inferência de retorno em closures sem anotação** (nos dois backends):
   `let f = fn(n) { ... return f(n-1) + 1; }` funciona SEM anotação — o type

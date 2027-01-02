@@ -902,12 +902,13 @@ fn resolver_expressao(expr: &Expressao, ctx: &mut ContextoResolucao) -> Result<E
         }
         Expressao::CaminhoModulo { modulo, simbolo } =>
             resolver_caminho_modulo(modulo, simbolo, ctx)?,
-        Expressao::Fechamento { parametros, retorno, corpo } => Expressao::Fechamento {
+        Expressao::Fechamento { parametros, retorno, corpo, assincrono } => Expressao::Fechamento {
             // Lambda (v0.21.0): resolve o corpo (capturas são variáveis
             // locais — o carregador de módulos não as altera).
             parametros: parametros.clone(),
             retorno: retorno.clone(),
             corpo: resolver_bloco(corpo, ctx)?,
+            assincrono: *assincrono,
         },
         Expressao::Spawn { nome, argumentos } => Expressao::Spawn {
             // spawn nome(args): o nome passa pela resolução de símbolos —

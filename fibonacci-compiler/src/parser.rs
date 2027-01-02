@@ -526,6 +526,31 @@ impl Parser {
         Ok(DeclFuncao { assincrono, nome, parametros, retorno, corpo })
     }
 
+    /// Corpo de um lambda após o `fn` já consumido (v0.21.0; `assincrono`
+    /// marca a closure async — v0.29.0).
+    fn parse_lambda_corpo(&mut self, assincrono: bool) -> Result<Expressao, String> {
+        self.espera(Token::AbreParentes)?;
+        let mut parametros = Vec::new();
+        if !self.eh(Token::FechaParentes) {
+            loop {
+                let nome_param = self.espera_identificador()?;
+                self.espera(Token::DoisPontos)?;
+                let tipo_param = self.parse_tipo()?;
+                parametros.push((nome_param, tipo_param));
+                if self.eh(Token::Virgula) { self.avancar(); } else { break; }
+            }
+        }
+        self.espera(Token::FechaParentes)?;
+        let retorno = if self.eh(Token::DoisPontos) {
+            self.avancar();
+            Some(Box::new(self.parse_tipo()?))
+        } else {
+            None
+        };
+        let corpo = self.parse_bloco()?;
+        Ok(Expressao::Fechamento { parametros, retorno, corpo, assincrono })
+    }
+
     // --------- Expressões ---------
 
     fn parse_expressao(&mut self) -> Result<Expressao, String> {
@@ -768,26 +793,15 @@ impl Parser {
                 // Em nível de declaração, `fn` continua sendo função
                 // nomeada (dispatch anterior ao parse de expressões).
                 self.avancar(); // 'fn'
-                self.espera(Token::AbreParentes)?;
-                let mut parametros = Vec::new();
-                if !self.eh(Token::FechaParentes) {
-                    loop {
-                        let nome_param = self.espera_identificador()?;
-                        self.espera(Token::DoisPontos)?;
-                        let tipo_param = self.parse_tipo()?;
-                        parametros.push((nome_param, tipo_param));
-                        if self.eh(Token::Virgula) { self.avancar(); } else { break; }
-                    }
-                }
-                self.espera(Token::FechaParentes)?;
-                let retorno = if self.eh(Token::DoisPontos) {
-                    self.avancar();
-                    Some(Box::new(self.parse_tipo()?))
-                } else {
-                    None
-                };
-                let corpo = self.parse_bloco()?;
-                Ok(Expressao::Fechamento { parametros, retorno, corpo })
+                self.parse_lambda_corpo(false)
+            }
+            // v0.29.0: closure async — `async fn(params): tipo { corpo }`
+            // como expressão: a chamada cria corrotina + futuro (o `await`
+            // desempacota o valor), como numa `async fn` nomeada.
+            Token::Async => {
+                self.avancar(); // 'async'
+                self.espera(Token::Fn)?;
+                self.parse_lambda_corpo(true)
             }
             Token::Identificador(_) => {
                 let nome = self.espera_identificador()?;
