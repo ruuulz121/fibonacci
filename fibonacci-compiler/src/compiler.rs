@@ -292,6 +292,11 @@ impl Compilador {
                 // Se o corpo não terminar com Retornar, adiciona RetornarFuncao
                 let ultimo = self.chunk.codigo.last();
                 if ultimo != Some(&(Opcode::RetornarFuncao as u8)) {
+                    // v0.26.0: Unidade antes do RetornarFuncao (disciplina
+                    // de pilha — ver Expressao::Retorno).
+                    let idx = self.chunk.adicionar_constante(ValorConstante::Unidade);
+                    self.emitir_instrucao(Instrucao::CarregarConstante, 0);
+                    self.emitir_byte(idx as u8, 0);
                     self.emitir_instrucao(Instrucao::RetornarFuncao, 0);
                 }
 
@@ -337,6 +342,11 @@ impl Compilador {
                     // Se o corpo não terminar com Retornar, adiciona RetornarFuncao
                     let ultimo = self.chunk.codigo.last();
                     if ultimo != Some(&(Opcode::RetornarFuncao as u8)) {
+                        // v0.26.0: Unidade antes do RetornarFuncao (disciplina
+                        // de pilha — ver Expressao::Retorno).
+                        let idx = self.chunk.adicionar_constante(ValorConstante::Unidade);
+                        self.emitir_instrucao(Instrucao::CarregarConstante, 0);
+                        self.emitir_byte(idx as u8, 0);
                         self.emitir_instrucao(Instrucao::RetornarFuncao, 0);
                     }
 
@@ -482,6 +492,11 @@ impl Compilador {
         // Retorno padrão se o corpo não terminar em RetornarFuncao.
         let ultimo = self.chunk.codigo.last();
         if ultimo != Some(&(Opcode::RetornarFuncao as u8)) {
+            // v0.26.0: Unidade antes do RetornarFuncao (disciplina
+            // de pilha — ver Expressao::Retorno).
+            let idx = self.chunk.adicionar_constante(ValorConstante::Unidade);
+            self.emitir_instrucao(Instrucao::CarregarConstante, 0);
+            self.emitir_byte(idx as u8, 0);
             self.emitir_instrucao(Instrucao::RetornarFuncao, 0);
         }
 
@@ -1110,6 +1125,14 @@ impl Compilador {
                     self.compilar_expressao(v)?;
                     self.emitir_instrucao(Instrucao::RetornarFuncao, 0);
                 } else {
+                    // v0.26.0: retorno sem valor empilha Unidade —
+                    // RetornarFuncao sempre desempilha o PRÓPRIO valor da
+                    // função (antes, funções Unit desempilhavam dado do
+                    // chamador: corrotinas gravavam valor estranho no
+                    // futuro e o join pegava o retorno errado).
+                    let idx = self.chunk.adicionar_constante(ValorConstante::Unidade);
+                    self.emitir_instrucao(Instrucao::CarregarConstante, 0);
+                    self.emitir_byte(idx as u8, 0);
                     self.emitir_instrucao(Instrucao::RetornarFuncao, 0);
                 }
                 Ok(())

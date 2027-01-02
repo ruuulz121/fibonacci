@@ -171,7 +171,7 @@ fn main(): Unit {
 | Concatenação de float no nativo | **Gerada desde a v0.14.0** (`_float_para_string`: arredonda 10 casas + trim, como `formatar_float` da VM) |
 | `time::agora(): i64` | **Implementado desde a v0.18.0** — primeiro built-in com namespace (`time::agora` na tabela genérica; `modulos.rs` resolve `time::agora` → built-in, sem alterar imports de usuário). VM: `SystemTime`; nativo: `gettimeofday` (syscall 96 no Linux/ELF freestanding; libSystem via PLT no macOS). Conformidade via invariantes (valor absoluto difere entre execuções) |
 | `fs::ler_arquivo`/`fs::escrever_arquivo`/`fs::existe` | **Implementados na VM desde a v0.19.0** (Fase 2, `std::fs`): falha de I/O = erro de execução capturável com `try/handle`; `fs::existe` nunca falha. **Nativo**: erro de compilação claro apontando para a VM (`fib run`) — sem conformidade estrita para estes built-ins |
-| Paralelismo real (`spawn`/`join`) | **Implementado na VM desde a v0.23.0** e **no nativo desde a v0.24.0**: isolates = threads do SO (VM: thread + instância própria de VM; nativo: `clone` no ELF / `pthread_create` no Mach-O, pilha de 1 MiB) — modelo Erlang/Web Workers. Canais atravessam isolates nos dois (VM: `Arc<Mutex>` + `Condvar`; nativo: buffer compartilhado sob spinlock, `recv` em polling com `nanosleep`); erro dentro do isolate vira erro capturável no `join` ("isolate: \<msg\>"); spawn aninhado funciona; conformidade estrita: 5 testes (escalar, canal entre isolates, erro capturado, aninhado, múltiplos). **Join tipado (v0.25.0)**: handle rastreado (`let h = spawn f(...)` ou `join(spawn f())`) faz `join(h)` devolver o resultado com o tipo de retorno de `f` nos dois backends (aritmética e impressão com o tipo certo — bool/char/float/string; +5 testes estritos); handle não rastreado cai no dinâmico (VM)/Inteiro (nativo); retorno do alvo: escalar (inteiro/bool/char/f64), string ou Unit (struct/array dão erro claro no nativo); argumentos: escalares/texto/ponteiros (canais) — máx. 6 inteiros/ponteiro + 8 flutuantes; closures não portáveis (erro claro); corrotinas dentro de isolate não suportadas (escalonador BSS é do main) |
+| Paralelismo real (`spawn`/`join`) | **Implementado na VM desde a v0.23.0** e **no nativo desde a v0.24.0**: isolates = threads do SO (VM: thread + instância própria de VM; nativo: `clone` no ELF / `pthread_create` no Mach-O, pilha de 1 MiB) — modelo Erlang/Web Workers. Canais atravessam isolates nos dois (VM: `Arc<Mutex>` + `Condvar`; nativo: buffer compartilhado sob spinlock, `recv` em polling com `nanosleep`); erro dentro do isolate vira erro capturável no `join` ("isolate: \<msg\>"); spawn aninhado funciona; conformidade estrita: 5 testes (escalar, canal entre isolates, erro capturado, aninhado, múltiplos). **Join tipado (v0.25.0)**: handle rastreado (`let h = spawn f(...)` ou `join(spawn f())`) faz `join(h)` devolver o resultado com o tipo de retorno de `f` nos dois backends (aritmética e impressão com o tipo certo — bool/char/float/string; +5 testes estritos); handle não rastreado cai no dinâmico (VM)/Inteiro (nativo); retorno do alvo: escalar (inteiro/bool/char/f64), string ou Unit (struct/array dão erro claro no nativo); argumentos: escalares/texto/ponteiros (canais) — máx. 6 inteiros/ponteiro + 8 flutuantes; closures não portáveis (erro claro). **Corrotinas dentro de isolate (v0.26.0)**: cada isolate tem o PRÓPRIO escalonador (nativo: estado por bloco em r15 — filas/futuros/contextos; VM: instância própria já desde a v0.23.0); fire-and-forget é drenado antes do isolate concluir; rendezvous de canal só entre corrotinas do MESMO escalonador (`esperando_sched`), entre escalonadores só bufferiza (+3 testes estritos) |
 | `time::dormir(ms)` (coroutine-aware) | **Aguardando definição de semântica** — dormir dentro de `async` deve suspender a corrotina (não bloquear a thread); requer deadlines no escalonador. A decidir antes de implementar |
 | `dormir(ms)`/sleep | **Implementado desde a v0.16.0** (VM: `thread::sleep`; nativo: `nanosleep` com `timespec` em slots do frame; pausa o programa inteiro — modelo cooperativo) |
 | Heap nativo sem libc | **Desde a v0.17.0**: Linux usa bump allocator sobre `mmap` (64 MiB, sem `free`/GC — laços que alocam muito podem esgotá-lo, abortando com "fib: heap esgotado"); macOS delega para `malloc`/`calloc` do libSystem |
@@ -235,14 +235,14 @@ Estado real, sem mito de "precisa de GC" e sem vazamento silencioso:
   atravessam as limpezas sem serem coletados por engano. Programa-peso de
   smoke: 5000 iterações com canal + corrotina em ~1.6 MB de RSS.
 
-## 📊 Resumo de testes (v0.25.0)
+## 📊 Resumo de testes (v0.26.0)
 
-**Total: 157 testes automatizados, todos passando** (`cargo test --release`)
+**Total: 160 testes automatizados, todos passando** (`cargo test --release`)
 
 | Arquivo | Testes | Cobertura |
 |---------|--------|-----------|
 | unitários (`src/*.rs`) | 21 | gc (3), formatter (2), package_manager (1), memória da VM (8), paralelismo da VM (1 — `Valor: Send`), tabela de built-ins (6, v0.17.1: unicidade de nomes/ids, aridade, ids estáveis) |
-| `conformidade_integracao.rs` | 48 | 48 conformidade estrita VM/nativo — TODOS executam o binário e comparam stdout + código de saída (spawn/join e canal entre isolates desde a v0.24.0; join tipado — bool/char/float/string/aritmética — desde a v0.25.0) |
+| `conformidade_integracao.rs` | 51 | 51 conformidade estrita VM/nativo — TODOS executam o binário e comparam stdout + código de saída (spawn/join e canal entre isolates desde a v0.24.0; join tipado — bool/char/float/string/aritmética — desde a v0.25.0; corrotinas dentro de isolate desde a v0.26.0) |
 | `ffi_integracao.rs` | 3 | dlopen/dlsym, rand() |
 | `floats_integracao.rs` | 6 | aritmética, promoção, formatação limpa |
 | `arrays_structs_integracao.rs` | 7 | arrays, structs, acesso a campos |
@@ -298,16 +298,31 @@ Estado real, sem mito de "precisa de GC" e sem vazamento silencioso:
   `rbp`) e relançado no join como erro capturável ("isolate: \<msg\>").
   Canais entre isolates: buffer compartilhado sob **spinlock global**
   (`lock xchg`), heap com bump **atômico** (`lock cmpxchg` — isolates
-  alocam sem lock), `recv` em polling quando há isolates vivos. Detecção de
-  "estou num isolate" pela cadeia de `rbp` (valor mágico no quadro de
-  entrada). Limitações: retorno do alvo deve ser escalar inteiro ou Unit
-  (join tipado estaticamente como Inteiro; flutuante/string dão erro
-  claro); args máx. 6 inteiros/ponteiro + 8 flutuantes; closures não
-  portáveis; corrotinas dentro de isolate não suportadas (o escalonador BSS
-  é do main — limitação documentada); pilhas de isolate não são devolvidas
+  alocam sem lock). Limitações: args máx. 6 inteiros/ponteiro + 8
+  flutuantes; closures não portáveis; pilhas de isolate não são devolvidas
   ao término (leak documentado); join com handle inválido é UB (sem guarda);
   runtime Linux não verificado em sandbox (clone/mmap validados por
   desmontagem)
+- **Desde a v0.25.0** o join é **tipado** no nativo: handle rastreado
+  (`let h = spawn f(...)` ou `join(spawn f())`) faz `join(h)` devolver o
+  resultado com a categoria de retorno do alvo (flutuante volta em `xmm0`);
+  retorno do alvo pode ser escalar (inteiro/bool/char/f64), string ou Unit
+  (struct/array dão erro claro). Detecção de "estou num isolate" migrada
+  para **r15** (base do estado de escalonamento) — v0.26.0
+- **Desde a v0.26.0** **corrotinas dentro de isolates**: cada isolate tem o
+  PRÓPRIO escalonador — r15 guarda a base do estado (BSS do main; bloco
+  calloc de ~34 KiB por isolate em `ctx+192`, carregado pelo stub de
+  entrada); as rotinas do escalonador acessam estado por `[r15 + offset]`;
+  r15 é semeado nos contextos do agendador/das corrotinas (ctx[40], já
+  salvo/restaurado na troca de contexto); a main inicializa r15 na entrada
+  (LC_MAIN do Mach-O salta direto para `main`). O corpo do isolate drena as
+  corrotinas fire-and-forget antes de concluir. Canais: `esperando_sched`
+  no canal — rendezvous só com receptor do MESMO escalonador (mesma
+  thread); entre escalonadores só bufferiza; `recv` com corrotina local na
+  fila suspende (CSP), também dentro de isolates. Correções na VM:
+  disciplina de pilha do `RetornarFuncao` (Unidade empilhada em retornos
+  Unit — fn/método/closure, explícito e implícito) e corrotina sem
+  aguardador não deixa valor na pilha (join devolve o retorno do alvo)
 - **Desde a v0.22.0** closures também no **nativo**: objeto `{código, env}`
   no heap, células de captura compartilhadas, chamada indireta (`call *rax`
   com env em r10), corpo diferido (rótulo `<fechamento_N>`), promoção de

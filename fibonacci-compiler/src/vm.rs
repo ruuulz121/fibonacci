@@ -194,6 +194,11 @@ pub struct VM {
     // canal -> frames esperando para receber
     fila_bloqueados_recebimento: HashMap<usize, Vec<usize>>,
     frame_atual: Option<usize>,
+    /// Retorno do frame terminal guardado enquanto corrotinas
+    /// fire-and-forget pendentes são executadas (v0.26.0): o valor da
+    /// última corrotina não substitui o retorno do alvo (isolate), nem o da
+    /// main — senão o `join`/código de saída pegava o valor da corrotina.
+    retorno_pendente: Option<Valor>,
     // Resolvedor de símbolos C (dlopen/dlsym) para chamadas extern "C".
     ffi: Ffi,
     // Pilha de handlers de erro (try/handle):
@@ -227,6 +232,7 @@ impl VM {
             futuros: HashMap::new(),
             proximo_id_canal: 0,
             proximo_id_futuro: 0,
+            retorno_pendente: None,
             fila_corrotinas: Vec::new(),
             fila_bloqueados_envio: HashMap::new(),
             fila_bloqueados_recebimento: HashMap::new(),
@@ -745,6 +751,7 @@ impl VM {
 
                     // Se o frame era uma corrotina, conclui o futuro associado
                     // e desbloqueia quem estava esperando (await).
+                    let mut desbloqueou_agera = false;
                     if let Some(futuro_id) = frame_encerrado.futuro_associado {
                         let mut desbloquear_idx: Option<usize> = None;
                         if let Some(futuro) = self.futuros.get_mut(&futuro_id) {
@@ -764,20 +771,37 @@ impl VM {
                                 // retorno vai para a pilha (logo abaixo) e a
                                 // execução continua após o Suspender.
                                 self.frame_atual = Some(idx);
+                                desbloqueou_agera = true;
                             }
                         }
                     }
+                    // v0.26.0: corrotina fire-and-forget SEM awaiter não
+                    // deixa seu valor na pilha — pertence ao futuro. Antes,
+                    // o valor da última corrotina substituía o retorno do
+                    // alvo (isolate) / da main no resultado final (o join
+                    // pegava Unit em vez do i32 devolvido).
+                    let corotina_sem_agera =
+                        frame_encerrado.futuro_associado.is_some() && !desbloqueou_agera;
 
                     if self.frames.is_empty() {
                         // Programa principal terminou: se houver corrotinas
-                        // pendentes na fila (fire-and-forget), executa-as.
+                        // pendentes na fila (fire-and-forget), executa-as —
+                        // preservando o retorno do frame terminal.
                         if let Some(proximo) = self.fila_corrotinas.first() {
+                            if self.retorno_pendente.is_none() && !corotina_sem_agera {
+                                self.retorno_pendente = Some(valor_retorno);
+                            }
                             let idx = *proximo;
                             self.fila_corrotinas.remove(0);
                             self.frame_atual = Some(idx);
                             return Ok(SaidaOpcode::Continuar);
                         }
-                        self.pilha.push(valor_retorno);
+                        if corotina_sem_agera {
+                            return Ok(SaidaOpcode::Terminar);
+                        }
+                        let valor_final =
+                            self.retorno_pendente.take().unwrap_or(valor_retorno);
+                        self.pilha.push(valor_final);
                         return Ok(SaidaOpcode::Terminar);
                     }
 
@@ -788,8 +812,12 @@ impl VM {
                         }
                     }
 
-                    // Coloca o resultado na pilha do frame chamador
-                    self.pilha.push(valor_retorno);
+                    // Coloca o resultado na pilha do frame chamador (a
+                    // exceção é a corrotina fire-and-forget sem awaiter —
+                    // v0.26.0: o valor pertence ao futuro, não à pilha).
+                    if !corotina_sem_agera {
+                        self.pilha.push(valor_retorno);
+                    }
                 }
                 // ===== CANAIS CSP (v0.2) =====
                 Opcode::CanalNovo => {

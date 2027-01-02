@@ -658,7 +658,7 @@ verificador, mas o valor em runtime é o que foi enviado).
 | `await fora de função async` | Usar `await` em `fn` normal | Declare `async fn` |
 | `canal bloqueado` | `recv` em canal vazio sem remetente | Garanta que alguém faça `send` antes |
 
-### Paralelismo real (isolates — v0.23.0 na VM, v0.24.0 no nativo, join tipado na v0.25.0)
+### Paralelismo real (isolates — v0.23.0 na VM, v0.24.0 no nativo, join tipado na v0.25.0, corrotinas no isolate na v0.26.0)
 
 Corrotinas são cooperativas (uma roda por vez). Para paralelismo de verdade
 (múltiplos núcleos), a linguagem tem **isolates**: `spawn nome(args)` roda a
@@ -718,13 +718,18 @@ fn main(): Unit {
   compartilhados nos dois (na VM via registro `Arc<Mutex>` + Condvar; no
   nativo via buffer sob spinlock). Isolates podem criar isolates (aninhado),
   mas `spawn` referencia função nomeada (não closures).
+- **Corrotinas dentro de isolate (v0.26.0)**: cada isolate tem o
+  PRÓPRIO escalonador — `async/await` funciona dentro do alvo de `spawn`, e
+  corrotinas fire-and-forget são drenadas antes de o isolate concluir. O
+  rendezvous de canal (`send`→receptor suspenso) só existe entre corrotinas
+  do MESMO escalonador: entre isolates, mensagens vão ao buffer (o receptor
+  encontra em polling/suspensão local).
 - **Limitações do nativo** (erro de compilação claro quando violadas): o
   retorno do alvo pode ser escalar (inteiro/bool/char/f64), string ou Unit
   (struct/array dão erro claro); no máximo 6 argumentos
   inteiros/ponteiro + 8 flutuantes; alvo não pode ser
-  `async`/externa/variádica; Windows (PE) ainda não suportado. Corrotinas
-  dentro de isolate não são suportadas (o escalonador de corrotinas é do
-  processo principal). Pilhas de isolate não são devolvidas ao término e
-  `join` com handle inválido é comportamento indefinido. O join tipado
-  exige handle rastreado (`let h = spawn f(...)` ou `join(spawn f())`);
-  handle não rastreado devolve inteiro.
+  `async`/externa/variádica; Windows (PE) ainda não suportado. Pilhas de
+  isolate não são devolvidas ao término e `join` com handle inválido é
+  comportamento indefinido. O join tipado exige handle rastreado
+  (`let h = spawn f(...)` ou `join(spawn f())`); handle não rastreado
+  devolve inteiro.

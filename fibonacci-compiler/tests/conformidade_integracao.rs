@@ -1044,7 +1044,9 @@ fn main(): Unit {
 // própria de VM; nativo: clone/pthread). O identificador devolvido por
 // `spawn` nunca é impresso (VM: id sequencial; nativo: ponteiro do
 // contexto) — só o resultado de `join(h)`, que desde a v0.25.0 é tipado
-// (herda o tipo de retorno do alvo quando o handle é rastreado).
+// (herda o tipo de retorno do alvo quando o handle é rastreado). Desde a
+// v0.26.0 corrotinas rodam DENTRO de isolates (escalonador próprio por
+// isolate — no nativo, estado por bloco em r15).
 
 teste_conformidade!(
     spawn_join_escalar,
@@ -1219,6 +1221,69 @@ fn main(): Unit {
     let h = spawn base();
     let r = join(h) + 22;
     print(r);
+    print("\n");
+}
+"#
+);
+
+// ===== Corrotinas dentro de isolates (v0.26.0) =====
+//
+// Cada isolate tem o PRÓPRIO escalonador (no nativo, estado por bloco
+// apontado por r15 — filas/futuros/contextos não são compartilhados com o
+// main). Corrotinas fire-and-forget são drenadas antes do isolate concluir.
+
+teste_conformidade!(
+    corrotina_dentro_de_isolate,
+    r#"
+package t;
+async fn tarefa(x: i32): i32 { return x * 2; }
+fn worker(n: i32): i32 {
+    let f = tarefa(n);
+    return await f;
+}
+fn main(): Unit {
+    let h = spawn worker(21);
+    print(join(h));
+    print("\n");
+}
+"#
+);
+
+teste_conformidade!(
+    corrotina_fire_and_forget_isolate,
+    r#"
+package t;
+async fn avisa() {
+    print("aviso do isolate\n");
+}
+fn worker(): i32 {
+    let f = avisa();
+    return 7;
+}
+fn main(): Unit {
+    let h = spawn worker();
+    print(join(h));
+    print("\n");
+}
+"#
+);
+
+teste_conformidade!(
+    corrotina_isolate_multipla,
+    r#"
+package t;
+async fn um(): i32 { return 1; }
+async fn dois(x: i32): i32 { return x + 1; }
+fn worker(): i32 {
+    let a = um();
+    let b = dois(41);
+    let r1 = await a;
+    let r2 = await b;
+    return r1 + r2;
+}
+fn main(): Unit {
+    let h = spawn worker();
+    print(join(h));
     print("\n");
 }
 "#

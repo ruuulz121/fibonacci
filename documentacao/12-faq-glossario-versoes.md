@@ -52,11 +52,47 @@ O projeto segue versionamento semântico simplificado (`MAJOR.MINOR.PATCH`):
 - **MINOR**: novos recursos retrocompatíveis.
 - **PATCH**: correções de bugs retrocompatíveis.
 
-Versão atual: **0.25.0** (pré-lançamento, API instável).
+Versão atual: **0.26.0** (pré-lançamento, API instável).
 
 ## 12.4 Changelog
 
-### v0.25.0 (atual) — join tipado + paridade de `print`
+### v0.26.0 (atual) — corrotinas dentro de isolates
+
+- **Escalonador por isolate (nativo)**: corrotinas (`async/await`) agora
+  rodam DENTRO de isolates. **r15** guarda a base do estado de
+  escalonamento corrente — o BSS do main ou o bloco do isolate (calloc de
+  ~34 KiB zerado no spawn, em `ctx+192`; o stub de entrada carrega em r15).
+  As rotinas do escalonador acessam estado por `[r15 + offset]` (filas,
+  futuros, contexto do agendador, coroa atual); r15 já era salvo/restaurado
+  na troca de contexto (ctx[40]) e agora é SEMEADO nos contextos do
+  agendador e das corrotinas (antes: zeros — o laço do agendador
+  referenciaria a base 0). A main inicializa r15 na entrada (o LC_MAIN do
+  Mach-O salta direto para `main` — não há wrapper `_start`).
+- **Drenagem fire-and-forget**: o corpo do isolate drena as corrotinas
+  pendentes antes de concluir (`_fib_aguardar_todas` do bloco do isolate) —
+  espelha o loop da VM, que roda as corrotinas até terminarem.
+- **Rendezvous de canal por escalonador (paridade VM)**: o canal ganha
+  `esperando_sched` (48 bytes) — o `send` só faz rendezvous com receptor do
+  MESMO escalonador (mesma thread — enfileirar na fila alheia seria
+  corrida); entre escalonadores (main ↔ isolate) só bufferiza. O `recv`
+  com corrotina local na fila suspende (rendezvous CSP) — também dentro de
+  isolates; isolate sem corrotina local segue em polling (equivalente ao
+  bloqueio no Condvar da VM).
+- **Correção na VM (disciplina de pilha)**: `RetornarFuncao` de função
+  Unit desempilhava dado do chamador (o retorno implícito/explicit sem
+  valor não empilhava Unidade) — corrotinas Unit gravavam valor estranho
+  no futuro e o resultado final saía trocado. O compilador agora empilha
+  Unidade antes do `RetornarFuncao` (retorno explícito `return;` e
+  implícito no fim do corpo — fn, método e closure).
+- **Correção na VM (fire-and-forget)**: corrotina sem aguardador não deixa
+  mais seu valor na pilha (pertence ao futuro) — o `join` de isolate com
+  corrotinas pendentes devolve o retorno do alvo (antes: o valor da
+  última corrotina, ex.: `()` em vez de `7`).
+- Testes: conformidade estrita ampliada para **51** (3 novos:
+  `corrotina_dentro_de_isolate`, `corrotina_fire_and_forget_isolate`,
+  `corrotina_isolate_multipla`). **160 testes** no total.
+
+### v0.25.0 (entregue) — join tipado + paridade de `print`
 
 - **Join tipado**: `let h = spawn f(...)` rastreia o handle (tabela
   variável → função alvo, por escopo, no type checker) e `join(h)` devolve
