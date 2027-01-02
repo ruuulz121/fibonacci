@@ -1365,3 +1365,85 @@ fn main(): Unit {
 }
 "#
 );
+
+// ===== Inferência + campo closure + spawn de closures (v0.28.0) =====
+
+teste_conformidade!(
+    closure_inferida_int,
+    r#"
+package t;
+fn main(): Unit {
+    let f = fn(x: i32) { return x + 1; };
+    print(f(1));
+    print("\n");
+}
+"#
+);
+
+teste_conformidade!(
+    closure_inferida_bool,
+    r#"
+package t;
+fn main(): Unit {
+    let f = fn(x: i32) { return x > 0; };
+    print(f(1));
+    print("\n");
+}
+"#
+);
+
+teste_conformidade!(
+    closure_inferida_float,
+    r#"
+package t;
+fn main(): Unit {
+    let f = fn(x: f64) { return x * 2.5; };
+    print(f(2.0));
+    print("\n");
+}
+"#
+);
+
+teste_conformidade!(
+    closure_recursiva_inferida,
+    r#"
+package t;
+fn main(): Unit {
+    let f = fn(n: i32) {
+        if n <= 0 { return 0; }
+        return f(n - 1) + 1;
+    };
+    print(f(5));
+    print("\n");
+}
+"#
+);
+
+teste_conformidade!(
+    closure_metodo_campo,
+    r#"
+package t;
+struct Par { f: fn(): i32 };
+fn main(): Unit {
+    let p = Par{ f: fn(): i32 { return 7; } };
+    print(p.f());
+    print("\n");
+}
+"#
+);
+
+teste_conformidade!(
+    closure_atravessa_spawn,
+    r#"
+package t;
+fn worker(f: fn(): i32): i32 {
+    return f();
+}
+fn main(): Unit {
+    let f = fn(): i32 { return 41; };
+    let h = spawn worker(f);
+    print(join(h) + 1);
+    print("\n");
+}
+"#
+);

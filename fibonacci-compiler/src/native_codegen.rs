@@ -1093,10 +1093,18 @@ impl NativeCodegen {
     /// capturadas para os slots de destino (registrados com `celula` — o
     /// slot guarda o ponteiro da célula compartilhada).
     fn emitir_fechamento_corpo(&mut self, pend: &FechamentoNativo) -> Result<(), String> {
-        let tipo_ret = pend
-            .retorno
-            .clone()
-            .unwrap_or(Tipo::Primitivo(TipoPrimitivo::Unidade));
+        let tipo_ret = match &pend.retorno {
+            Some(t) => t.clone(),
+            // v0.28.0: closure sem anotação — infere a flutuância do
+            // retorno (o `return` do corpo é conferido contra cat_retorno;
+            // antes, retorno flutuante sem anotação falhava a conferência).
+            None => match self
+                .inferir_categoria_retorno(&pend.corpo, &pend.parametros)
+            {
+                Some(Categoria::Flutuante) => Tipo::Primitivo(TipoPrimitivo::F64),
+                _ => Tipo::Primitivo(TipoPrimitivo::Unidade),
+            },
+        };
         let cat_ret = self.categoria_de_tipo(&tipo_ret)?;
         let rotulo_ret = format!("__ret{}", pend.rotulo);
 
@@ -1556,16 +1564,135 @@ impl NativeCodegen {
         self.emissor.mov_mem_reg(Reg::Rbp, desloc_slot(slot), Reg::Rax);
     }
 
+    /// v0.28.0: infere a categoria de retorno de closure SEM anotação —
+    /// espelho sintático dos pontos fixos do type checker (o nativo precisa
+    /// da categoria nos sítios de chamada/impressão; a VM é dinâmica).
+    /// `None` = sem retorno explícito ou não inferível.
+    fn inferir_categoria_retorno(
+        &self,
+        corpo: &Bloco,
+        parametros: &[(String, Tipo)],
+    ) -> Option<Categoria> {
+        let mut returns: Vec<&Expressao> = Vec::new();
+        crate::capturas::coletar_returns_valor(corpo, &mut returns);
+        if returns.is_empty() {
+            return None;
+        }
+        let mut uniao: Option<Categoria> = None;
+        for r in returns {
+            let c = self.categoria_expr_sintatica(r, parametros)?;
+            uniao = Some(match uniao {
+                None => c,
+                Some(u) if u == c => u,
+                // int + float → float (promoção); resto em conflito → não
+                // inferível (o programa deve anotar o tipo).
+                Some(Categoria::Inteiro) | Some(Categoria::Flutuante)
+                    if c == Categoria::Inteiro || c == Categoria::Flutuante =>
+                {
+                    Categoria::Flutuante
+                }
+                Some(_) => return None,
+            });
+        }
+        uniao
+    }
+
+    /// Categoria de uma expressão de retorno, sintaticamente (v0.28.0):
+    /// literais, operadores (promoção float; concatenação via texto;
+    /// comparação/lógica → bool), identificadores (capturas rastreadas) e
+    /// chamadas (assinatura anotada, closure ou — autochamada ainda não
+    /// registrada — Inteiro conservador).
+    fn categoria_expr_sintatica(
+        &self,
+        e: &Expressao,
+        parametros: &[(String, Tipo)],
+    ) -> Option<Categoria> {
+        match e {
+            Expressao::Literal(lit) => match lit {
+                Literal::Inteiro(_) => Some(Categoria::Inteiro),
+                Literal::Flutuante(_) => Some(Categoria::Flutuante),
+                Literal::Booleano(_) => Some(Categoria::Booleano),
+                Literal::Caractere(_) => Some(Categoria::Caractere),
+                Literal::Texto(_) => Some(Categoria::Texto),
+                _ => None,
+            },
+            Expressao::Binario { esquerda, operador, direita } => {
+                use crate::ast::OperadorBinario::*;
+                match operador {
+                    Igual | Diferente | Menor | Maior | MenorIgual | MaiorIgual | E | Ou => {
+                        Some(Categoria::Booleano)
+                    }
+                    Mais | Menos | Vezes | Divisao | Modulo => {
+                        let a = self.categoria_expr_sintatica(esquerda, parametros);
+                        let b = self.categoria_expr_sintatica(direita, parametros);
+                        match (a, b) {
+                            (Some(Categoria::Flutuante), _)
+                            | (_, Some(Categoria::Flutuante)) => Some(Categoria::Flutuante),
+                            (Some(Categoria::Texto), _)
+                            | (_, Some(Categoria::Texto)) => Some(Categoria::Texto),
+                            (Some(_), Some(_)) => Some(Categoria::Inteiro),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                }
+            }
+            Expressao::Unario { operador, operando } => {
+                use crate::ast::OperadorUnario::*;
+                match operador {
+                    Nao => Some(Categoria::Booleano),
+                    Mais => self.categoria_expr_sintatica(operando, parametros),
+                    Menos => {
+                        let a = self.categoria_expr_sintatica(operando, parametros)?;
+                        Some(if a == Categoria::Flutuante {
+                            Categoria::Flutuante
+                        } else {
+                            Categoria::Inteiro
+                        })
+                    }
+                    _ => None,
+                }
+            }
+            Expressao::Identificador(n) => {
+                // Parâmetro do próprio lambda (não está no escopo externo —
+                // o corpo é diferido): tipo da assinatura.
+                if let Some((_, t)) = parametros.iter().find(|(nome, _)| nome == n) {
+                    return self.categoria_de_tipo(t).ok();
+                }
+                self.resolver_variavel(n).map(|v| v.categoria)
+            }
+            Expressao::Chamada { funcao, .. } => {
+                if let Expressao::Identificador(n) = funcao.as_ref() {
+                    if let Some(a) = self.funcoes.get(n) {
+                        return self.categoria_de_tipo(&a.retorno).ok();
+                    }
+                    if let Some(v) = self.resolver_variavel(n) {
+                        if v.eh_closure {
+                            return Some(v.closure_ret.unwrap_or(Categoria::Inteiro));
+                        }
+                    }
+                }
+                // Chamada desconhecida (autochamada ainda não registrada no
+                // momento da inferência): Inteiro conservador.
+                Some(Categoria::Inteiro)
+            }
+            _ => None,
+        }
+    }
+
     /// Categoria do valor de retorno de uma closure guardada em `valor`
-    /// (`Some` = a variável guarda closure). Cobre: literal de lambda,
-    /// cópia de variável-closure e chamada que retorna closure (assinatura
-    /// anotada ou closure). Usada para propagar `eh_closure`/`closure_ret`.
+    /// (`Some` = a variável guarda closure). Cobre: literal de lambda
+    /// (anotação ou inferência sintática — v0.28.0), cópia de variável-
+    /// closure, chamada que retorna closure e campo de struct com tipo
+    /// closure. Usada para propagar `eh_closure`/`closure_ret`.
     fn info_closure_de_valor(&self, valor: &Expressao) -> Option<Option<Categoria>> {
         match valor {
-            Expressao::Fechamento { retorno, .. } => {
-                let t = retorno.clone().map(|t| *t)
-                    .unwrap_or(Tipo::Primitivo(TipoPrimitivo::Unidade));
-                Some(self.categoria_de_tipo(&t).ok())
+            Expressao::Fechamento { retorno, parametros, corpo, .. } => {
+                let cat = match retorno {
+                    Some(t) => self.categoria_de_tipo(t).ok(),
+                    None => self.inferir_categoria_retorno(corpo, parametros),
+                };
+                Some(Some(cat.unwrap_or(Categoria::Unidade)))
             }
             Expressao::Identificador(n) => {
                 self.resolver_variavel(n).and_then(|v| {
@@ -1771,7 +1898,7 @@ impl NativeCodegen {
                 // função "Tipo.metodo" com `self` como primeiro argumento —
                 // semântica idêntica ao `ChamarMetodo` da VM (o tipo do struct
                 // é sempre o estático; não há subtipagem na linguagem).
-                let nome_fn = match objeto.as_ref() {
+                let (nome_fn, structa_obj) = match objeto.as_ref() {
                     Expressao::Identificador(n) => {
                         let var = self
                             .resolver_variavel(n)
@@ -1782,7 +1909,7 @@ impl NativeCodegen {
                                 metodo, n
                             )
                         })?;
-                        format!("{}.{}", s, metodo)
+                        (format!("{}.{}", s, metodo), Some(s))
                     }
                     _ => {
                         return Err(
@@ -1792,6 +1919,33 @@ impl NativeCodegen {
                     }
                 };
                 if !self.funcoes.contains_key(&nome_fn) {
+                    // v0.28.0: campo closure — `p.f()` onde `f: fn(...)` é
+                    // CAMPO do struct: carrega o campo e faz a chamada
+                    // indireta (sem `self`).
+                    if let Some(s) = structa_obj {
+                        if let Some(cat_ret) = self
+                            .structs_closures
+                            .get(&s)
+                            .and_then(|fs| fs.get(metodo))
+                            .copied()
+                        {
+                            let marca = self.slot_atual;
+                            let slot = self.novo_slot();
+                            let cat = self.compilar_campo(objeto, metodo)?;
+                            if cat != Categoria::Ponteiro {
+                                return Err(format!(
+                                    "campo '{}' não é uma closure", metodo
+                                ));
+                            }
+                            self.armazenar_slot(slot, cat);
+                            let cat2 = self
+                                .emitir_chamada_closure_slot(
+                                    metodo, slot, argumentos, cat_ret,
+                                )?;
+                            self.slot_atual = marca;
+                            return Ok(cat2);
+                        }
+                    }
                     return Err(format!(
                         "método '{}' não implementado para o tipo (nativo)",
                         metodo
@@ -2400,8 +2554,9 @@ impl NativeCodegen {
     ///
     /// Limitações v0.24.0/v0.25.0 (erro de compilação claro, nunca
     /// divergência silenciosa): alvo não pode ser async/externa/variádica;
-    /// parâmetros e argumentos são escalares, texto ou ponteiros (máx. 6
-    /// inteiros/ponteiro e 8 flutuantes); closures não são portáveis. O
+    /// parâmetros e argumentos são escalares, texto, ponteiros (canais) ou
+    /// closures (máx. 6 inteiros/ponteiro e 8 flutuantes) — closures são
+    /// portáveis desde a v0.28.0 (heap compartilhado). O
     /// retorno pode ser escalar (inteiro/bool/char/f64), string ou Unit — o
     /// join tipado (v0.25.0) devolve o resultado com o tipo de retorno do
     /// alvo quando o handle é rastreado (`let h = spawn f(...)` ou
@@ -2492,14 +2647,8 @@ impl NativeCodegen {
         let mut n_int = 0usize;
         let mut n_float = 0usize;
         for (i, p) in assinatura.params.iter().enumerate() {
-            if matches!(p, Tipo::Funcao(_, _)) {
-                return Err(format!(
-                    "spawn '{}': parâmetro {} (closure) não portável para \
-                     isolate",
-                    nome_limpo,
-                    i + 1
-                ));
-            }
+            // v0.28.0: closures SÃO portáveis (objeto {código, env} no heap
+            // compartilhado — qword na lane de inteiros).
             let cat = self.categoria_de_tipo(p)?;
             match cat {
                 Categoria::Inteiro

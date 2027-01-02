@@ -696,29 +696,69 @@ impl VM {
                     };
 
                     let chave = format!("{}.{}", tipo, nome_metodo);
-                    let indice_simbolo = self.chunk.tabelas_impl.get(&chave).copied()
-                        .ok_or_else(|| ErroExecucao::novo(&format!(
-                            "Método '{}' não implementado para '{}'", nome_metodo, tipo
-                        )))?;
-                    let endereco_funcao = self.chunk.enderecos_funcoes.get(indice_simbolo)
-                        .copied()
-                        .ok_or_else(|| ErroExecucao::novo(
-                            "Função do método não encontrada no chunk",
-                        ))?;
+                    if let Some(indice_simbolo) =
+                        self.chunk.tabelas_impl.get(&chave).copied()
+                    {
+                        let endereco_funcao =
+                            self.chunk.enderecos_funcoes.get(indice_simbolo)
+                                .copied()
+                                .ok_or_else(|| ErroExecucao::novo(
+                                    "Função do método não encontrada no chunk",
+                                ))?;
 
-                    // Cria o frame do método: `self` fica no slot 0.
-                    let novo_frame = Frame {
-                        ip: endereco_funcao,
-                        locais: args,
-                        handlers_profundidade: self.handlers_erro.len(),
-                        // O chamador é o frame EXECUTANDO no momento da
-                        // chamada (frame_atual) — não o topo da pilha:
-                        // corrotinas suspensas podem estar intercaladas.
-                        chamador: self.frame_atual,
-                        futuro_associado: None,
+                        // Cria o frame do método: `self` fica no slot 0.
+                        let novo_frame = Frame {
+                            ip: endereco_funcao,
+                            locais: args,
+                            handlers_profundidade: self.handlers_erro.len(),
+                            // O chamador é o frame EXECUTANDO no momento da
+                            // chamada (frame_atual) — não o topo da pilha:
+                            // corrotinas suspensas podem estar intercaladas.
+                            chamador: self.frame_atual,
+                            futuro_associado: None,
+                        };
+                        self.frames.push(novo_frame);
+                        self.frame_atual = Some(self.frames.len() - 1);
+                        return Ok(SaidaOpcode::Continuar);
+                    }
+
+                    // v0.28.0: campo closure — `p.f()` onde `f: fn(...)` é
+                    // CAMPO do struct (não método de impl): despacha para o
+                    // valor da closure. Closure de campo não tem `self`.
+                    let fechamento = match &self_valor {
+                        Valor::Estrutura(_, campos) => campos.get(&nome_metodo).cloned(),
+                        _ => None,
                     };
-                    self.frames.push(novo_frame);
-                    self.frame_atual = Some(self.frames.len() - 1);
+                    match fechamento {
+                        Some(Valor::Fechamento(func_idx_c, captures)) => {
+                            let endereco_funcao =
+                                self.chunk.enderecos_funcoes.get(func_idx_c).copied()
+                                    .ok_or_else(|| ErroExecucao::novo(
+                                        "Função da closure não encontrada no chunk",
+                                    ))?;
+                            let mut locais: Vec<Valor> = args[1..].to_vec();
+                            for (slot, celula) in &captures {
+                                if *slot >= locais.len() {
+                                    locais.resize(*slot + 1, Valor::Nulo);
+                                }
+                                locais[*slot] = Valor::Celula(celula.clone());
+                            }
+                            let novo_frame = Frame {
+                                ip: endereco_funcao,
+                                locais,
+                                handlers_profundidade: self.handlers_erro.len(),
+                                chamador: self.frame_atual,
+                                futuro_associado: None,
+                            };
+                            self.frames.push(novo_frame);
+                            self.frame_atual = Some(self.frames.len() - 1);
+                        }
+                        _ => {
+                            return Err(ErroExecucao::novo(&format!(
+                                "Método '{}' não implementado para '{}'", nome_metodo, tipo
+                            )));
+                        }
+                    }
                 }
                 Opcode::RetornarFuncao => {
                     let valor_retorno = self.pilha.pop().unwrap_or(Valor::Unidade);
@@ -1587,10 +1627,12 @@ impl VM {
                     // Spawn <func_idx> <n_args>: cria um ISOLATE (thread +
                     // instância própria de VM) executando `func_idx` com os
                     // argumentos portáveis (escalares, texto, array/struct de
-                    // portáveis e CANAIS — ids do registro compartilhado).
-                    // Closures/células/futuros ficam no isolate de origem
-                    // (erro claro). O identificador do isolate (i64) vai para
-                    // a pilha; `join(h)` espera o resultado.
+                    // portáveis, CANAIS — ids do registro compartilhado — e
+                    // CLOSURES desde a v0.28.0: func_idx no chunk clonado +
+                    // capturas Arc<Mutex> compartilhadas). Células
+                    // soltas/futuros ficam no isolate de origem (erro claro).
+                    // O identificador do isolate (i64) vai para a pilha;
+                    // `join(h)` espera o resultado.
                     let func_idx = self.ler_byte(frame_idx)? as usize;
                     let num_args = self.ler_byte(frame_idx)? as usize;
                     let mut args = Vec::with_capacity(num_args);
@@ -1600,12 +1642,17 @@ impl VM {
                     args.reverse();
                     for arg in &args {
                         match arg {
-                            Valor::Celula(_) | Valor::Fechamento(..)
-                            | Valor::Futuro(_) | Valor::Funcao(_) => {
+                            // v0.28.0: closures SÃO portáveis — o valor é
+                            // (func_idx, capturas Arc<Mutex>): o isolate clona
+                            // o chunk (func_idx válido) e as células são
+                            // compartilhadas com segurança entre threads.
+                            // Células soltas/futuros/funções nomeadas seguem
+                            // no isolate de origem.
+                            Valor::Celula(_) | Valor::Futuro(_) | Valor::Funcao(_) => {
                                 return Err(ErroExecucao::novo(
                                     "spawn: argumento não portável entre isolates \
-                                     (closures, células e futuros pertencem ao isolate \
-                                     de origem; canais são aceitos)",
+                                     (células e futuros pertencem ao isolate \
+                                     de origem; closures e canais são aceitos)",
                                 ));
                             }
                             _ => {}

@@ -201,6 +201,56 @@ pub fn coletar_livres_expr(expr: &Expressao, declared: &HashSet<String>, free: &
     }
 }
 
+/// Coleta todos os `return expr` (com valor) de um bloco (v0.28.0) — usada
+/// pela inferência de retorno de closures sem anotação (type checker e
+/// nativo). Varredura recursiva: blocos, if/else, laços, try e match.
+/// Retornos DENTRO de closures aninhadas não contam (pertencem ao lambda
+/// interno — cada um infere o seu).
+pub fn coletar_returns_valor<'a>(bloco: &'a Bloco, out: &mut Vec<&'a Expressao>) {
+    for cmd in &bloco.comandos {
+        match cmd {
+            Comando::Expressao(Expressao::Retorno { valor: Some(v) }) => out.push(&**v),
+            Comando::Expressao(e) => coletar_returns_expr(e, out),
+            Comando::DeclaracaoLocal { valor, .. } => coletar_returns_expr(valor, out),
+            Comando::While { corpo, .. } | Comando::Loop { corpo, .. } => {
+                coletar_returns_valor(corpo, out)
+            }
+            Comando::Quebra | Comando::Continuar => {}
+        }
+    }
+}
+
+fn coletar_returns_expr<'a>(expr: &'a Expressao, out: &mut Vec<&'a Expressao>) {
+    match expr {
+        Expressao::Retorno { valor: Some(v) } => out.push(&**v),
+        Expressao::Retorno { .. } => {}
+        Expressao::If { entao, senao, .. } => {
+            coletar_returns_valor(entao, out);
+            if let Some(s) = senao {
+                coletar_returns_valor(s, out);
+            }
+        }
+        Expressao::Bloco(b) => coletar_returns_valor(b, out),
+        Expressao::Try { bloco, tratamentos, senao } => {
+            coletar_returns_valor(bloco, out);
+            for (_, h) in tratamentos {
+                coletar_returns_valor(h, out);
+            }
+            if let Some(s) = senao {
+                coletar_returns_valor(s, out);
+            }
+        }
+        Expressao::Match { ramos, .. } => {
+            for ramo in ramos {
+                coletar_returns_expr(&ramo.corpo, out);
+            }
+        }
+        // Closures aninhadas: os retornos pertencem ao lambda interno.
+        Expressao::Fechamento { .. } => {}
+        _ => {}
+    }
+}
+
 /// Nomes livres de um bloco.
 pub fn coletar_livres_bloco(bloco: &Bloco, declared: &HashSet<String>, free: &mut Vec<String>) {
     for cmd in &bloco.comandos {

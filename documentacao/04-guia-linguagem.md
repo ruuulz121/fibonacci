@@ -325,13 +325,22 @@ fn main(): Unit {
 - **Recursão via closure** (v0.27.0): `let f = fn(n: i32): i32 { ...
   f(n-1) ... }` funciona — a variável é pré-registrada (célula) antes do
   inicializador, então a closure captura a si mesma por referência.
-  **Requer tipo de retorno anotado** (sem anotação o tipo pré-registrado é
-  Unit e a aritmética sobre a autochamada falha).
-- **Limitações**: closures `async` não são suportadas; closures não
-  atravessam `spawn` (não portáveis — erro claro nos dois backends); no
-  nativo, a chamada imediata/por expressão com callee não-literal devolve
-  o resultado como inteiro (a VM despacha dinamicamente) — use literais de
-  closure (tipo anotado) ou variável.
+- **Inferência de retorno sem anotação** (v0.28.0): `let f = fn(n) {
+  ... return f(n-1) + 1; }` infere o retorno (i32 → i64 → f64 → bool →
+  char → string, por pontos fixos no type checker; espelho sintático no
+  nativo). Corpos ambíguos (mistos) pedem anotação.
+- **Campo-método** (v0.28.0): `p.f()` chama o campo closure `f` do struct
+  (equivalente a `let c = p.f; c()`).
+- **Closures atravessam `spawn`** (v0.28.0): portáveis nos dois backends
+  (VM: capturas `Arc<Mutex>` + chunk clonado; nativo: heap compartilhado) —
+  células compartilhadas entre isolates são seguras (use com critério;
+  canais seguem o caminho recomendado).
+- **Limitações**: closures `async` não são suportadas (extensão de
+  linguagem — parser/AST/serialização); no nativo, a chamada imediata/por
+  expressão com callee não-literal devolve o resultado como inteiro (a VM
+  despacha dinamicamente) — use literais de closure (tipo anotado) ou
+  variável; aritmética mista int×float não é suportada no nativo
+  (limitação pré-existente — a VM promove).
 
 ### Arrays
 
@@ -669,7 +678,7 @@ verificador, mas o valor em runtime é o que foi enviado).
 | `await fora de função async` | Usar `await` em `fn` normal | Declare `async fn` |
 | `canal bloqueado` | `recv` em canal vazio sem remetente | Garanta que alguém faça `send` antes |
 
-### Paralelismo real (isolates — v0.23.0 na VM, v0.24.0 no nativo, join tipado na v0.25.0, corrotinas no isolate na v0.26.0)
+### Paralelismo real (isolates — v0.23.0 na VM, v0.24.0 no nativo, join tipado na v0.25.0, corrotinas no isolate na v0.26.0, closures portáveis na v0.28.0)
 
 Corrotinas são cooperativas (uma roda por vez). Para paralelismo de verdade
 (múltiplos núcleos), a linguagem tem **isolates**: `spawn nome(args)` roda a
@@ -698,9 +707,10 @@ fn main(): Unit {
   semântica de suspensão.
 - **Erros**: falha dentro do isolate vira erro de execução no `join` —
   capturável com `try/handle`.
-- **Argumentos portáveis**: escalares, texto, array/struct de portáveis e
-  canais. Closures/células/futuros pertencem ao isolate de origem (erro
-  claro).
+- **Argumentos portáveis**: escalares, texto, array/struct de portáveis,
+  canais e **closures** (desde a v0.28.0 — capturas `Arc<Mutex>` na VM,
+  heap compartilhado no nativo). Células soltas e futuros pertencem ao
+  isolate de origem (erro claro).
 - **Join tipado (v0.25.0)**: quando o handle é rastreado — `let h =
   spawn f(...)` (ou `join(spawn f())` direto) — `join(h)` devolve o
   resultado com o **tipo de retorno de `f`**: aritmética e impressão com o

@@ -207,27 +207,24 @@ fn main(): Unit {
 }
 
 #[test]
-fn spawn_rejeita_argumento_nao_portavel() {
-    // Closure como argumento: pertence ao isolate de origem (células
-    // compartilhadas não atravessam threads) — erro claro.
-    let (ok, _stdout, stderr) = executar_fonte(r#"
+fn spawn_com_closure_funciona() {
+    // v0.28.0: closures SÃO portáveis entre isolates — o valor é
+    // (func_idx, capturas Arc<Mutex>): o isolate clona o chunk (índice
+    // válido) e as células são compartilhadas com segurança entre threads.
+    let (ok, stdout, stderr) = executar_fonte(r#"
 package t;
 fn worker(f: fn(): i32): i32 {
     return f();
 }
 fn main(): Unit {
-    let f = fn(): i32 { return 1; };
+    let f = fn(): i32 { return 41; };
     let h = spawn worker(f);
-    print(join(h));
+    print(join(h) + 1);
+    print("\n");
 }
 "#);
-    assert!(!ok, "deveria falhar");
-    let tudo = format!("{}", stderr);
-    assert!(
-        tudo.contains("não portável"),
-        "erro claro esperado, obtido: {}",
-        tudo
-    );
+    assert!(ok, "stderr: {}", stderr);
+    assert_eq!(stdout.trim(), "42", "stdout: {:?}", stdout);
 }
 
 #[test]
@@ -411,25 +408,23 @@ fn main(): Unit {
 }
 
 #[test]
-fn nativo_spawn_closure_da_erro() {
-    // Closure não é portável para isolate (células compartilhadas não
-    // atravessam threads) — erro claro, mesma política da VM.
+fn nativo_spawn_closure_funciona() {
+    // v0.28.0: closure é portável para isolate no nativo (objeto
+    // {código, env} no heap compartilhado — qword na lane de inteiros).
     let (ok, stdout, stderr) = executar_nativo(r#"
 package t;
 fn worker(f: fn(): i32): i32 {
     return f();
 }
 fn main(): Unit {
-    let f = fn(): i32 { return 1; };
+    let f = fn(): i32 { return 41; };
     let h = spawn worker(f);
-    print(join(h));
+    print(join(h) + 1);
+    print("\n");
 }
 "#);
-    assert!(!ok, "build deveria falhar");
-    let tudo = format!("{}{}", stdout, stderr);
-    assert!(
-        tudo.contains("não portável"),
-        "erro claro esperado, obtido: {}",
-        tudo
-    );
+    assert!(ok, "stderr: {}", stderr);
+    assert_eq!(stdout.trim(), "42", "stdout: {:?}", stdout);
 }
+
+

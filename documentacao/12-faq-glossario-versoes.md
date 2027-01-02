@@ -52,11 +52,47 @@ O projeto segue versionamento semântico simplificado (`MAJOR.MINOR.PATCH`):
 - **MINOR**: novos recursos retrocompatíveis.
 - **PATCH**: correções de bugs retrocompatíveis.
 
-Versão atual: **0.27.0** (pré-lançamento, API instável).
+Versão atual: **0.28.0** (pré-lançamento, API instável).
 
 ## 12.4 Changelog
 
-### v0.27.0 (atual) — closures completas nos dois backends
+### v0.28.0 (atual) — inferência de retorno, campo-método e closures portáveis
+
+- **Inferência de retorno em closures sem anotação** (nos dois backends):
+  `let f = fn(n) { ... return f(n-1) + 1; }` funciona SEM anotação — o type
+  checker roda **pontos fixos por candidato** (i32 → i64 → f64 → bool →
+  char → string; o primeiro que faz o corpo passar com a rigidez de retorno
+  ligada vence; sem rigidez o primeiro candidato sempre passaria). O nativo
+  espelha com **inferência sintática de categoria** (literais, operadores
+  com promoção, parâmetros do próprio lambda, capturas rastreadas, chamadas
+  anotadas; autochamada = Inteiro conservador) — os sítios de chamada e
+  impressão precisam da categoria (a VM é dinâmica). Corrige também uma
+  divergência pré-existente: closures sem anotação com retorno imprimiam o
+  valor na VM e `()` no nativo; e retorno flutuante sem anotação falhava a
+  conferência do corpo no nativo. Corpos ambíguos (mistos) pedem anotação.
+- **`p.f()` estilo método para campos closure** (nos dois backends): structs
+  aceitam campos `fn(...)` chamados com sintaxe de método — `p.f()` despacha
+  para o valor do campo (VM: fallback do `ChamarMetodo` em runtime — campo →
+  closure; nativo: campo + chamada indireta; type checker: campo `fn(...)`
+  do struct quando não há impl). Sem `self`.
+- **Closures atravessam `spawn`** (nos dois backends): o argumento é
+  portável — na VM o valor é `(func_idx, capturas Arc<Mutex>)` (o isolate
+  clona o chunk; células compartilhadas com segurança entre threads); no
+  nativo, o objeto `{código, env}` no heap compartilhado (qword na lane de
+  inteiros). Células soltas/futuros seguem no isolate de origem (erro
+  claro). O teste antigo "closure não portável" virou teste de sucesso.
+- **Correção no nativo**: corpo de closure sem anotação usava `Unit` como
+  retorno na conferência do `return` — retorno flutuante sem anotação falhava
+  ("return com tipo incompatível"); a inferência alimenta o `cat_retorno`.
+- Testes: conformidade estrita ampliada para **62** (6 novos:
+  `closure_inferida_int`, `closure_inferida_bool`, `closure_inferida_float`,
+  `closure_recursiva_inferida`, `closure_metodo_campo`,
+  `closure_atravessa_spawn`). **171 testes** no total.
+- Ainda fora (documentado): closures `async` (extensão de linguagem —
+  parser/AST/serialização); aritmética mista int×float no nativo (limitação
+  pré-existente — a VM promove).
+
+### v0.27.0 (entregue) — closures completas nos dois backends
 
 - **Chamadas de closure completas** (VM e nativo): por variável (já
   existia), **imediata** (`(fn(): i32 { return 1; })()`), **por

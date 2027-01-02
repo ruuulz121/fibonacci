@@ -120,6 +120,11 @@ impl ContextoTipos {
 pub struct TypeChecker {
     contexto: ContextoTipos,
     funcao_atual_retorno: Tipo,
+    /// Rigidez de retorno durante a inferência de closures sem anotação
+    /// (v0.28.0): `Some(C)` faz o `return expr` EXIGIR tipo compatível com
+    /// C — sem isso o primeiro candidato sempre passaria. Isolado em
+    /// closures aninhadas (o braço Fechamento zera e restaura).
+    rigor_retorno: Option<Tipo>,
 }
 
 impl TypeChecker {
@@ -127,6 +132,7 @@ impl TypeChecker {
         Self {
             contexto: ContextoTipos::novo(),
             funcao_atual_retorno: Tipo::Primitivo(TipoPrimitivo::Unidade),
+            rigor_retorno: None,
         }
     }
 
@@ -319,8 +325,17 @@ impl TypeChecker {
         match comando {
             Comando::DeclaracaoLocal { mutavel: _, nome, tipo, valor } => {
                 // v0.27.0: recursão via closure (pré-registro do alvo).
-                self.pre_registrar_fechamento(nome, valor);
-                let tipo_inferido = self.verificar_expressao(valor)?;
+                // v0.28.0: inferência de retorno sem anotação (pontos fixos)
+                // — sem ela a autochamada recursiva tipa Unit e a aritmética
+                // falha; com ela a closure ganha o tipo concreto.
+                let inferido = self.inferir_retorno_fechamento(nome, valor);
+                if inferido.is_none() {
+                    self.pre_registrar_fechamento(nome, valor);
+                }
+                let tipo_inferido = match inferido {
+                    Some(t) => t,
+                    None => self.verificar_expressao(valor)?,
+                };
                 let tipo_final = match tipo {
                     Some(t) => {
                         if !tipos_compatíveis(t, &tipo_inferido) {
@@ -380,6 +395,56 @@ impl TypeChecker {
         }
     }
 
+    /// v0.28.0: infere o retorno de closure SEM anotação cujo corpo tem
+    /// `return expr` — pontos fixos por candidato: o primeiro tipo que faz o
+    /// corpo passar (com a rigidez de retorno ligada) vence. Sem a rigidez o
+    /// primeiro candidato sempre passaria (o `return` não é conferido fora
+    /// dela). A autochamada da recursão ganha o tipo do candidato
+    /// (pré-registrado a cada tentativa). `None` = nenhum candidato funcionou
+    /// (o chamador segue no fluxo normal). Ordem dos candidatos: inteiros →
+    /// float → bool → char → string (a primeira que fecha vence — corpos
+    /// misturos são ambíguos por natureza; anote o tipo).
+    fn inferir_retorno_fechamento(
+        &mut self,
+        nome: &str,
+        valor: &Expressao,
+    ) -> Option<Tipo> {
+        let (parametros, corpo) = match valor {
+            Expressao::Fechamento { parametros, retorno: None, corpo } => {
+                (parametros, corpo)
+            }
+            _ => return None,
+        };
+        let mut returns: Vec<&Expressao> = Vec::new();
+        crate::capturas::coletar_returns_valor(corpo, &mut returns);
+        if returns.is_empty() {
+            return None;
+        }
+        let tipos_param: Vec<Tipo> =
+            parametros.iter().map(|(_, t)| t.clone()).collect();
+        let candidatos = [
+            TipoPrimitivo::I32,
+            TipoPrimitivo::I64,
+            TipoPrimitivo::F64,
+            TipoPrimitivo::Bool,
+            TipoPrimitivo::Char,
+            TipoPrimitivo::String,
+        ];
+        for cand in candidatos {
+            self.rigor_retorno = Some(Tipo::Primitivo(cand.clone()));
+            self.contexto.definir_variavel(
+                nome,
+                Tipo::Funcao(tipos_param.clone(), Box::new(Tipo::Primitivo(cand.clone()))),
+            );
+            if self.verificar_expressao(valor).is_ok() {
+                self.rigor_retorno = None;
+                return Some(Tipo::Funcao(tipos_param, Box::new(Tipo::Primitivo(cand))));
+            }
+        }
+        self.rigor_retorno = None;
+        None
+    }
+
     /// v0.27.0: recursão via closure — pré-registra a variável que recebe um
     /// literal de closure com o tipo da closure ANTES de verificar o corpo
     /// (a autorreferência `let f = fn(x): i32 { ... f(x-1) ... }` precisa de
@@ -434,26 +499,48 @@ impl TypeChecker {
                 }
                 match t_obj {
                     Tipo::Nomeado(tipo) => {
-                        let (n_args, retorno) = self
+                        if let Some((n_args, retorno)) = self
                             .contexto
                             .impls
                             .get(&tipo)
                             .and_then(|ms| ms.get(metodo.as_str()))
                             .cloned()
-                            .ok_or_else(|| ErroTipo::novo(&format!(
-                                "Método '{}' não implementado para '{}'",
-                                metodo, tipo
-                            )))?;
-                        if argumentos.len() != n_args {
-                            return Err(ErroTipo::novo(&format!(
-                                "Método '{}.{}': esperado {} argumento(s), recebido {}",
-                                tipo,
-                                metodo,
-                                n_args,
-                                argumentos.len()
-                            )));
+                        {
+                            if argumentos.len() != n_args {
+                                return Err(ErroTipo::novo(&format!(
+                                    "Método '{}.{}': esperado {} argumento(s), recebido {}",
+                                    tipo,
+                                    metodo,
+                                    n_args,
+                                    argumentos.len()
+                                )));
+                            }
+                            return Ok(retorno);
                         }
-                        Ok(retorno)
+                        // v0.28.0: campo closure — `p.f()` onde `f: fn(...)`
+                        // é CAMPO do struct: chama a closure diretamente (a VM
+                        // despacha o campo em runtime; o nativo carrega o
+                        // campo + chamada indireta). Sem `self`.
+                        if let Some(campos) = self.contexto.structs.get(&tipo) {
+                            if let Some((_, Tipo::Funcao(parametros_f, ret_f))) =
+                                campos.iter().find(|(c, _)| c == metodo)
+                            {
+                                if argumentos.len() != parametros_f.len() {
+                                    return Err(ErroTipo::novo(&format!(
+                                        "closure '{}.{}': esperado {} argumento(s), recebido {}",
+                                        tipo,
+                                        metodo,
+                                        parametros_f.len(),
+                                        argumentos.len()
+                                    )));
+                                }
+                                return Ok((**ret_f).clone());
+                            }
+                        }
+                        Err(ErroTipo::novo(&format!(
+                            "Método '{}' não implementado para '{}'",
+                            metodo, tipo
+                        )))
                     }
                     _ => Err(ErroTipo::novo(&format!(
                         "Chamada de método '.{}' em valor sem tipo nomeado",
@@ -779,7 +866,17 @@ impl TypeChecker {
             }
             Expressao::Retorno { valor } => {
                 if let Some(v) = valor {
-                    self.verificar_expressao(v)?;
+                    let t = self.verificar_expressao(v)?;
+                    // v0.28.0: rigidez durante a inferência de retorno de
+                    // closure sem anotação (pontos fixos por candidato).
+                    if let Some(esp) = &self.rigor_retorno {
+                        if !tipos_compatíveis(&t, esp) {
+                            return Err(ErroTipo::novo(&format!(
+                                "return com tipo incompatível com o retorno                                  inferido da closure (esperado {:?}, encontrado {:?})",
+                                esp, t
+                            )));
+                        }
+                    }
                 }
                 // Retorno não produz um valor; o tipo depende do contexto da função
                 Ok(Tipo::Primitivo(TipoPrimitivo::Unidade))
@@ -796,13 +893,18 @@ impl TypeChecker {
                     .unwrap_or(Tipo::Primitivo(TipoPrimitivo::Unidade));
                 let ret_anterior = self.funcao_atual_retorno.clone();
                 self.funcao_atual_retorno = tipo_ret.clone();
+                // v0.28.0: closures aninhadas não herdam a rigidez da
+                // inferência em curso (cada uma infere o próprio retorno).
+                let rigor_salvo = self.rigor_retorno.take();
                 self.contexto.escopo_novo();
                 for (nome_p, tipo_p) in parametros {
                     self.contexto.definir_variavel(nome_p, tipo_p.clone());
                 }
-                self.verificar_bloco(corpo)?;
+                let resultado = self.verificar_bloco(corpo);
                 self.contexto.escopo_sair();
                 self.funcao_atual_retorno = ret_anterior;
+                self.rigor_retorno = rigor_salvo;
+                resultado?;
                 Ok(Tipo::Funcao(tipos_param, Box::new(tipo_ret)))
             }
             Expressao::Spawn { nome, argumentos } => {
@@ -845,8 +947,15 @@ impl TypeChecker {
             match comando {
                 Comando::DeclaracaoLocal { nome, tipo, valor, .. } => {
                     // v0.27.0: recursão via closure (pré-registro do alvo).
-                    self.pre_registrar_fechamento(nome, valor);
-                    let tipo_inferido = self.verificar_expressao(valor)?;
+                    // v0.28.0: inferência de retorno sem anotação.
+                    let inferido = self.inferir_retorno_fechamento(nome, valor);
+                    if inferido.is_none() {
+                        self.pre_registrar_fechamento(nome, valor);
+                    }
+                    let tipo_inferido = match inferido {
+                        Some(t) => t,
+                        None => self.verificar_expressao(valor)?,
+                    };
                     let tipo_final = match tipo {
                         Some(t) => {
                             if !tipos_compatíveis(t, &tipo_inferido) {
