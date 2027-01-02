@@ -1534,3 +1534,133 @@ fn main(): Unit {
 }
 "#
 );
+
+// ===== Paralelismo real do pool (v0.30.0) =====
+//
+// Corrotinas de nível main rodam num pool (worker 0 = a própria main thread
+// + workers extras). O escalonamento nativo é não-determinístico (a ordem
+// em que os workers concluem tarefas varia), então os testes abaixo usam
+// apenas padrões DETERMINÍSTICOS: somas independentes de ordem, cadeias de
+// dependência (await aninhado) e recv cujos valores somam o mesmo em
+// qualquer ordem. A VM continua cooperativa (determinística) — o contraste
+// é proposital: mesmo stdout nos dois backends.
+
+teste_conformidade!(
+    paralelo_pool_soma,
+    r#"
+package t;
+async fn parcela(n: i64): i64 {
+    let acc = 0;
+    let i = 0;
+    while i < n {
+        acc = acc + i * 3;
+        i = i + 1;
+    }
+    return acc;
+}
+fn main(): Unit {
+    let a = parcela(200000);
+    let b = parcela(200000);
+    let c = parcela(200000);
+    let d = parcela(200000);
+    let r = await a + await b + await c + await d;
+    print(r);
+    print("\n");
+}
+"#
+);
+
+teste_conformidade!(
+    paralelo_pool_await_encadeado,
+    r#"
+package t;
+async fn nivel1(x: i32): i32 {
+    return x + 1;
+}
+async fn nivel2(x: i32): i32 {
+    let y = await nivel1(x);
+    return y * 10;
+}
+async fn nivel3(x: i32): i32 {
+    let y = await nivel2(x);
+    return y + 5;
+}
+fn main(): Unit {
+    let r = await nivel3(4);
+    print(r);
+    print("\n");
+}
+"#
+);
+
+// Produtor ÚNICO: a ordem dos envios é fixa e o canal é FIFO — o stdout
+// é determinístico mesmo com o produtor correndo num worker (ou na própria
+// main thread, consoante o agendamento). Cobre o caminho recv-da-main com
+// produtor em corotina (rendezvous/WAKE entre threads).
+teste_conformidade!(
+    paralelo_pool_canal_ordem,
+    r#"
+package t;
+async fn produtor(c: Chan<i32>): Unit {
+    send(c, 1);
+    send(c, 4);
+    send(c, 9);
+    send(c, 16);
+    send(c, 25);
+}
+fn main(): Unit {
+    let c = canal_novo();
+    let p = produtor(c);
+    let v1 = recv(c);
+    print(v1);
+    print("\n");
+    let v2 = recv(c);
+    print(v2);
+    print("\n");
+    let v3 = recv(c);
+    print(v3);
+    print("\n");
+    let v4 = recv(c);
+    print(v4);
+    print("\n");
+    let v5 = recv(c);
+    print(v5);
+    print("\n");
+    let fim = await p;
+}
+"#
+);
+
+teste_conformidade!(
+    paralelo_pool_estresse,
+    r#"
+package t;
+async fn tarefa(id: i32): i32 {
+    return id * id;
+}
+fn main(): Unit {
+    let f1 = tarefa(1);
+    let f2 = tarefa(2);
+    let f3 = tarefa(3);
+    let f4 = tarefa(4);
+    let f5 = tarefa(5);
+    let f6 = tarefa(6);
+    let f7 = tarefa(7);
+    let f8 = tarefa(8);
+    let f9 = tarefa(9);
+    let f10 = tarefa(10);
+    let f11 = tarefa(11);
+    let f12 = tarefa(12);
+    let f13 = tarefa(13);
+    let f14 = tarefa(14);
+    let f15 = tarefa(15);
+    let f16 = tarefa(16);
+    let s = await f1 + await f2 + await f3 + await f4;
+    let s2 = await f5 + await f6 + await f7 + await f8;
+    let s3 = await f9 + await f10 + await f11 + await f12;
+    let s4 = await f13 + await f14 + await f15 + await f16;
+    print(s + s2 + s3 + s4);
+    print("\n");
+}
+"#
+);

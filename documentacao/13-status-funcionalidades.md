@@ -171,7 +171,7 @@ fn main(): Unit {
 | Concatenação de float no nativo | **Gerada desde a v0.14.0** (`_float_para_string`: arredonda 10 casas + trim, como `formatar_float` da VM) |
 | `time::agora(): i64` | **Implementado desde a v0.18.0** — primeiro built-in com namespace (`time::agora` na tabela genérica; `modulos.rs` resolve `time::agora` → built-in, sem alterar imports de usuário). VM: `SystemTime`; nativo: `gettimeofday` (syscall 96 no Linux/ELF freestanding; libSystem via PLT no macOS). Conformidade via invariantes (valor absoluto difere entre execuções) |
 | `fs::ler_arquivo`/`fs::escrever_arquivo`/`fs::existe` | **Implementados na VM desde a v0.19.0** (Fase 2, `std::fs`): falha de I/O = erro de execução capturável com `try/handle`; `fs::existe` nunca falha. **Nativo**: erro de compilação claro apontando para a VM (`fib run`) — sem conformidade estrita para estes built-ins |
-| Paralelismo real (`spawn`/`join`) | **Implementado na VM desde a v0.23.0** e **no nativo desde a v0.24.0**: isolates = threads do SO (VM: thread + instância própria de VM; nativo: `clone` no ELF / `pthread_create` no Mach-O, pilha de 1 MiB) — modelo Erlang/Web Workers. Canais atravessam isolates nos dois (VM: `Arc<Mutex>` + `Condvar`; nativo: buffer compartilhado sob spinlock, `recv` em polling com `nanosleep`); erro dentro do isolate vira erro capturável no `join` ("isolate: \<msg\>"); spawn aninhado funciona; conformidade estrita: 5 testes (escalar, canal entre isolates, erro capturado, aninhado, múltiplos). **Join tipado (v0.25.0)**: handle rastreado (`let h = spawn f(...)` ou `join(spawn f())`) faz `join(h)` devolver o resultado com o tipo de retorno de `f` nos dois backends (aritmética e impressão com o tipo certo — bool/char/float/string; +5 testes estritos); handle não rastreado cai no dinâmico (VM)/Inteiro (nativo); retorno do alvo: escalar (inteiro/bool/char/f64), string ou Unit (struct/array dão erro claro no nativo); argumentos: escalares/texto/ponteiros (canais) — máx. 6 inteiros/ponteiro + 8 flutuantes; **closures portáveis desde a v0.28.0** (VM: func_idx no chunk clonado + capturas `Arc<Mutex>`; nativo: heap compartilhado). **Corrotinas dentro de isolate (v0.26.0)**: cada isolate tem o PRÓPRIO escalonador (nativo: estado por bloco em r15 — filas/futuros/contextos; VM: instância própria já desde a v0.23.0); fire-and-forget é drenado antes do isolate concluir; rendezvous de canal só entre corrotinas do MESMO escalonador (`esperando_sched`), entre escalonadores só bufferiza (+3 testes estritos) |
+| Paralelismo real (`spawn`/`join`) | **Implementado na VM desde a v0.23.0** e **no nativo desde a v0.24.0**: isolates = threads do SO (VM: thread + instância própria de VM; nativo: `clone` no ELF / `pthread_create` no Mach-O, pilha de 1 MiB) — modelo Erlang/Web Workers. Canais atravessam isolates nos dois (VM: `Arc<Mutex>` + `Condvar`; nativo: buffer compartilhado sob spinlock, `recv` em polling com `nanosleep`); erro dentro do isolate vira erro capturável no `join` ("isolate: \<msg\>"); spawn aninhado funciona; conformidade estrita: 5 testes (escalar, canal entre isolates, erro capturado, aninhado, múltiplos). **Join tipado (v0.25.0)**: handle rastreado (`let h = spawn f(...)` ou `join(spawn f())`) faz `join(h)` devolver o resultado com o tipo de retorno de `f` nos dois backends (aritmética e impressão com o tipo certo — bool/char/float/string; +5 testes estritos); handle não rastreado cai no dinâmico (VM)/Inteiro (nativo); retorno do alvo: escalar (inteiro/bool/char/f64), string ou Unit (struct/array dão erro claro no nativo); argumentos: escalares/texto/ponteiros (canais) — máx. 6 inteiros/ponteiro + 8 flutuantes; **closures portáveis desde a v0.28.0** (VM: func_idx no chunk clonado + capturas `Arc<Mutex>`; nativo: heap compartilhado). **Corrotinas dentro de isolate (v0.26.0)**: cada isolate tem o PRÓPRIO escalonador (nativo: estado por bloco em r15 — filas/futuros/contextos; VM: instância própria já desde a v0.23.0); fire-and-forget é drenado antes do isolate concluir; rendezvous de canal só entre corrotinas do MESMO escalonador (`esperando_sched`), entre escalonadores só bufferiza (+3 testes estritos). **Pool de corrotinas paralelas no nativo (v0.30.0)**: corrotinas de nível main desenfileiram de uma fila global (anel de 4096 slots + spinlock) — worker 0 é a própria main thread (wait-loop) e 3 workers extras (`clone` com `CLONE_THREAD` no ELF / `pthread_create` no Mach-O, pilha de 64 KiB) as executam em paralelo; tabela de futuros do main global (spinlock `F_LOCK`; `done`+aguardador sob o mesmo lock — sem lost wakeup); wakes de `main_coro` por slot dedicado `WAKE` (consumido com `lock xchg` a 0 pelo wait-loop — o contexto da main só retoma na thread do main); corrotinas vivas do pool atômicas (`P_VIVAS`) + `DRAIN` (fim do programa entrega o controle à main quando fila vazia e sem tarefa viva); quadro da corotina 224 B (`loop_ctx@216`) e r12 sentinela; VM segue cooperativa (determinística). Correções no caminho: WAKE envenenado (SEGV), vazamento de `F_LOCK` no await "já concluído" (deadlock com workers), escritas selvagens em `P_TAM`, polaridade do `enfileirar`, vazamento de 8 B/iteração nos laços. Contrato Go: células mutáveis compartilhadas entre corrotinas paralelas são responsabilidade do programador (canais/futuros para comunicação segura). +4 testes estritos (somas, await encadeado, canal ordem-FIFO, estresse 16 tarefas) |
 | `time::dormir(ms)` (coroutine-aware) | **Aguardando definição de semântica** — dormir dentro de `async` deve suspender a corrotina (não bloquear a thread); requer deadlines no escalonador. A decidir antes de implementar |
 | `dormir(ms)`/sleep | **Implementado desde a v0.16.0** (VM: `thread::sleep`; nativo: `nanosleep` com `timespec` em slots do frame; pausa o programa inteiro — modelo cooperativo) |
 | Heap nativo sem libc | **Desde a v0.17.0**: Linux usa bump allocator sobre `mmap` (64 MiB, sem `free`/GC — laços que alocam muito podem esgotá-lo, abortando com "fib: heap esgotado"); macOS delega para `malloc`/`calloc` do libSystem |
@@ -235,14 +235,14 @@ Estado real, sem mito de "precisa de GC" e sem vazamento silencioso:
   atravessam as limpezas sem serem coletados por engano. Programa-peso de
   smoke: 5000 iterações com canal + corrotina em ~1.6 MB de RSS.
 
-## 📊 Resumo de testes (v0.29.0)
+## 📊 Resumo de testes (v0.30.0)
 
-**Total: 177 testes automatizados, todos passando** (`cargo test --release`)
+**Total: 181 testes automatizados, todos passando** (`cargo test --release`)
 
 | Arquivo | Testes | Cobertura |
 |---------|--------|-----------|
 | unitários (`src/*.rs`) | 21 | gc (3), formatter (2), package_manager (1), memória da VM (8), paralelismo da VM (1 — `Valor: Send`), tabela de built-ins (6, v0.17.1: unicidade de nomes/ids, aridade, ids estáveis) |
-| `conformidade_integracao.rs` | 68 | 68 conformidade estrita VM/nativo — TODOS executam o binário e comparam stdout + código de saída (spawn/join e canal entre isolates desde a v0.24.0; join tipado — bool/char/float/string/aritmética — desde a v0.25.0; corrotinas dentro de isolate desde a v0.26.0; closures completas — imediata/índice/campo/recursiva — desde a v0.27.0; inferência de retorno, campo-método e closure via spawn desde a v0.28.0; closures async desde a v0.29.0) |
+| `conformidade_integracao.rs` | 72 | 72 conformidade estrita VM/nativo — TODOS executam o binário e comparam stdout + código de saída (spawn/join e canal entre isolates desde a v0.24.0; join tipado — bool/char/float/string/aritmética — desde a v0.25.0; corrotinas dentro de isolate desde a v0.26.0; closures completas — imediata/índice/campo/recursiva — desde a v0.27.0; inferência de retorno, campo-método e closure via spawn desde a v0.28.0; closures async desde a v0.29.0; pool paralelo — somas determinísticas, await encadeado, canal ordem-FIFO e estresse — desde a v0.30.0) |
 | `ffi_integracao.rs` | 3 | dlopen/dlsym, rand() |
 | `floats_integracao.rs` | 6 | aritmética, promoção, formatação limpa |
 | `arrays_structs_integracao.rs` | 7 | arrays, structs, acesso a campos |
@@ -357,6 +357,36 @@ Estado real, sem mito de "precisa de GC" e sem vazamento silencioso:
   `await` lia a future errada; capturas causavam segfault). Limitação:
   closure async sem rastreamento estático cai no caminho síncrono no
   nativo
+- **Desde a v0.30.0** o nativo tem **pool de corrotinas paralelas**:
+  corrotinas de nível main desenfileiram de uma fila global (anel de 4096
+  slots + spinlock `P_LOCK`) — worker 0 é a própria main thread (wait-loop
+  no ctx do agendador) e 3 workers extras (`clone` com `CLONE_THREAD` —
+  threads do mesmo grupo, encerradas pelo `exit_group` do `_start`/`exit()`
+  — no ELF; `pthread_create` no Mach-O; pilha de 64 KiB cada). A tabela de
+  futuros do main vira global: conclusões sob spinlock `F_LOCK` no
+  trampolim; `await` confere `done` sob o mesmo lock (sem lost wakeup) e o
+  caminho "já concluído" solta o lock antes de ler. Wakes de `main_coro`
+  (futuro concluído / rendezvous de canal) vão para o slot dedicado `WAKE`
+  (consumido pelo wait-loop com `lock xchg` a 0 — o contexto da main só
+  retoma na thread do main); demais receptoras são enfileiradas (pool ou
+  fila local, conforme r15). Corrotinas vivas do pool atômicas (`P_VIVAS`)
+  + flag `DRAIN`: com fila vazia e sem tarefa viva, o wait-loop devolve o
+  controle à main (`aguardar_todas`/dreno do fim do programa concluem).
+  Quadro da corotina: 224 B (`loop_ctx@216` — o trampolim devolve o
+  controle ao loop que desenfileirou); **r12 sentinela** (0 = main/alvo de
+  isolate; quadro da corotina nas corrotinas — callee-saved, atravessa as
+  trocas). Corrotinas dentro de isolates NÃO mudaram (escalonador local
+  r15). A VM segue cooperativa. Correções no caminho: WAKE envenenado
+  (consumo com xchg valendo 1 — SEGV na iteração seguinte), vazamento de
+  `F_LOCK` no await "já concluído" (deadlock com workers), escritas
+  selvagens em `P_TAM`, polaridade invertida do `enfileirar`, vazamento de
+  8 B/iteração nos laços do escalonador. Limitações: workers fixos (3 —
+  sem detecção de núcleos); pilhas de corotina (256 KiB) nunca devolvidas
+  ao heap (stress ~100-200 tarefas em 64 MiB); `print` de tarefas
+  paralelas entrelaça (testes estritos usam padrões determinísticos);
+  células mutáveis compartilhadas entre corrotinas paralelas são
+  responsabilidade do programador (modelo Go); ELF com workers validado
+  por desmontagem (sem Linux no sandbox de desenvolvimento)
 - **Desde a v0.20.0** a captura de erros **atravessa frames** nos dois
   backends (unwinding): VM desempilha frames até o handler (campo `chamador`
   no frame; corrotinas são fronteiras); nativo usa `_fib_error` (cadeia de

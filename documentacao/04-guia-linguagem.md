@@ -629,6 +629,15 @@ let r = await tarefa(5);  // 10
 (no `await`) ou termina. Corrotinas pendentes sem `await` são executadas antes do
 programa encerrar (fire-and-forget), na ordem de enfileiramento.
 
+**Paralelismo no nativo (v0.30.0):** corrotinas de nível main desenfileiram de uma
+fila global — worker 0 é a própria main thread e **3 workers extras** (threads do SO)
+as executam **em núcleos distintos**. Corrotinas fire-and-forget progridem enquanto
+a main continua o corpo; o `await` de um futuro já concluído retorna na hora. A VM
+segue cooperativa (uma corrotina por vez — determinismo). Como em Go, corrotinas
+paralelas que compartilham células mutáveis são responsabilidade do programador —
+comunique-se por canais/futuros; `print` de tarefas paralelas entrelaça na ordem de
+execução (para saída determinística, some os resultados e imprima um valor só).
+
 **Limitações conhecidas (v0.8.0):**
 - Não existe `dormir()`/sleep nativo — corrotinas completam instantaneamente;
   o interleaving só acontece em pontos de bloqueio (`await` e canais vazios).
@@ -757,6 +766,18 @@ fn main(): Unit {
   rendezvous de canal (`send`→receptor suspenso) só existe entre corrotinas
   do MESMO escalonador: entre isolates, mensagens vão ao buffer (o receptor
   encontra em polling/suspensão local).
+- **Pool de corrotinas paralelas (v0.30.0, só nativo)**: além dos isolates
+  (paralelismo de núcleo via `spawn`), corrotinas de nível main rodam num
+  pool — worker 0 é a própria main thread (wait-loop) e 3 workers
+  (`clone` com `CLONE_THREAD` no Linux / `pthread_create` no macOS)
+  desenfileiram da mesma fila global e as executam em paralelo. Tabela de
+  futuros do main compartilhada (spinlock); wakes do fluxo principal por
+  slot dedicado (o contexto da main só retoma na thread do main). Corrotinas
+  dentro de isolates mantêm o escalonador local. A VM permanece cooperativa
+  (determinística) — testes estritos de paralelismo usam padrões
+  determinísticos (somas, cadeias de `await`, canal FIFO de produtor
+  único). Contrato Go: células mutáveis compartilhadas entre corrotinas
+  paralelas são responsabilidade do programador.
 - **Limitações do nativo** (erro de compilação claro quando violadas): o
   retorno do alvo pode ser escalar (inteiro/bool/char/f64), string ou Unit
   (struct/array dão erro claro); no máximo 6 argumentos

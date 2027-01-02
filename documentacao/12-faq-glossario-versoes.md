@@ -52,11 +52,59 @@ O projeto segue versionamento semântico simplificado (`MAJOR.MINOR.PATCH`):
 - **MINOR**: novos recursos retrocompatíveis.
 - **PATCH**: correções de bugs retrocompatíveis.
 
-Versão atual: **0.29.0** (pré-lançamento, API instável).
+Versão atual: **0.30.0** (pré-lançamento, API instável).
 
 ## 12.4 Changelog
 
-### v0.29.0 (atual) — closures async
+### v0.30.0 (atual) — pool de corrotinas paralelas no nativo
+
+- **Corrotinas de nível main rodam em PARALELO no backend nativo**: um pool
+  com fila global (anel de 4096 slots + spinlock) — o **worker 0 é a própria
+  main thread** (wait-loop no contexto do agendador) e **3 workers extras**
+  (`clone` com `CLONE_THREAD` no ELF; `pthread_create` no Mach-O; pilha de
+  64 KiB cada) desenfileiram e executam corotinas em núcleos distintos.
+  Corrotinas fire-and-forget progridem **enquanto a main continua o corpo**.
+- **Tabela de futuros do main vira global** (compartilhada por todas as
+  threads): conclusization sob spinlock `F_LOCK` no trampolim; o `await`
+  confere `done` sob o mesmo lock (sem lost wakeup).
+- **Wakes do fluxo principal por slot dedicado (`WAKE`)**: o contexto salvo
+  da main (`main_coro`) só pode retomar na thread do main (o exit dela é do
+  processo) — trampolim e rendezvous de canal gravam o wake de `main_coro`
+  no slot `WAKE`, que o wait-loop (worker 0) consome com `lock xchg` a 0.
+- **Corrotinas dentro de isolates não mudaram**: continuam no escalonador
+  local do bloco (r15) — isolates seguem sendo a unidade de paralelismo de
+  núcleo; o pool é paralelismo de tarefas dentro de cada escalonador de
+  nível main.
+- **Mecânica interna**: quadro da corotina cresce para 224 bytes
+  (`loop_ctx@216` — o trampolim devolve o controle ao loop que
+  desenfileirou: wait-loop do main, worker ou agendador do isolate);
+  **r12 vira sentinela** ("não sou corotina": 0 na main/alvo de isolate,
+  quadro da corotina nas corrotinas — callee-saved, atravessa as trocas);
+  contador de corotinas vivas do pool atômico (`P_VIVAS`) + flag `DRAIN`
+  (o wait-loop devolve o controle à main quando a fila esvazia e não resta
+  tarefa viva); `exit()`/fim da main usam `exit_group` no ELF quando há
+  pool (encerra as threads workers junto).
+- **Correções achadas no caminho** (todas cobertas pela suíte): WAKE
+  envenenado (consumo com `xchg` valendo 1 — o spinlock idiom — deixava o
+  slot com 1 e a próxima iteração tratava 1 como ponteiro de quadro →
+  SEGV); vazamento de `F_LOCK` no caminho "futuro já concluído" do `await`
+  (com workers, um `await` de futuro pronto segurava o lock para sempre →
+  deadlock com spins de todas as threads); escritas selvagens em `P_TAM`
+  (store em `[valor]` em vez de `[endereço]`); polaridade invertida no
+  ramal pool/fila-local do `enfileirar`; vazamento de 8 bytes por iteração
+  nos laços do escalonador (slot do endereço de retorno).
+- **Contrato de corrida (modelo Go)**: corrotinas paralelas que compartilham
+  células mutáveis são responsabilidade do programador; comunicação segura
+  por canais/futuros. A **VM segue cooperativa** (determinística) — os
+  testes estritos de paralelismo usam padrões determinísticos (somas
+  independentes de ordem, cadeias de `await`, canal FIFO de produtor único).
+- **Prova de paralelismo**: 4 tarefas de 5M iterações — VM: 96,5 s;
+  nativo: 0,02 s real / 0,07 s usuário (4 threads).
+- **Testes**: +4 estritos (`paralelo_pool_soma`, `paralelo_pool_await_encadeado`,
+  `paralelo_pool_canal_ordem`, `paralelo_pool_estresse` — 16 tarefas) →
+  **72 estritos, 181 testes**.
+
+### v0.29.0 — closures async
 
 - **`async fn(...)` como expressão** (nos dois backends): a chamada cria
   corrotina + futuro (o `await` desempacota o valor), como numa `async fn`

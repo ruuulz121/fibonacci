@@ -260,6 +260,10 @@ pub struct NativeCodegen {
     usou_spawn: bool,
     /// Base dos globais de corotinas/canais no BSS (alocada na primeira vez).
     bss_async_base: Option<usize>,
+    /// Base do pool de corrotinas (v0.30.0): fila global com lock, tabela de
+    /// futuros do main, contadores — globais COMPARTILHADOS entre threads
+    /// (main + workers). Isolates seguem com estado local no bloco (r15).
+    bss_pool_base: Option<usize>,
     /// Base dos globais do heap (bump allocator) no BSS.
     bss_heap_base: Option<usize>,
     /// Marcado quando o heap (_fib_alloc/_fib_calloc) é usado.
@@ -309,6 +313,7 @@ impl NativeCodegen {
             usou_canais: false,
             usou_spawn: false,
             bss_async_base: None,
+            bss_pool_base: None,
             bss_heap_base: None,
             usou_heap: false,
         }
@@ -781,6 +786,14 @@ impl NativeCodegen {
         if nome == "main" {
             self.garantir_globais_async();
             self.emitir_global(Reg::R15, 0);
+            // v0.30.0: r12 = 0 — sentinela "não sou corrotina" (await/recv
+            // a usam para distinguir main de corrotina; corrotinas têm
+            // r12 = próprio quadro via troca de contexto — callee-saved).
+            self.emissor.xor_reg_reg(Reg::R12, Reg::R12);
+            // v0.30.0 Etapa 2: sobe os workers do pool antes do corpo —
+            // corotinas fire-and-forget rodam em paralelo com a main. Sem
+            // async o stub é um `ret` (custo nulo).
+            self.emissor.call_alvo("_fib_pool_start");
         }
 
         self.escopos.clear();
@@ -3072,6 +3085,8 @@ impl NativeCodegen {
             self.emissor.mov_reg_reg(Reg::Rbp, Reg::Rsp);
             self.emissor.bytes(&[0x48, 0x83, 0xEC, 0x20]); // sub rsp, 32
             self.emissor.mov_reg_mem(Reg::R15, Reg::Rdi, 192); // r15 = escalonamento do isolate
+            // v0.30.0: r12 = 0 — sentinela "não sou corrotina".
+            self.emissor.xor_reg_reg(Reg::R12, Reg::R12);
             self.emissor.mov_mem_reg(Reg::Rbp, -8, Reg::Rdi); // [rbp-8] = ctx
             self.emissor.call_mem(Reg::Rdi, 8); // corpo(ctx)
             // Concluído: restaura o quadro e retorna (pthread_exit implícito
@@ -3089,6 +3104,9 @@ impl NativeCodegen {
             self.emissor.bytes(&[0x48, 0x83, 0xEC, 0x28]); // sub rsp, 40
             self.emissor.mov_reg_mem(Reg::Rdx, Reg::Rbp, 8); // ctx
             self.emissor.mov_reg_mem(Reg::R15, Reg::Rdx, 192); // r15 = escalonamento do isolate
+            // v0.30.0: r12 = 0 — sentinela "não sou corrotina" (o alvo do
+            // isolate faz await como a main).
+            self.emissor.xor_reg_reg(Reg::R12, Reg::R12);
             self.emissor.mov_mem_reg(Reg::Rbp, -8, Reg::Rdx); // [rbp-8] = ctx
             self.emissor.mov_reg_reg(Reg::Rdi, Reg::Rdx);
             self.emissor.call_mem(Reg::Rdx, 8); // corpo(ctx)
@@ -3859,16 +3877,91 @@ impl NativeCodegen {
     const G_FN_ENV: usize = Self::G_INICIALIZADO + 8;
     const BSS_ASYNC_TAM: usize = Self::G_FN_ENV + 8;
 
+    // --------- Pool de corrotinas (v0.30.0) — globais compartilhados ---------
+    //
+    // Corrotinas de nível main rodam num POOL (fila global com spinlock):
+    // o main thread é o worker 0 (wait-loop no ctx do agendador do main) e
+    // workers adicionais (threads clone/pthread) desenfileiram da MESMA
+    // fila. Isolates mantêm o escalonamento local (bloco r15) — unidade de
+    // paralelismo, corrotinas dentro dele são cooperativas. A tabela de
+    // futuros do main (G_FUTUROS do bloco main) vira global: o lock
+    // F_LOCK a protege (trampolim em qualquer thread conclui um futuro).
+    const P_LOCK: usize = 0; // spinlock do anel pronto
+    const P_INI: usize = 8;
+    const P_TAM: usize = 16;
+    const P_SLOTS: usize = 24; // POOL_RING × 8 (ponteiros de corotina)
+    const POOL_RING: usize = 4096;
+    const P_VIVAS: usize = Self::P_SLOTS + Self::POOL_RING * 8; // corrotinas vivas do pool
+    const F_LOCK: usize = Self::P_VIVAS + 8; // spinlock da tabela de futuros do main
+    const DRAIN: usize = Self::F_LOCK + 8; // aguardar_todas pendente (main)
+    const SHUTDOWN: usize = Self::DRAIN + 8; // flag de saída (workers ELF)
+    /// Wake do main_coro (v0.30.0): o contexto salvo da main só pode retomar
+    /// na thread do main (o exit dela não pode correr num worker). Wakes do
+    /// main_coro (futuro concluído / rendezvous de canal) vão para cá em vez
+    /// do anel; o wait-loop (worker 0) consome. Store/load simples (TSO).
+    const WAKE: usize = Self::SHUTDOWN + 8;
+    const POOL_TAM: usize = Self::WAKE + 8;
+    /// Workers do pool criados na entrada da main (v0.30.0 Etapa 2) — além
+    /// do worker 0 (a própria main thread, rodando o wait-loop).
+    const POOL_WORKERS: usize = 3;
+
+    /// Frame da corotina (v0.30.0): 224 bytes — ctx(0..64), fn@64, gpr@72,
+    /// fpr@120, stack_ptr@184, futuro_id@200, env@208, loop_ctx@216 (para
+    /// onde o trampolim devolve o controle: o ctx do loop de quem
+    /// desenfileirou — wait-loop do main, worker ou agendador do isolate).
+    const CORO_FRAME_TAM: usize = 224;
+    const LOOP_CTX_OFF: usize = 216;
+
     /// Tamanho do contexto salvo (8 registradores callee-saved + rsp + rip).
     const CTX_TAM: usize = 64;
 
-    /// Garante a área de globais no BSS (alocada uma única vez).
+    /// Garante a área de globais no BSS (alocada uma única vez): bloco do
+    /// escalonador (por r15) + região do pool (compartilhada, v0.30.0).
     fn garantir_globais_async(&mut self) {
         if self.bss_async_base.is_none() {
             let base = self.tamanho_bss as usize;
             self.tamanho_bss = (base + Self::BSS_ASYNC_TAM + 16) as u64;
             self.bss_async_base = Some(base);
+            let pbase = self.tamanho_bss as usize;
+            self.tamanho_bss = (pbase + Self::POOL_TAM + 16) as u64;
+            self.bss_pool_base = Some(pbase);
         }
+    }
+
+    /// Carrega em `reg` o endereço de um global do pool (BSS compartilhado).
+    fn emitir_pool_global(&mut self, reg: Reg, offset_const: usize) {
+        let base = self
+            .bss_pool_base
+            .expect("pool de corrotinas não alocado");
+        let pos = self.emissor.mov_reg_imm64_placeholder(reg);
+        self.emissor
+            .fixups
+            .push(Fixup::BssImm { pos, offset: base + offset_const });
+    }
+
+    /// Adquire o spinlock do pool (`off` = P_LOCK ou F_LOCK). Clobbera
+    /// rax/r11 — chamadores guardam valores vivos.
+    fn emitir_lock_pool(&mut self, off: usize) {
+        self.emitir_pool_global(Reg::R11, off);
+        let rot_try = self.emissor.rotulo_unico("plock_try");
+        let rot_pause = self.emissor.rotulo_unico("plock_pause");
+        let rot_ok = self.emissor.rotulo_unico("plock_ok");
+        self.emissor.rotulo(&rot_try);
+        self.emissor.mov_reg_imm32(Reg::Rax, 1);
+        self.emissor.lock_xchg_mem64(Reg::R11, 0);
+        self.emissor.test_reg_reg(Reg::Rax, Reg::Rax);
+        self.emissor.jcc_alvo(Cond::Ne, &rot_pause);
+        self.emissor.jmp_alvo(&rot_ok);
+        self.emissor.rotulo(&rot_pause);
+        self.emissor.pause();
+        self.emissor.jmp_alvo(&rot_try);
+        self.emissor.rotulo(&rot_ok);
+    }
+
+    /// Solta o spinlock do pool (store release — TSO do x86-64).
+    fn emitir_unlock_pool(&mut self, off: usize) {
+        self.emitir_pool_global(Reg::R11, off);
+        self.emissor.mov_mem_imm32(Reg::R11, 0, 0);
     }
 
     /// Carrega em `reg` o endereço absoluto de um global do runtime.
@@ -4306,7 +4399,15 @@ impl NativeCodegen {
             self.emitir_rotina_nova_corotina();
             self.emitir_rotina_coro_trampolim();
             self.emitir_rotina_aguardar_todas();
+            // v0.30.0: pool de corrotinas — dequeue global, wait-loop do
+            // main (worker 0) e workers adicionais (threads).
+            self.emitir_rotina_pool_dequeue();
+            self.emitir_rotina_wait_loop();
+            self.emitir_rotina_worker_thread();
         }
+        // v0.30.0: a main chama _fib_pool_start sempre (stub `ret` em
+        // programas sem async — o pré-passo já resolveu usou_async).
+        self.emitir_rotina_pool_start();
         if self.usou_canais || self.usou_spawn {
             self.emitir_rotina_is_current_isolate();
         }
@@ -4371,7 +4472,15 @@ impl NativeCodegen {
             self.emitir_rotina_nova_corotina();
             self.emitir_rotina_coro_trampolim();
             self.emitir_rotina_aguardar_todas();
+            // v0.30.0: pool de corrotinas — dequeue global, wait-loop do
+            // main (worker 0) e workers adicionais (threads).
+            self.emitir_rotina_pool_dequeue();
+            self.emitir_rotina_wait_loop();
+            self.emitir_rotina_worker_thread();
         }
+        // v0.30.0: a main chama _fib_pool_start sempre (stub `ret` em
+        // programas sem async — o pré-passo já resolveu usou_async).
+        self.emitir_rotina_pool_start();
         if self.usou_canais || self.usou_spawn {
             self.emitir_rotina_is_current_isolate();
         }
@@ -5044,10 +5153,21 @@ impl NativeCodegen {
     }
 
     /// `_fib_enfileirar(rdi = coro)`: adiciona a corotina à fila de prontas.
+    /// v0.30.0: corrotinas de nível MAIN vão ao POOL global (anel com
+    /// spinlock — workers desenfileiram de qualquer thread); isolates vão à
+    /// fila local do bloco (sem lock — corrotinas do isolate só rodam na
+    /// thread do isolate). O ramo é r15 == base do main.
     fn emitir_rotina_enfileirar(&mut self) {
         self.rotulo_auxiliar("_fib_enfileirar");
         self.emissor.push(Reg::Rbp);
         self.emissor.mov_reg_reg(Reg::Rbp, Reg::Rsp);
+        self.emitir_global(Reg::R11, 0); // r11 = base do main (absoluto)
+        self.emissor.cmp_reg_reg(Reg::R15, Reg::R11);
+        let rot_pool = self.emissor.rotulo_unico("enf_pool");
+        let rot_fim = self.emissor.rotulo_unico("enf_fim");
+        // r15 == base do main → POOL global; isolate (!= base) → fila local.
+        self.emissor.jcc_alvo(Cond::E, &rot_pool);
+        // ----- Fila local (isolate) -----
         // idx = (fila_ini + fila_tam) % 256
         self.emitir_sched(Reg::Rax, Self::G_FILA_INI);
         self.emissor.mov_reg_mem(Reg::Rax, Reg::Rax, 0);
@@ -5066,8 +5186,318 @@ impl NativeCodegen {
         self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rax, 0);
         self.emissor.inc_reg(Reg::Rcx);
         self.emissor.mov_mem_reg(Reg::Rax, 0, Reg::Rcx);
+        self.emissor.jmp_alvo(&rot_fim);
+        // ----- Pool global (main) — sob P_LOCK -----
+        self.emissor.rotulo(&rot_pool);
+        self.emitir_lock_pool(Self::P_LOCK);
+        // Cheio: pausa girando (consumidores esvaziam — antes disso o heap
+        // esgota: 4096 pilhas de 256 KiB muito antes caberiam em 64 MiB).
+        let rot_cheio = self.emissor.rotulo_unico("enf_cheio");
+        let rot_ins = self.emissor.rotulo_unico("enf_ins");
+        self.emitir_pool_global(Reg::Rcx, Self::P_TAM);
+        self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rcx, 0);
+        self.emissor.cmp_reg_imm32(Reg::Rcx, Self::POOL_RING as i32);
+        self.emissor.jcc_alvo(Cond::Ge, &rot_cheio);
+        self.emissor.jmp_alvo(&rot_ins);
+        self.emissor.rotulo(&rot_cheio);
+        self.emissor.pause();
+        self.emissor.jmp_alvo(&rot_cheio);
+        self.emissor.rotulo(&rot_ins);
+        // idx = (P_INI + P_TAM) & (POOL_RING-1)
+        self.emitir_pool_global(Reg::Rax, Self::P_INI);
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::Rax, 0);
+        self.emitir_pool_global(Reg::Rcx, Self::P_TAM);
+        self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rcx, 0);
+        self.emissor.add_reg_reg(Reg::Rax, Reg::Rcx);
+        self.emissor.and_reg_imm32(Reg::Rax, (Self::POOL_RING - 1) as i32);
+        // slots[idx] = coro
+        self.emitir_pool_global(Reg::Rcx, Self::P_SLOTS);
+        self.emissor.mov_reg_reg(Reg::Rdx, Reg::Rax);
+        self.emissor.shl_reg_imm8(Reg::Rdx, 3);
+        self.emissor.add_reg_reg(Reg::Rcx, Reg::Rdx);
+        self.emissor.mov_mem_reg(Reg::Rcx, 0, Reg::Rdi);
+        // P_TAM++ (rcx = ENDEREÇO; rdx = valor).
+        self.emitir_pool_global(Reg::Rcx, Self::P_TAM);
+        self.emissor.mov_reg_mem(Reg::Rdx, Reg::Rcx, 0);
+        self.emissor.inc_reg(Reg::Rdx);
+        self.emissor.mov_mem_reg(Reg::Rcx, 0, Reg::Rdx);
+        self.emitir_unlock_pool(Self::P_LOCK);
+        self.emissor.rotulo(&rot_fim);
         self.emissor.leave();
         self.emissor.ret();
+    }
+
+    /// `_fib_pool_dequeue() -> rax`: desenfileira uma corotina do anel
+    /// global do pool (sob P_LOCK); 0 se vazio. Usada pelo wait-loop do
+    /// main (worker 0) e pelos workers (v0.30.0).
+    fn emitir_rotina_pool_dequeue(&mut self) {
+        self.rotulo_auxiliar("_fib_pool_dequeue");
+        self.emissor.push(Reg::Rbp);
+        self.emissor.mov_reg_reg(Reg::Rbp, Reg::Rsp);
+        self.emitir_lock_pool(Self::P_LOCK);
+        self.emitir_pool_global(Reg::Rcx, Self::P_TAM);
+        self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rcx, 0);
+        self.emissor.test_reg_reg(Reg::Rcx, Reg::Rcx);
+        let rot_vazia = self.emissor.rotulo_unico("pd_vazia");
+        let rot_fim = self.emissor.rotulo_unico("pd_fim");
+        self.emissor.jcc_alvo(Cond::E, &rot_vazia);
+        // rax = slots[P_INI & (RING-1)]
+        self.emitir_pool_global(Reg::Rdx, Self::P_INI);
+        self.emissor.mov_reg_mem(Reg::Rdx, Reg::Rdx, 0);
+        self.emissor.and_reg_imm32(Reg::Rdx, (Self::POOL_RING - 1) as i32);
+        self.emitir_pool_global(Reg::Rax, Self::P_SLOTS);
+        self.emissor.mov_reg_reg(Reg::Rcx, Reg::Rdx);
+        self.emissor.shl_reg_imm8(Reg::Rcx, 3);
+        self.emissor.add_reg_reg(Reg::Rax, Reg::Rcx);
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::Rax, 0);
+        // P_INI = (P_INI + 1) & (RING-1); P_TAM--
+        self.emissor.inc_reg(Reg::Rdx);
+        self.emissor.and_reg_imm32(Reg::Rdx, (Self::POOL_RING - 1) as i32);
+        self.emitir_pool_global(Reg::Rcx, Self::P_INI);
+        self.emissor.mov_mem_reg(Reg::Rcx, 0, Reg::Rdx);
+        // P_TAM-- (rcx = ENDEREÇO; rdx = valor — antes o store escrevia em
+        // [valor], escritura selvagem).
+        self.emitir_pool_global(Reg::Rcx, Self::P_TAM);
+        self.emissor.mov_reg_mem(Reg::Rdx, Reg::Rcx, 0);
+        self.emissor.dec_reg(Reg::Rdx);
+        self.emissor.mov_mem_reg(Reg::Rcx, 0, Reg::Rdx);
+        self.emitir_unlock_pool(Self::P_LOCK);
+        self.emissor.jmp_alvo(&rot_fim);
+        self.emissor.rotulo(&rot_vazia);
+        self.emitir_unlock_pool(Self::P_LOCK);
+        self.emissor.xor_reg_reg(Reg::Rax, Reg::Rax);
+        self.emissor.rotulo(&rot_fim);
+        self.emissor.leave();
+        self.emissor.ret();
+    }
+
+    /// `_fib_wait_loop` (v0.30.0): roda no ctx do agendador do MAIN — o main
+    /// thread é o worker 0 do pool: desenfileira do anel global, executa a
+    /// corotina (loop_ctx = este ctx — o trampolim volta aqui) e, com a fila
+    /// vazia, dorme 100µs. Com DRAIN pendente e nenhuma corotina viva do
+    /// pool, devolve o controle à main (aguardar_todas conclui).
+    fn emitir_rotina_wait_loop(&mut self) {
+        self.rotulo_auxiliar("_fib_wait_loop");
+        self.emissor.push(Reg::Rbp);
+        self.emissor.mov_reg_reg(Reg::Rbp, Reg::Rsp);
+        self.emissor.bytes(&[0x48, 0x83, 0xEC, 0x20]); // sub rsp, 32 (timespec)
+        let rot_loop = self.emissor.rotulo_unico("wl_loop");
+        let rot_vazia = self.emissor.rotulo_unico("wl_vazia");
+        let rot_sono = self.emissor.rotulo_unico("wl_sono");
+        self.emissor.rotulo(&rot_loop);
+        // v0.30.0 Etapa 2: WAKE tem prioridade — o wake do main_coro (futuro
+        // concluído / rendezvous de canal gravado por qualquer worker) só
+        // pode retomar AQUI: o contexto da main não pode correr num worker
+        // (o exit dela é do processo). lock xchg consome de forma atômica.
+        self.emitir_pool_global(Reg::R11, Self::WAKE);
+        // lock xchg com 0 consome de forma atômica (o slot volta a 0 — com o
+        // idiom do spinlock (xchg com 1) o slot ficaria ENVENENADO com 1 e a
+        // próxima iteração trataria 1 como ponteiro de quadro → SEGV).
+        self.emissor.xor_reg_reg(Reg::Rax, Reg::Rax);
+        self.emissor.lock_xchg_mem64(Reg::R11, 0);
+        self.emissor.test_reg_reg(Reg::Rax, Reg::Rax);
+        let rot_sem_wake = self.emissor.rotulo_unico("wl_sem_wake");
+        self.emissor.jcc_alvo(Cond::E, &rot_sem_wake); // nada a acordar
+        // loop_ctx = este ctx AGEND; retoma o main_coro.
+        self.emissor.lea(Reg::Rcx, Reg::R15, Self::G_CTX_AGEND as i32);
+        self.emissor.mov_mem_reg(Reg::Rax, Self::LOOP_CTX_OFF as i32, Reg::Rcx);
+        self.emissor.lea(Reg::Rdi, Reg::R15, Self::G_CTX_AGEND as i32);
+        self.emissor.mov_reg_reg(Reg::Rsi, Reg::Rax);
+        self.emissor.call_alvo("_fib_trocar_contexto");
+        self.emissor.add_reg_imm32(Reg::Rsp, 8); // desce o slot do ret
+        self.emissor.jmp_alvo(&rot_loop);
+        self.emissor.rotulo(&rot_sem_wake);
+        self.emissor.call_alvo("_fib_pool_dequeue");
+        self.emissor.test_reg_reg(Reg::Rax, Reg::Rax);
+        self.emissor.jcc_alvo(Cond::E, &rot_vazia);
+        // loop_ctx = este ctx AGEND: corotina concluída/suspensa volta aqui.
+        self.emissor.lea(Reg::Rcx, Reg::R15, Self::G_CTX_AGEND as i32);
+        self.emissor.mov_mem_reg(Reg::Rax, Self::LOOP_CTX_OFF as i32, Reg::Rcx);
+        self.emissor.lea(Reg::Rdi, Reg::R15, Self::G_CTX_AGEND as i32);
+        self.emissor.mov_reg_reg(Reg::Rsi, Reg::Rax);
+        self.emissor.call_alvo("_fib_trocar_contexto");
+        // Retomado (corotina concluiu/suspendeu): desenha a próxima. O
+        // `add rsp, 8` desce o slot do endereço de retorno (sem ele o anel
+        // do ctx vaza 8 bytes por iteração — bug latente do laço antigo).
+        self.emissor.add_reg_imm32(Reg::Rsp, 8);
+        self.emissor.jmp_alvo(&rot_loop);
+        // Fila vazia: drain concluído?
+        self.emissor.rotulo(&rot_vazia);
+        self.emitir_pool_global(Reg::Rax, Self::DRAIN);
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::Rax, 0);
+        self.emissor.test_reg_reg(Reg::Rax, Reg::Rax);
+        self.emissor.jcc_alvo(Cond::E, &rot_sono);
+        self.emitir_pool_global(Reg::Rcx, Self::P_VIVAS);
+        self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rcx, 0);
+        self.emissor.test_reg_reg(Reg::Rcx, Reg::Rcx);
+        self.emissor.jcc_alvo(Cond::Ne, &rot_sono); // tarefas em workers
+        // Drain concluído: limpa a flag e volta para a main.
+        self.emitir_pool_global(Reg::Rax, Self::DRAIN);
+        self.emissor.mov_mem_imm32(Reg::Rax, 0, 0);
+        self.emitir_sched(Reg::Rdi, Self::G_CTX_AGEND);
+        self.emitir_sched(Reg::Rax, Self::G_CORO_PRINC);
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::Rax, 0);
+        self.emissor.mov_reg_reg(Reg::Rsi, Reg::Rax);
+        self.emissor.call_alvo("_fib_trocar_contexto");
+        // Dorme 100µs e recheca (fila vazia, sem drain — main suspensa
+        // aguardando um futuro que workers concluem).
+        self.emissor.rotulo(&rot_sono);
+        self.emissor.mov_reg_imm32(Reg::Rax, 0);
+        self.emissor.mov_mem_reg(Reg::Rbp, -8, Reg::Rax);
+        self.emissor.mov_reg_imm32(Reg::Rax, 100000);
+        self.emissor.mov_mem_reg(Reg::Rbp, -16, Reg::Rax);
+        self.emissor.lea(Reg::Rdi, Reg::Rbp, -8);
+        self.emissor.xor_reg_reg(Reg::Rsi, Reg::Rsi);
+        if self.formato == FormatoObjeto::Macho64 {
+            self.garantir_externo("nanosleep");
+            self.emissor.call_alvo("__plt_nanosleep");
+        } else {
+            self.emissor.mov_reg_imm32(Reg::Rax, 35);
+            self.emissor.syscall();
+        }
+        self.emissor.jmp_alvo(&rot_loop);
+    }
+
+    /// `_fib_worker_thread` (v0.30.0 Etapa 2): worker do pool — roda na
+    /// pilha própria (clone/pthread), desenfileira corotinas do anel global
+    /// e as executa (loop_ctx = slot de 64B na pilha do próprio worker — o
+    /// trampolim devolve o controle aqui quando a corotina conclui/suspende;
+    /// rbp é callee-saved, então o slot sobrevive às trocas). Idle: checa
+    /// SHUTDOWN e dorme 100µs. ELF: encerra com SYS_exit(0) — só esta
+    /// thread (CLONE_THREAD); Mach-O: retorna (pthread_exit implícito).
+    fn emitir_rotina_worker_thread(&mut self) {
+        self.rotulo_auxiliar("_fib_worker_thread");
+        self.emissor.push(Reg::Rbp);
+        self.emissor.mov_reg_reg(Reg::Rbp, Reg::Rsp);
+        self.emissor.bytes(&[0x48, 0x81, 0xEC, 0x58, 0x00, 0x00, 0x00]); // sub rsp, 88
+        // Frame: loop_ctx (Contexto 64B) em rbp-88..rbp-25; timespec em
+        // rbp-8 (seg) / rbp-16 (nseg).
+        self.emitir_global(Reg::R15, 0); // r15 = base do main (pool é global)
+        self.emissor.xor_reg_reg(Reg::R12, Reg::R12); // sentinela: não é corotina
+        let rot_loop = self.emissor.rotulo_unico("wt_loop");
+        let rot_idle = self.emissor.rotulo_unico("wt_idle");
+        let rot_exit = self.emissor.rotulo_unico("wt_exit");
+        self.emissor.rotulo(&rot_loop);
+        self.emissor.call_alvo("_fib_pool_dequeue");
+        self.emissor.test_reg_reg(Reg::Rax, Reg::Rax);
+        self.emissor.jcc_alvo(Cond::E, &rot_idle);
+        // loop_ctx da corotina = este slot; trocar(de = &loop_ctx,
+        // para = coro->ctx@0).
+        self.emissor.lea(Reg::Rcx, Reg::Rbp, -88);
+        self.emissor.mov_mem_reg(Reg::Rax, Self::LOOP_CTX_OFF as i32, Reg::Rcx);
+        self.emissor.mov_reg_reg(Reg::Rdi, Reg::Rcx);
+        self.emissor.mov_reg_reg(Reg::Rsi, Reg::Rax);
+        self.emissor.call_alvo("_fib_trocar_contexto");
+        // Desce o slot do endereço de retorno (vazamento de 8B/iteração).
+        self.emissor.add_reg_imm32(Reg::Rsp, 8);
+        self.emissor.jmp_alvo(&rot_loop);
+        // Idle: pediram shutdown? encerra; senão dorme 100µs e recheca.
+        self.emissor.rotulo(&rot_idle);
+        self.emitir_pool_global(Reg::Rcx, Self::SHUTDOWN);
+        self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rcx, 0);
+        self.emissor.test_reg_reg(Reg::Rcx, Reg::Rcx);
+        self.emissor.jcc_alvo(Cond::Ne, &rot_exit);
+        self.emissor.mov_reg_imm32(Reg::Rax, 0);
+        self.emissor.mov_mem_reg(Reg::Rbp, -8, Reg::Rax);
+        self.emissor.mov_reg_imm32(Reg::Rax, 100000);
+        self.emissor.mov_mem_reg(Reg::Rbp, -16, Reg::Rax);
+        self.emissor.lea(Reg::Rdi, Reg::Rbp, -8);
+        self.emissor.xor_reg_reg(Reg::Rsi, Reg::Rsi);
+        if self.formato == FormatoObjeto::Macho64 {
+            self.garantir_externo("nanosleep");
+            self.emissor.call_alvo("__plt_nanosleep");
+        } else {
+            self.emissor.mov_reg_imm32(Reg::Rax, 35); // SYS_nanosleep
+            self.emissor.syscall();
+        }
+        self.emissor.jmp_alvo(&rot_loop);
+        self.emissor.rotulo(&rot_exit);
+        if self.formato == FormatoObjeto::Macho64 {
+            // pthread_create chamou esta função: retorna → pthread_exit(rax).
+            self.emissor.xor_reg_reg(Reg::Rax, Reg::Rax);
+            self.emissor.leave();
+            self.emissor.ret();
+        } else {
+            // clone não tem retorno: encerra só esta thread (SYS_exit; o
+            // exit_group do _start/sys_exit cuida do processo todo).
+            self.emissor.xor_reg_reg(Reg::Rdi, Reg::Rdi);
+            self.emissor.mov_reg_imm32(Reg::Rax, 60); // SYS_exit
+            self.emissor.syscall();
+            self.emissor.bytes(&[0x0F, 0x0B]); // ud2
+        }
+    }
+
+    /// `_fib_pool_start` (v0.30.0 Etapa 2): cria os workers do pool
+    /// (`POOL_WORKERS` threads) na entrada da main — corrotinas
+    /// fire-and-forget passam a rodar em paralelo com o corpo da main.
+    /// ELF: `clone` com CLONE_THREAD (threads do MESMO grupo — o
+    /// exit_group do _start/sys_exit as encerra todas juntas); Mach-O:
+    /// `pthread_create`. Pilha de 64 KiB por worker (o próprio worker só
+    /// roda o laço; corotinas usam as pilhas de 256 KiB dos quadros).
+    /// Programas sem async recebem um stub `ret` (a main chama sempre).
+    fn emitir_rotina_pool_start(&mut self) {
+        self.rotulo_auxiliar("_fib_pool_start");
+        self.emissor.push(Reg::Rbp);
+        self.emissor.mov_reg_reg(Reg::Rbp, Reg::Rsp);
+        self.emissor.bytes(&[0x48, 0x83, 0xEC, 0x20]); // sub rsp, 32 (3 tids)
+        if !self.usou_async {
+            self.emissor.leave();
+            self.emissor.ret();
+            return;
+        }
+        let rot_err = self.emissor.rotulo_unico("ps_err");
+        for i in 0..Self::POOL_WORKERS {
+            if self.formato == FormatoObjeto::Elf64 {
+                // mmap(0, 64 KiB, RW, PRIVATE|ANONYMOUS, -1, 0) — pilha do
+                // worker (syscalls crus só no ELF; o Mach-O usa libSystem).
+                self.emissor.xor_reg_reg(Reg::Rdi, Reg::Rdi);
+                self.emissor.mov_reg_imm32(Reg::Rsi, 0x10000);
+                self.emissor.mov_reg_imm32(Reg::Rdx, 3); // PROT_READ|PROT_WRITE
+                self.emissor.mov_reg_imm32(Reg::R10, 0x22); // PRIVATE|ANONYMOUS
+                self.emissor.mov_reg_imm64(Reg::R8, u64::MAX); // fd = -1
+                self.emissor.xor_reg_reg(Reg::R9, Reg::R9);
+                self.emissor.mov_reg_imm32(Reg::Rax, 9); // SYS_mmap
+                self.emissor.syscall();
+                // rax >= -4096 (sem sinal) → falha.
+                self.emissor.mov_reg_imm64(Reg::Rcx, u64::MAX - 4095);
+                self.emissor.cmp_reg_reg(Reg::Rax, Reg::Rcx);
+                self.emissor.jcc_alvo(Cond::Ae, &rot_err);
+                // clone(flags, top-16, ptid, tls, ctid) — 0x14F00 =
+                // CLONE_THREAD|VM|FS|FILES|SIGHAND|SYSVSEM: o filho é uma
+                // THREAD do mesmo grupo (exit_group as encerra; ninguém
+                // as espera — sem wait4/ctid).
+                self.emissor.add_reg_imm32(Reg::Rax, 0x10000 - 16);
+                self.emissor.mov_reg_imm32(Reg::Rdi, 0x14F00);
+                self.emissor.mov_reg_reg(Reg::Rsi, Reg::Rax); // pilha = top-16
+                self.emissor.xor_reg_reg(Reg::Rdx, Reg::Rdx); // ptid = NULL
+                self.emissor.xor_reg_reg(Reg::R10, Reg::R10); // tls = 0
+                self.emissor.xor_reg_reg(Reg::R8, Reg::R8); // ctid = NULL
+                self.emissor.mov_reg_imm32(Reg::Rax, 56); // SYS_clone
+                self.emissor.syscall();
+                // Filho (rax = 0): entra no laço do worker na pilha nova.
+                self.emissor.test_reg_reg(Reg::Rax, Reg::Rax);
+                self.emissor.jcc_alvo(Cond::E, "_fib_worker_thread");
+                // Pai: rax < 0 → falha.
+                self.emissor.jcc_alvo(Cond::S, &rot_err);
+            } else {
+                // pthread_create(&tid_i, NULL, _fib_worker_thread, NULL) —
+                // a libSystem aloca a pilha do worker.
+                self.garantir_externo("pthread_create");
+                self.emissor.lea(Reg::Rdi, Reg::Rbp, -((8 + i * 8) as i32));
+                self.emissor.xor_reg_reg(Reg::Rsi, Reg::Rsi); // attr = NULL
+                self.emitir_endereco_rotulo(Reg::Rdx, "_fib_worker_thread");
+                self.emissor.xor_reg_reg(Reg::Rcx, Reg::Rcx); // arg = NULL
+                self.emissor.call_alvo("__plt_pthread_create");
+                self.emissor.test_reg_reg(Reg::Rax, Reg::Rax);
+                self.emissor.jcc_alvo(Cond::Ne, &rot_err);
+            }
+        }
+        self.emissor.leave();
+        self.emissor.ret();
+        self.emissor.rotulo(&rot_err);
+        self.emitir_string_ptr(Reg::Rdi, "fib: falha ao criar worker do pool\n");
+        self.precisa_abort = true;
+        self.emissor.call_alvo("_fib_abort");
     }
 
     /// `_fib_inicializar_agendador()`: cria o coro da main, a pilha do
@@ -5092,9 +5522,9 @@ impl NativeCodegen {
         self.emissor.and_reg_imm32(Reg::Rsp, -16i32);
         self.emissor.call_alvo("_fib_alloc");
         self.emissor.mov_mem_reg(Reg::Rbp, -8, Reg::Rax);
-        // coro da main: calloc(1, 216) (v0.29.0: env@208).
+        // coro da main: calloc(1, 224) (v0.30.0: loop_ctx@216).
         self.emissor.mov_reg_imm32(Reg::Rdi, 1);
-        self.emissor.mov_reg_imm32(Reg::Rsi, 216);
+        self.emissor.mov_reg_imm32(Reg::Rsi, Self::CORO_FRAME_TAM as u32);
         self.emissor.and_reg_imm32(Reg::Rsp, -16i32);
         self.emissor.call_alvo("_fib_calloc");
         self.emissor.mov_mem_reg(Reg::Rbp, -16, Reg::Rax);
@@ -5103,7 +5533,9 @@ impl NativeCodegen {
         self.emissor.mov_mem_reg(Reg::Rcx, 0, Reg::Rax);
         self.emitir_sched(Reg::Rcx, Self::G_CORO_ATUAL);
         self.emissor.mov_mem_reg(Reg::Rcx, 0, Reg::Rax);
-        // Contexto do agendador: rsp = pilha + 65536, rip = _fib_loop_agendador.
+        // Contexto do agendador: rsp = pilha + 65536; rip = _fib_wait_loop
+        // (base do main — v0.30.0: pool global) ou _fib_loop_agendador
+        // (blocos de isolate — fila local).
         self.emitir_sched(Reg::Rcx, Self::G_CTX_AGEND);
         self.emissor.mov_reg_mem(Reg::Rdx, Reg::Rbp, -8);
         self.emissor.add_reg_imm32(Reg::Rdx, 65536);
@@ -5114,7 +5546,22 @@ impl NativeCodegen {
                 .fixups
                 .push(Fixup::CodeImm { pos, alvo: "_fib_loop_agendador".to_string() });
         }
-        self.emissor.mov_mem_reg(Reg::Rcx, 56, Reg::Rax); // rip
+        {
+            let pos = self.emissor.mov_reg_imm64_placeholder(Reg::Rdx);
+            self.emissor
+                .fixups
+                .push(Fixup::CodeImm { pos, alvo: "_fib_wait_loop".to_string() });
+        }
+        self.emitir_global(Reg::R11, 0); // r11 = base do main (absoluto)
+        self.emissor.cmp_reg_reg(Reg::R15, Reg::R11);
+        let rot_rip_local = self.emissor.rotulo_unico("ag_inic_rip_local");
+        let rot_rip_fim = self.emissor.rotulo_unico("ag_inic_rip_fim");
+        self.emissor.jcc_alvo(Cond::Ne, &rot_rip_local); // isolate → local
+        self.emissor.mov_mem_reg(Reg::Rcx, 56, Reg::Rdx); // rip = wait_loop
+        self.emissor.jmp_alvo(&rot_rip_fim);
+        self.emissor.rotulo(&rot_rip_local);
+        self.emissor.mov_mem_reg(Reg::Rcx, 56, Reg::Rax); // rip = loop_agendador
+        self.emissor.rotulo(&rot_rip_fim);
         // r15 = base corrente: o laço do agendador roda neste contexto e
         // precisa acessar o PRÓPRIO estado (o ctx do BSS começa zerado).
         self.emissor.mov_mem_reg(Reg::Rcx, 40, Reg::R15);
@@ -5158,10 +5605,17 @@ impl NativeCodegen {
         // coro_atual = coro
         self.emitir_sched(Reg::Rcx, Self::G_CORO_ATUAL);
         self.emissor.mov_mem_reg(Reg::Rcx, 0, Reg::R8);
+        // v0.30.0: loop_ctx do isolate = este ctx AGEND — o trampolim
+        // devolve o controle aqui quando a corotina concluir/suspender.
+        self.emissor.lea(Reg::Rdx, Reg::R15, Self::G_CTX_AGEND as i32);
+        self.emissor.mov_mem_reg(Reg::R8, Self::LOOP_CTX_OFF as i32, Reg::Rdx);
         // trocar(&ctx_agend, &coro->ctx) — coro->ctx no offset 0
-        self.emitir_sched(Reg::Rdi, Self::G_CTX_AGEND);
+        self.emissor.lea(Reg::Rdi, Reg::R15, Self::G_CTX_AGEND as i32);
         self.emissor.mov_reg_reg(Reg::Rsi, Reg::R8);
         self.emissor.call_alvo("_fib_trocar_contexto");
+        // Desce o slot do endereço de retorno (sem ele o anel do ctx vaza
+        // 8 bytes por iteração — bug latente corrigido na v0.30.0).
+        self.emissor.add_reg_imm32(Reg::Rsp, 8);
         self.emissor.jmp_alvo(&rot_loop);
         // Fila vazia: se vivas == 0, tudo concluído — volta para a main.
         self.emissor.rotulo(&rot_vazia);
@@ -5194,22 +5648,49 @@ impl NativeCodegen {
         self.emitir_sched(Reg::Rcx, Self::G_FUTUROS);
         self.emissor.add_reg_reg(Reg::Rax, Reg::Rcx);
         self.emissor.mov_mem_reg(Reg::Rbp, -16, Reg::Rax); // &fut
-        
-        self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rax, 16);
-        self.emissor.test_reg_reg(Reg::Rcx, Reg::Rcx);
+        // v0.30.0: aguardador = r12 (corotina em execução) ou, na main
+        // (r12 == 0 — sentinela), o coro principal do bloco. done conferido
+        // sob F_LOCK (a tabela do main é global): sem lost wakeup com o
+        // trampolim (que grava done+aguardador sob o mesmo lock).
+        self.emissor.test_reg_reg(Reg::R12, Reg::R12);
+        let rot_esp_fim = self.emissor.rotulo_unico("aw_esp_fim");
+        let rot_esp_join = self.emissor.rotulo_unico("aw_esp_join");
+        self.emissor.jcc_alvo(Cond::Ne, &rot_esp_fim); // corrotina → r12
+        self.emitir_sched(Reg::Rcx, Self::G_CORO_PRINC); // main: deref
+        self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rcx, 0);
+        self.emissor.jmp_alvo(&rot_esp_join);
+        self.emissor.rotulo(&rot_esp_fim);
+        self.emissor.mov_reg_reg(Reg::Rcx, Reg::R12);
+        self.emissor.rotulo(&rot_esp_join);
+        self.emissor.mov_mem_reg(Reg::Rbp, -24, Reg::Rcx); // waiter
+        self.emitir_lock_pool(Self::F_LOCK);
+        self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rbp, -16); // fut
+        self.emissor.mov_reg_mem(Reg::Rdx, Reg::Rcx, 16); // done
+        self.emissor.test_reg_reg(Reg::Rdx, Reg::Rdx);
         let rot_susp = self.emissor.rotulo_unico("await_susp");
         let rot_pronto = self.emissor.rotulo_unico("await_pronto");
-        self.emissor.jcc_alvo(Cond::E, &rot_susp);
-        self.emissor.jmp_alvo(&rot_pronto);
-        // Suspende: fut->aguardador = coro_atual; troca para o agendador.
-        self.emissor.rotulo(&rot_susp);
-        self.emitir_sched(Reg::Rcx, Self::G_CORO_ATUAL);
-        self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rcx, 0);
-        self.emissor.mov_mem_reg(Reg::Rax, 24, Reg::Rcx);
-        self.emissor.mov_reg_reg(Reg::Rdi, Reg::Rcx);
+        let rot_done_ja = self.emissor.rotulo_unico("await_done_ja");
+        self.emissor.jcc_alvo(Cond::Ne, &rot_done_ja); // concluído → unlock + lê
+        // Não concluído: registra o aguardador, solta o lock e suspende.
+        self.emissor.mov_reg_mem(Reg::Rdx, Reg::Rbp, -24); // waiter
+        self.emissor.mov_mem_reg(Reg::Rcx, 24, Reg::Rdx); // fut->aguardador
+        self.emitir_unlock_pool(Self::F_LOCK);
+        // Suspende: de = quadro do aguardador (ctx no offset 0); para =
+        // loop_ctx da corotina (r12 != 0) ou o ctx AGEND corrente (main /
+        // alvo de isolate — r12 == 0).
+        self.emissor.mov_reg_reg(Reg::Rdi, Reg::Rdx);
+        self.emissor.test_reg_reg(Reg::R12, Reg::R12);
+        let rot_para_agend = self.emissor.rotulo_unico("aw_para_agend");
+        let rot_para_fim = self.emissor.rotulo_unico("aw_para_fim");
+        // r12 == 0 (main/alvo de isolate) → ctx AGEND; corrotina → loop_ctx.
+        self.emissor.jcc_alvo(Cond::E, &rot_para_agend);
+        self.emissor.mov_reg_mem(Reg::Rsi, Reg::R12, Self::LOOP_CTX_OFF as i32);
+        self.emissor.jmp_alvo(&rot_para_fim);
+        self.emissor.rotulo(&rot_para_agend);
         self.emitir_sched(Reg::Rsi, Self::G_CTX_AGEND);
+        self.emissor.rotulo(&rot_para_fim);
         self.emissor.call_alvo("_fib_trocar_contexto");
-        // Retomado: futuro concluído.
+        // Retomado: futuro concluído (o lock já foi solto antes da suspensão).
         self.emissor.rotulo(&rot_pronto);
         self.emissor.mov_reg_mem(Reg::Rax, Reg::Rbp, -16);
         self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rax, 0); // valor_int
@@ -5217,6 +5698,14 @@ impl NativeCodegen {
         self.emissor.mov_reg_reg(Reg::Rax, Reg::Rcx);
         self.emissor.leave();
         self.emissor.ret();
+        // v0.30.0: "já concluído" no primeiro check (a corotina rodou num
+        // worker e concluiu antes do await): solta o F_LOCK e lê o valor. O
+        // resume pós-suspende cai em rot_pronto SEM desbloquear de novo — o
+        // lock foi solto antes da suspensão; um segundo unlock soltaria o
+        // lock de OUTRO thread (deadlock com spins de todos).
+        self.emissor.rotulo(&rot_done_ja);
+        self.emitir_unlock_pool(Self::F_LOCK);
+        self.emissor.jmp_alvo(&rot_pronto);
     }
 
     /// `_fib_nova_corotina() -> rax = id do futuro`: os argumentos já estão nos
@@ -5244,9 +5733,9 @@ impl NativeCodegen {
         self.emissor.and_reg_imm32(Reg::Rsp, -16i32);
         self.emissor.call_alvo("_fib_alloc");
         self.emissor.mov_mem_reg(Reg::Rbp, -72, Reg::Rax);
-        // coro = calloc(1, 216) (v0.29.0: env@208)
+        // coro = calloc(1, 224) (v0.30.0: loop_ctx@216)
         self.emissor.mov_reg_imm32(Reg::Rdi, 1);
-        self.emissor.mov_reg_imm32(Reg::Rsi, 216);
+        self.emissor.mov_reg_imm32(Reg::Rsi, Self::CORO_FRAME_TAM as u32);
         self.emissor.and_reg_imm32(Reg::Rsp, -16i32);
         self.emissor.call_alvo("_fib_calloc");
         self.emissor.mov_mem_reg(Reg::Rbp, -64, Reg::Rax); // coro
@@ -5297,14 +5786,27 @@ impl NativeCodegen {
         self.emitir_sched(Reg::Rcx, Self::G_FN_ENV);
         self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rcx, 0);
         self.emissor.mov_mem_reg(Reg::Rax, 208, Reg::Rcx);
-        // enfileira a corotina; vivas++ (rdx guarda o id — preservar!)
+        // enfileira a corotina (pool global p/ main, fila local p/ isolate);
+        // vivas++ (rdx guarda o id — preservar!). v0.30.0: corrotinas de
+        // nível main contam no POOL_VIVAS (atômico — workers leem/decrementam
+        // de outras threads).
         self.emissor.push(Reg::Rdx);
         self.emissor.mov_reg_reg(Reg::Rdi, Reg::Rax);
         self.emissor.call_alvo("_fib_enfileirar");
+        self.emitir_global(Reg::R11, 0);
+        self.emissor.cmp_reg_reg(Reg::R15, Reg::R11);
+        let rot_vivas_local = self.emissor.rotulo_unico("nc_vivas_local");
+        let rot_vivas_fim = self.emissor.rotulo_unico("nc_vivas_fim");
+        self.emissor.jcc_alvo(Cond::Ne, &rot_vivas_local); // isolate
+        self.emitir_pool_global(Reg::Rax, Self::P_VIVAS);
+        self.emissor.lock_incq_mem64(Reg::Rax, 0);
+        self.emissor.jmp_alvo(&rot_vivas_fim);
+        self.emissor.rotulo(&rot_vivas_local);
         self.emitir_sched(Reg::Rax, Self::G_VIVAS);
         self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rax, 0);
         self.emissor.inc_reg(Reg::Rcx);
         self.emissor.mov_mem_reg(Reg::Rax, 0, Reg::Rcx);
+        self.emissor.rotulo(&rot_vivas_fim);
         self.emissor.pop(Reg::Rdx);
         // retorno: rax = id do futuro
         self.emissor.mov_reg_reg(Reg::Rax, Reg::Rdx);
@@ -5335,34 +5837,70 @@ impl NativeCodegen {
         // não lê r10).
         self.emissor.mov_reg_mem(Reg::R10, Reg::R12, 208);
         self.emissor.call_reg(Reg::Rax);
-        // rax = valor int, xmm0 = valor float → grava no futuro.
+        // rax = valor int, xmm0 = valor float → grava no futuro. v0.30.0:
+        // sob F_LOCK — a tabela do main é global (qualquer worker conclui
+        // futuros de corrotinas de qualquer thread); o await confere done
+        // sob o MESMO lock (sem lost wakeup). r8 = fut (sobrevive ao lock,
+        // que clobbera rax/r11).
         self.emissor.mov_reg_reg(Reg::Rdx, Reg::Rax);
         self.emissor.movq_reg_xmm(Reg::Rcx, 0);
-        self.emissor.mov_reg_mem(Reg::Rax, Reg::R12, 200); // futuro_id
-        self.emissor.mov_reg_imm64(Reg::R8, 32);
-        self.emissor.imul_reg_reg(Reg::Rax, Reg::R8);
+        self.emissor.mov_reg_mem(Reg::R8, Reg::R12, 200); // futuro_id
+        self.emissor.mov_reg_imm64(Reg::R9, 32);
+        self.emissor.imul_reg_reg(Reg::R8, Reg::R9);
         self.emitir_sched(Reg::R9, Self::G_FUTUROS);
-        self.emissor.add_reg_reg(Reg::Rax, Reg::R9);
-        self.emissor.mov_mem_reg(Reg::Rax, 0, Reg::Rdx);
-        self.emissor.mov_mem_reg(Reg::Rax, 8, Reg::Rcx);
+        self.emissor.add_reg_reg(Reg::R8, Reg::R9);
+        self.emitir_lock_pool(Self::F_LOCK);
+        self.emissor.mov_mem_reg(Reg::R8, 0, Reg::Rdx);
+        self.emissor.mov_mem_reg(Reg::R8, 8, Reg::Rcx);
         self.emissor.mov_reg_imm64(Reg::Rdx, 1);
-        self.emissor.mov_mem_reg(Reg::Rax, 16, Reg::Rdx); // done = 1
-        // acorda o aguardador, se houver.
-        self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rax, 24);
+        self.emissor.mov_mem_reg(Reg::R8, 16, Reg::Rdx); // done = 1
+        // acorda o aguardador, se houver (lido sob lock; acorda DEPOIS de
+        // soltá-lo — sem locks aninhados). v0.30.0: se o aguardador é o
+        // main_coro (r15 == base do main), o wake vai para WAKE (o contexto
+        // da main só retoma na thread do main — workers nunca o tocam).
+        self.emissor.mov_reg_mem(Reg::Rcx, Reg::R8, 24);
+        self.emitir_unlock_pool(Self::F_LOCK);
         self.emissor.test_reg_reg(Reg::Rcx, Reg::Rcx);
         let rot_sem_ag = self.emissor.rotulo_unico("tr_sem_ag");
+        let rot_ag_enq = self.emissor.rotulo_unico("tr_ag_enq");
+        let rot_ag_fim = self.emissor.rotulo_unico("tr_ag_fim");
         self.emissor.jcc_alvo(Cond::E, &rot_sem_ag);
+        self.emitir_global(Reg::R11, 0);
+        self.emissor.cmp_reg_reg(Reg::R15, Reg::R11);
+        self.emissor.jcc_alvo(Cond::Ne, &rot_ag_enq); // isolate → fila local
+        self.emitir_sched(Reg::R10, Self::G_CORO_PRINC);
+        self.emissor.mov_reg_mem(Reg::R10, Reg::R10, 0);
+        self.emissor.cmp_reg_reg(Reg::Rcx, Reg::R10);
+        self.emissor.jcc_alvo(Cond::Ne, &rot_ag_enq); // corrotina comum → pool
+        self.emitir_pool_global(Reg::R11, Self::WAKE);
+        self.emissor.mov_mem_reg(Reg::R11, 0, Reg::Rcx);
+        self.emissor.jmp_alvo(&rot_ag_fim);
+        self.emissor.rotulo(&rot_ag_enq);
         self.emissor.mov_reg_reg(Reg::Rdi, Reg::Rcx);
         self.emissor.call_alvo("_fib_enfileirar");
+        self.emissor.rotulo(&rot_ag_fim);
         self.emissor.rotulo(&rot_sem_ag);
-        // vivas--
+        // vivas-- (v0.30.0: de nível main no POOL_VIVAS — atômico, drena em
+        // workers; isolates no bloco).
+        self.emitir_global(Reg::R11, 0);
+        self.emissor.cmp_reg_reg(Reg::R15, Reg::R11);
+        let rot_vivas_loc = self.emissor.rotulo_unico("tr_vivas_loc");
+        let rot_vivas_fim = self.emissor.rotulo_unico("tr_vivas_fim");
+        self.emissor.jcc_alvo(Cond::Ne, &rot_vivas_loc); // isolate
+        self.emitir_pool_global(Reg::Rax, Self::P_VIVAS);
+        self.emissor.lock_decq_mem64(Reg::Rax, 0);
+        self.emissor.jmp_alvo(&rot_vivas_fim);
+        self.emissor.rotulo(&rot_vivas_loc);
         self.emitir_sched(Reg::Rax, Self::G_VIVAS);
         self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rax, 0);
         self.emissor.dec_reg(Reg::Rcx);
         self.emissor.mov_mem_reg(Reg::Rax, 0, Reg::Rcx);
-        // devolve o controle ao agendador (a corotina concluiu).
+        self.emissor.rotulo(&rot_vivas_fim);
+        // devolve o controle ao loop que desenfileirou esta corotina
+        // (v0.30.0: loop_ctx — wait-loop do main, worker ou agendador do
+        // isolate; a corotina não volta mais).
         self.emissor.mov_reg_reg(Reg::Rdi, Reg::R12);
-        self.emitir_sched(Reg::Rsi, Self::G_CTX_AGEND);
+        self.emissor.mov_reg_mem(Reg::Rsi, Reg::R12, Self::LOOP_CTX_OFF as i32);
         self.emissor.call_alvo("_fib_trocar_contexto");
     }
 
@@ -5436,8 +5974,26 @@ impl NativeCodegen {
         self.emissor.mov_reg_imm64(Reg::Rcx, 0);
         self.emissor.mov_mem_reg(Reg::Rdi, 24, Reg::Rcx); // esperando = 0
         self.emitir_unlock_canais();
+        // v0.30.0 Etapa 2: receptora == main_coro (nível main) → WAKE (o
+        // contexto da main só retoma na thread do main); demais receptoras
+        // → enfileirar (pool ou fila local, conforme r15 — enfileirar
+        // ramifica). rdx = receptora (sobrevive ao unlock).
+        self.emitir_global(Reg::R11, 0);
+        self.emissor.cmp_reg_reg(Reg::R15, Reg::R11);
+        let rot_can_wake_enq = self.emissor.rotulo_unico("can_wake_enq");
+        let rot_can_wake_fim = self.emissor.rotulo_unico("can_wake_fim");
+        self.emissor.jcc_alvo(Cond::Ne, &rot_can_wake_enq); // isolate → enfileira
+        self.emitir_sched(Reg::R10, Self::G_CORO_PRINC);
+        self.emissor.mov_reg_mem(Reg::R10, Reg::R10, 0);
+        self.emissor.cmp_reg_reg(Reg::Rdx, Reg::R10);
+        self.emissor.jcc_alvo(Cond::Ne, &rot_can_wake_enq); // corrotina → enfileira
+        self.emitir_pool_global(Reg::R11, Self::WAKE);
+        self.emissor.mov_mem_reg(Reg::R11, 0, Reg::Rdx);
+        self.emissor.jmp_alvo(&rot_can_wake_fim);
+        self.emissor.rotulo(&rot_can_wake_enq);
         self.emissor.mov_reg_reg(Reg::Rdi, Reg::Rdx);
         self.emissor.call_alvo("_fib_enfileirar");
+        self.emissor.rotulo(&rot_can_wake_fim);
         self.emissor.jmp_alvo(&rot_ret);
 
         // Bufferiza, crescendo o buffer se necessário (sob lock).
@@ -5598,18 +6154,36 @@ impl NativeCodegen {
         }
         self.emissor.jmp_alvo(&rot_topo);
 
-        // Suspenso (corrotina do escalonador corrente): canal->esperando =
-        // coro_atual; esperando_sched = base (r15) — o send só faz
-        // rendezvous com emissor do mesmo escalonador. Retomado: o valor
-        // entregue está em canal->entregue.
+        // Suspenso (v0.30.0): canal->esperando = aguardador (r12 — corrotina
+        // em execução; na main, r12 == 0 sentinela → o coro principal do
+        // bloco); esperando_sched = base (r15) — o send só faz rendezvous
+        // com emissor do mesmo escalonador. para = loop_ctx da corotina ou o
+        // ctx AGEND corrente (main/alvo de isolate). Retomado: entregue.
         self.emissor.rotulo(&rot_susp);
         self.emissor.mov_reg_mem(Reg::Rdi, Reg::Rbp, -8); // canal (recarrega)
-        self.emitir_sched(Reg::Rcx, Self::G_CORO_ATUAL);
+        self.emissor.test_reg_reg(Reg::R12, Reg::R12);
+        let rot_aguar_fim = self.emissor.rotulo_unico("cr_aguar_fim");
+        let rot_aguar_join = self.emissor.rotulo_unico("cr_aguar_join");
+        self.emissor.jcc_alvo(Cond::Ne, &rot_aguar_fim); // corrotina → r12
+        self.emitir_sched(Reg::Rcx, Self::G_CORO_PRINC); // main: deref
         self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rcx, 0);
-        self.emissor.mov_mem_reg(Reg::Rdi, 24, Reg::Rcx); // esperando = coro
+        self.emissor.jmp_alvo(&rot_aguar_join);
+        self.emissor.rotulo(&rot_aguar_fim);
+        self.emissor.mov_reg_reg(Reg::Rcx, Reg::R12);
+        self.emissor.rotulo(&rot_aguar_join);
+        self.emissor.mov_mem_reg(Reg::Rdi, 24, Reg::Rcx); // esperando = aguardador
         self.emissor.mov_mem_reg(Reg::Rdi, 40, Reg::R15); // esperando_sched
-        self.emissor.mov_reg_reg(Reg::Rdi, Reg::Rcx);
+        self.emissor.mov_reg_reg(Reg::Rdi, Reg::Rcx); // de = quadro do aguardador
+        self.emissor.test_reg_reg(Reg::R12, Reg::R12);
+        let rot_rec_para_main = self.emissor.rotulo_unico("cr_para_main");
+        let rot_rec_para_fim = self.emissor.rotulo_unico("cr_para_fim");
+        // r12 == 0 (main/alvo de isolate) → ctx AGEND; corrotina → loop_ctx.
+        self.emissor.jcc_alvo(Cond::E, &rot_rec_para_main);
+        self.emissor.mov_reg_mem(Reg::Rsi, Reg::R12, Self::LOOP_CTX_OFF as i32);
+        self.emissor.jmp_alvo(&rot_rec_para_fim);
+        self.emissor.rotulo(&rot_rec_para_main);
         self.emitir_sched(Reg::Rsi, Self::G_CTX_AGEND);
+        self.emissor.rotulo(&rot_rec_para_fim);
         self.emissor.call_alvo("_fib_trocar_contexto");
         // Retomado: o valor entregue está em canal->entregue.
         self.emissor.mov_reg_mem(Reg::Rcx, Reg::Rbp, -8); // canal
@@ -5758,10 +6332,33 @@ impl NativeCodegen {
         self.emissor.push(Reg::Rbp);
         self.emissor.mov_reg_reg(Reg::Rbp, Reg::Rsp);
         let rot_fim = self.emissor.rotulo_unico("ag_todas_fim");
+        // v0.30.0: corrotinas de nível main vivem no POOL_VIVAS (global);
+        // isolates, no bloco (r15).
+        self.emitir_global(Reg::R11, 0);
+        self.emissor.cmp_reg_reg(Reg::R15, Reg::R11);
+        let rot_vivas_loc = self.emissor.rotulo_unico("ag_todas_vloc");
+        let rot_vivas_fim = self.emissor.rotulo_unico("ag_todas_vfim");
+        self.emissor.jcc_alvo(Cond::Ne, &rot_vivas_loc); // isolate
+        self.emitir_pool_global(Reg::Rax, Self::P_VIVAS);
+        self.emissor.mov_reg_mem(Reg::Rax, Reg::Rax, 0);
+        self.emissor.jmp_alvo(&rot_vivas_fim);
+        self.emissor.rotulo(&rot_vivas_loc);
         self.emitir_sched(Reg::Rax, Self::G_VIVAS);
         self.emissor.mov_reg_mem(Reg::Rax, Reg::Rax, 0);
+        self.emissor.rotulo(&rot_vivas_fim);
         self.emissor.test_reg_reg(Reg::Rax, Reg::Rax);
         self.emissor.jcc_alvo(Cond::E, &rot_fim);
+        // v0.30.0: drain do main marca DRAIN — o wait-loop (worker 0), com a
+        // fila vazia e nenhuma corotina viva do pool, devolve o controle à
+        // main. Isolates: o loop_agendador do bloco já drena (vivas locais).
+        self.emitir_global(Reg::R11, 0);
+        self.emissor.cmp_reg_reg(Reg::R15, Reg::R11);
+        let rot_sem_drain = self.emissor.rotulo_unico("ag_todas_sd");
+        self.emissor.jcc_alvo(Cond::Ne, &rot_sem_drain); // isolate
+        self.emitir_pool_global(Reg::Rax, Self::DRAIN);
+        self.emissor.mov_reg_imm64(Reg::Rdx, 1);
+        self.emissor.mov_mem_reg(Reg::Rax, 0, Reg::Rdx);
+        self.emissor.rotulo(&rot_sem_drain);
         self.emitir_sched(Reg::Rax, Self::G_CORO_PRINC);
         self.emissor.mov_reg_mem(Reg::Rax, Reg::Rax, 0);
         self.emissor.mov_reg_reg(Reg::Rdi, Reg::Rax);
@@ -6086,6 +6683,11 @@ impl NativeCodegen {
     fn emitir_rotina_sys_exit(&mut self) {
         if self.formato == FormatoObjeto::Macho64 {
             self.emitir_rotina_sys_exit_macos();
+        } else if self.usou_async {
+            // v0.30.0: exit() builtin com workers do pool → exit_group
+            // (encerra as threads; exit mataria só a thread chamadora e o
+            // processo viveria para sempre).
+            self.emitir_wrapper_syscall("_sys_exit", 231);
         } else {
             self.emitir_wrapper_syscall("_sys_exit", 60);
         }
@@ -6202,7 +6804,13 @@ impl NativeCodegen {
         self.emissor.bytes(&[0x48, 0x83, 0xE4, 0xF0]); // and rsp, -16
         self.emissor.call_alvo("main");
         self.emissor.mov_reg_reg(Reg::Rdi, Reg::Rax);
-        self.emissor.mov_reg_imm32(Reg::Rax, 60);
+        // v0.30.0: programas async têm workers do pool (CLONE_THREAD — mesmo
+        // grupo): exit_group encerra todos; sem async, exit basta.
+        if self.usou_async {
+            self.emissor.mov_reg_imm32(Reg::Rax, 231); // SYS_exit_group
+        } else {
+            self.emissor.mov_reg_imm32(Reg::Rax, 60); // SYS_exit
+        }
         self.emissor.syscall();
         self.emissor.bytes(&[0x0F, 0x0B]); // ud2 (exit não retorna)
     }
